@@ -1,0 +1,12 @@
+﻿# Rust build output
+/rust/target/
+
+# Local repository backup
+/celestial-mail-pre-upgrade-2026-12-01.bundle
+
+# Flutter generated files
+/celestial_mail/build/
+/celestial_mail/.dart_tool/
+
+# Generated analysis report
+/celestial_mail/analyze_report.txt
