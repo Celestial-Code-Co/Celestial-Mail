@@ -23,16 +23,19 @@ CELESTIAL Mail is a local-first Windows desktop email client combining a Flutter
 - **Unimplemented formats and features**: Direct PST import/export, automatic retention and deletion, sender/recipient photo retrieval, provider contact synchronization, provider calendar synchronization, and Apple Account browser authorization for iCloud are not implemented. Contacts imported from supported sources and contacts created in the app can be browsed and edited in the local address book. The project does not bundle a PST parser or writer; the upstream `libpff` reader is alpha and is not integrated or validated here. Export Outlook mail to MBOX/EML for import. Do not treat a SQLite backup, MBOX, EML, PST, and `.cma` as interchangeable. OST remains out of scope.
 - **Privacy information**: Settings includes a privacy-policy draft based on the source currently in this repository. It is marked for release review; the app database is not encrypted by the application, while account secrets are stored separately in Windows Credential Manager.
 
-## Authentication Notes (Google & Microsoft)
+## Authentication Notes
 
-- **Google / Gmail OAuth 2.0 (Browser)**:
-  - Uses PKCE (`S256`) with loopback `http://127.0.0.1:<port>/oauth/callback/`.
-  - Google's current Desktop OAuth flow uses PKCE. The app resolves its public Desktop client ID from the application configuration; existing saved client IDs are retained for compatibility. Client secrets are not requested in the account UI. Any previously saved optional secret remains in Windows Credential Manager and can still be used for code exchange.
-  - If Google blocks consent with **403 `access_denied`** while the Google Cloud app is in Testing status, add your Gmail address under **Audience -> Test users** in Google Cloud Console, or use a 16-character Google App Password.
+- **Google / Gmail integration** is temporarily disabled. New connections, Google OAuth, Google account sync, and Google Contacts/Calendar API requests are blocked. Existing local mail is preserved, but previously configured Google accounts cannot reconnect or synchronize in this release. See the [Google integration restore guide](archive/google_integration/RESTORE_GUIDE.md).
 - **Microsoft 365 / Outlook.com OAuth 2.0**:
   - Uses public-client PKCE (`S256`) and strictly omits `client_secret`.
-- **Generic IMAP / POP3**:
+- **Generic IMAP / POP3 and other providers**:
   - Stores standard password authentication (`password`) distinct from OAuth and App Passwords.
+  - Supports custom host/port settings and server autodiscovery. Discovery only supplies candidate settings; it does not verify account access or guarantee provider compatibility.
+  - IMAP uses implicit TLS on port 993 and STARTTLS on port 143. Remote custom IMAP endpoints with TLS disabled in settings also negotiate STARTTLS; port 993 cannot be selected without TLS.
+  - SMTP uses implicit TLS on port 465 and supports STARTTLS on ports 25, 587, and 2525. Remote custom SMTP endpoints with TLS disabled also negotiate STARTTLS. TLS uses normal system certificate validation; invalid or untrusted certificates are not bypassed. For IMAP/SMTP, plaintext is reserved for loopback endpoints in the OS ephemeral-port range; configured local service ports (including Proton Mail Bridge defaults) use TLS/STARTTLS instead.
+  - Standard username/password authentication uses the account email address as the login name. A separate login-name field is not currently available.
+
+- **Provider compatibility**: Yahoo and iCloud are configured for provider app passwords; Zoho, Fastmail, AOL, GMX, WEB.DE, Yandex, Mail.com, Proton Mail Bridge, and custom domains depend on manually entered or autodiscovered server settings and the provider's current authentication policy. Proton Mail Bridge must be running locally and its TLS certificate must be trusted by Windows. Server presets and discovery are not evidence of a live provider connection. Real provider credentials and live account testing are not part of this source-level validation.
 
 - **Apple iCloud Mail**:
   - Uses the preset IMAP server `imap.mail.me.com:993` and SMTP server `smtp.mail.me.com:587`. This client uses an app-specific password and does not implement Apple's browser authorization for supported third-party apps. Never enter the primary Apple Account password. See [Apple's iCloud Mail server settings](https://support.apple.com/en-ie/102525) and [app-specific password instructions](https://support.apple.com/en-us/102654).

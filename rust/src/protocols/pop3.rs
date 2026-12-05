@@ -633,7 +633,9 @@ impl CelestialPop3Client {
                             .save_messages_batch(&batch)
                             .map_err(|e| format!("Failed to save POP3 batch: {}", e))?;
                         if ins > 0 {
-                            let _ = crate::storage::rules::apply_rules_to_messages(&db_worker, &batch, true);
+                            let _ = crate::storage::rules::apply_rules_to_messages(
+                                &db_worker, &batch, true,
+                            );
                         }
                         total_inserted += ins;
                         total_updated += upd;
@@ -652,7 +654,9 @@ impl CelestialPop3Client {
                         .save_messages_batch(&batch)
                         .map_err(|e| format!("Failed to save final POP3 batch: {}", e))?;
                     if ins > 0 {
-                        let _ = crate::storage::rules::apply_rules_to_messages(&db_worker, &batch, true);
+                        let _ = crate::storage::rules::apply_rules_to_messages(
+                            &db_worker, &batch, true,
+                        );
                     }
                     total_inserted += ins;
                     total_updated += upd;

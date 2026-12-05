@@ -158,7 +158,7 @@ impl OAuthTokenManager {
         refresh_token: &str,
     ) -> Result<OAuthTokenBundle, String> {
         let parsed = parse_http_url(token_endpoint)?;
-        let client_secret = client_secret_for_host(&parsed.host, client_secret);
+
         let mut form_body = format!(
             "client_id={}&refresh_token={}&grant_type=refresh_token",
             url_encode(client_id),
@@ -337,13 +337,6 @@ impl OAuthTokenManager {
     }
 }
 
-fn client_secret_for_host<'a>(host: &str, client_secret: Option<&'a str>) -> Option<&'a str> {
-    if host.eq_ignore_ascii_case("oauth2.googleapis.com") {
-        None
-    } else {
-        client_secret
-    }
-}
 struct ParsedHttpUrl {
     use_tls: bool,
     host: String,
@@ -428,22 +421,5 @@ fn decode_chunked_body(raw: &str) -> String {
         raw.to_string()
     } else {
         out
-    }
-}
-
-#[cfg(test)]
-mod google_public_client_tests {
-    use super::client_secret_for_host;
-
-    #[test]
-    fn google_refresh_ignores_any_legacy_client_secret() {
-        assert_eq!(
-            client_secret_for_host("oauth2.googleapis.com", Some("test")),
-            None
-        );
-        assert_eq!(
-            client_secret_for_host("login.microsoftonline.com", Some("test")),
-            Some("test")
-        );
     }
 }

@@ -52,8 +52,8 @@ class CelestialColors {
   static const Color darkTopEdge = Color(0x18202020);
   static const Color darkGlassTint = Color(0xFF080808);
   static const Color darkGlassContent = Color(0xFF080808);
-  static const Color darkSearch = Color(0xFF080808);
-  static const Color darkSearchBorder = Color(0xFF202020);
+  static const Color darkSearch = Color(0xE51A2233);
+  static const Color darkSearchBorder = Color(0xFF5A6889);
   static const Color darkSelectedNav = Color(0xFF101010);
   static const Color darkSelectedCard = Color(0xFF080808);
   static const Color darkHover = Color(0xFF101010);
@@ -68,14 +68,14 @@ class CelestialColors {
   ); // Bright cyan-blue unread dot
 
   // --- Light Theme Colors (Exact PDF Page 3 Sampling) ---
-  static const Color lightPage = Color(0xFFF4F6FB); // Clean soft light canvas
-  static const Color lightSurface = Color(0xFFE9EDF6); // Sidebar surface
+  static const Color lightPage = Color(0xFFF2F0EB); // Warm light canvas
+  static const Color lightSurface = Color(0xFFE9E6DF); // Sidebar surface
   static const Color lightContent = Color(
-    0xFFFFFFFF,
-  ); // Reading pane & white cards
-  static const Color lightSoft = Color(0xFFF2F4FB);
-  static const Color lightLine = Color(0xFFDDE3F0);
-  static const Color lightBorder = Color(0xFFDDE3F0);
+    0xFFF7F5F1,
+  ); // Warm porcelain content surface
+  static const Color lightSoft = Color(0xFFECEAE4);
+  static const Color lightLine = Color(0xFFD8D4CC);
+  static const Color lightBorder = Color(0xFFD8D4CC);
   static const Color lightText = Color(0xFF0F172A); // Slate 900
   static const Color lightTextSecondary = Color(0xFF475569); // Slate 600
   static const Color lightMuted = Color(0xFF8B98AD); // Slate 400
@@ -84,9 +84,9 @@ class CelestialColors {
   static const Color lightActionText = Color(0xFFFFFFFF);
   static const Color lightTopEdge = Color(0xA6FFFFFF);
   static const Color lightGlassTint = Color(0xFFE9EDF6);
-  static const Color lightGlassContent = Color(0xFFFFFFFF);
-  static const Color lightSearch = Color(0xFFFFFFFF);
-  static const Color lightSearchBorder = Color(0xFFD4DCED);
+  static const Color lightGlassContent = Color(0xFFFAF8F4);
+  static const Color lightSearch = Color(0xEDF3F5FB);
+  static const Color lightSearchBorder = Color(0xFFADB8CD);
   static const Color lightSelectedNav = Color(0xFFDAE2FF); // Light periwinkle
   static const Color lightSelectedCard = Color(0xFFDFE6F9);
   static const Color lightHover = Color(0xFFF0F4FC);
@@ -268,8 +268,8 @@ class CelestialThemePalette {
     topEdge: Color(0x18202020),
     glassTint: Color(0xFF080808),
     glassContent: Color(0xFF080808),
-    search: Color(0xFF080808),
-    searchBorder: Color(0xFF202020),
+    search: Color(0xEE171D2B),
+    searchBorder: Color(0xFF4C5977),
     selectedNav: Color(0xFF101010),
     selectedCard: Color(0xFF101010),
     hover: Color(0xFF101010),

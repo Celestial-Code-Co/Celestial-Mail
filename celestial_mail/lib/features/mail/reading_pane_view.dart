@@ -216,6 +216,22 @@ class _ReadingPaneViewState extends ConsumerState<ReadingPaneView> {
         : const <String>[];
 
     setState(() => _isSendingReply = true);
+    final undoSeconds = ref.read(mailProvider).undoSendSeconds;
+    if (undoSeconds > 0) {
+      final messenger = ScaffoldMessenger.of(context);
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text('Sending reply in $undoSeconds seconds…'),
+          duration: Duration(seconds: undoSeconds),
+          action: SnackBarAction(
+            label: 'Undo',
+            onPressed: () =>
+                ref.read(mailProvider.notifier).cancelPendingSend(),
+          ),
+        ),
+      );
+    }
 
     try {
       await ref
@@ -228,6 +244,7 @@ class _ReadingPaneViewState extends ConsumerState<ReadingPaneView> {
             bodyText:
                 '$replyBody\n\nOn ${DateFormat('EEE, MMM d, y h:mm a').format(msg.timestamp)}, ${msg.senderName} <${msg.senderAddress}> wrote:\n> ${msg.bodyText.replaceAll('\n', '\n> ')}',
             closeComposeOnSuccess: false,
+            honorUndoSendDelay: true,
           );
 
       if (mounted) {
@@ -244,6 +261,11 @@ class _ReadingPaneViewState extends ConsumerState<ReadingPaneView> {
             duration: Duration(seconds: 3),
           ),
         );
+      }
+    } on SendCancelledException {
+      if (mounted) {
+        setState(() => _isSendingReply = false);
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
       }
     } catch (e) {
       if (mounted) {

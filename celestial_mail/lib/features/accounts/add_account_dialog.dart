@@ -19,16 +19,16 @@ class AddAccountDialog extends ConsumerStatefulWidget {
 }
 
 class _AddAccountDialogState extends ConsumerState<AddAccountDialog> {
-  ProviderType _selectedProvider = ProviderType.gmail;
+  ProviderType _selectedProvider = ProviderType.genericImap;
   final _emailController = TextEditingController();
   final _nameController = TextEditingController();
   final _passwordController = TextEditingController();
-  final _imapHostController = TextEditingController(text: 'imap.gmail.com');
+  final _imapHostController = TextEditingController(text: 'mail.domain.com');
   final _imapPortController = TextEditingController(text: '993');
-  final _smtpHostController = TextEditingController(text: 'smtp.gmail.com');
+  final _smtpHostController = TextEditingController(text: 'mail.domain.com');
   final _smtpPortController = TextEditingController(text: '465');
 
-  bool _useOAuth = true;
+  bool _useOAuth = false;
   bool _isSigningInOAuth = false;
   bool _isLoadingOAuthConfig = true;
   int _oauthConfigLoadGeneration = 0;
@@ -52,6 +52,27 @@ class _AddAccountDialogState extends ConsumerState<AddAccountDialog> {
 
   bool get _supportsOAuth => OAuthService.supportsOAuth(_selectedProvider);
   bool get _isOAuthActive => _supportsOAuth && _useOAuth;
+
+  String? _serverSettingsError() {
+    if (_imapHostController.text.trim().isEmpty) {
+      return '${_incomingProtocol.toUpperCase()} server host is required.';
+    }
+    if (_smtpHostController.text.trim().isEmpty) {
+      return 'SMTP server host is required.';
+    }
+    final incomingPort = int.tryParse(_imapPortController.text.trim());
+    if (incomingPort == null || incomingPort < 1 || incomingPort > 65535) {
+      return '${_incomingProtocol.toUpperCase()} port must be a number from 1 to 65535.';
+    }
+    final smtpPort = int.tryParse(_smtpPortController.text.trim());
+    if (smtpPort == null || smtpPort < 1 || smtpPort > 65535) {
+      return 'SMTP port must be a number from 1 to 65535.';
+    }
+    if (_incomingProtocol == 'imap' && !_imapSsl && incomingPort == 993) {
+      return 'IMAP port 993 requires implicit TLS. Enable SSL/TLS or use port 143 for STARTTLS.';
+    }
+    return null;
+  }
 
   @override
   void initState() {
@@ -138,15 +159,6 @@ class _AddAccountDialogState extends ConsumerState<AddAccountDialog> {
       _showAdvanced =
           type == ProviderType.genericImap || type == ProviderType.genericPop3;
       switch (type) {
-        case ProviderType.gmail:
-          _incomingProtocol = 'imap';
-          _imapHostController.text = 'imap.gmail.com';
-          _imapPortController.text = '993';
-          _imapSsl = true;
-          _smtpHostController.text = 'smtp.gmail.com';
-          _smtpPortController.text = '465';
-          _smtpSsl = true;
-          break;
         case ProviderType.microsoft365:
         case ProviderType.outlook:
           _incomingProtocol = 'imap';
@@ -200,7 +212,7 @@ class _AddAccountDialogState extends ConsumerState<AddAccountDialog> {
   String _connectButtonLabel(ProviderType provider) {
     switch (provider) {
       case ProviderType.gmail:
-        return 'Connect Google';
+        return 'Google temporarily disabled';
       case ProviderType.microsoft365:
       case ProviderType.outlook:
         return 'Connect Microsoft';
@@ -339,9 +351,7 @@ class _AddAccountDialogState extends ConsumerState<AddAccountDialog> {
     }
     final domain = email.split('@').last.trim().toLowerCase();
     ProviderType? detected;
-    if (domain == 'gmail.com' || domain == 'googlemail.com') {
-      detected = ProviderType.gmail;
-    } else if (domain == 'outlook.com' ||
+    if (domain == 'outlook.com' ||
         domain == 'hotmail.com' ||
         domain == 'live.com') {
       detected = ProviderType.outlook;
@@ -359,8 +369,7 @@ class _AddAccountDialogState extends ConsumerState<AddAccountDialog> {
 
   AuthMode get _effectiveAuthMode {
     if (_isOAuthActive) return AuthMode.oauth2;
-    if (_selectedProvider == ProviderType.gmail ||
-        _selectedProvider == ProviderType.icloud ||
+    if (_selectedProvider == ProviderType.icloud ||
         _selectedProvider == ProviderType.yahoo) {
       return AuthMode.appPassword;
     }
@@ -369,8 +378,7 @@ class _AddAccountDialogState extends ConsumerState<AddAccountDialog> {
 
   String get _effectiveAuthModeString {
     if (_isOAuthActive) return 'oauth2';
-    if (_selectedProvider == ProviderType.gmail ||
-        _selectedProvider == ProviderType.icloud ||
+    if (_selectedProvider == ProviderType.icloud ||
         _selectedProvider == ProviderType.yahoo) {
       return 'app_password';
     }
@@ -439,6 +447,11 @@ class _AddAccountDialogState extends ConsumerState<AddAccountDialog> {
       setState(() => _errorMessage = 'Please enter a valid email address');
       return;
     }
+    final serverSettingsError = _serverSettingsError();
+    if (serverSettingsError != null) {
+      setState(() => _errorMessage = serverSettingsError);
+      return;
+    }
     if (secret.isEmpty) {
       setState(
         () => _errorMessage = _isOAuthActive
@@ -467,12 +480,10 @@ class _AddAccountDialogState extends ConsumerState<AddAccountDialog> {
         incomingProtocol: _incomingProtocol,
         authMode: _effectiveAuthModeString,
         imapHost: _imapHostController.text.trim(),
-        imapPort:
-            int.tryParse(_imapPortController.text.trim()) ??
-            (_incomingProtocol == 'pop3' ? 995 : 993),
+        imapPort: int.parse(_imapPortController.text.trim()),
         imapSsl: _imapSsl,
         smtpHost: _smtpHostController.text.trim(),
-        smtpPort: int.tryParse(_smtpPortController.text.trim()) ?? 465,
+        smtpPort: int.parse(_smtpPortController.text.trim()),
         smtpSsl: _smtpSsl,
       );
 
@@ -501,6 +512,11 @@ class _AddAccountDialogState extends ConsumerState<AddAccountDialog> {
 
     if (email.isEmpty || !email.contains('@')) {
       setState(() => _errorMessage = 'Please enter a valid email address');
+      return;
+    }
+    final serverSettingsError = _serverSettingsError();
+    if (serverSettingsError != null) {
+      setState(() => _errorMessage = serverSettingsError);
       return;
     }
     if (_isDuplicateAccount(email)) {
@@ -546,12 +562,10 @@ class _AddAccountDialogState extends ConsumerState<AddAccountDialog> {
             authMode: _effectiveAuthMode,
             incomingProtocol: _incomingProtocol,
             imapHost: _imapHostController.text.trim(),
-            imapPort:
-                int.tryParse(_imapPortController.text.trim()) ??
-                (_incomingProtocol == 'pop3' ? 995 : 993),
+            imapPort: int.parse(_imapPortController.text.trim()),
             imapSsl: _imapSsl,
             smtpHost: _smtpHostController.text.trim(),
-            smtpPort: int.tryParse(_smtpPortController.text.trim()) ?? 465,
+            smtpPort: int.parse(_smtpPortController.text.trim()),
             smtpSsl: _smtpSsl,
           );
 
@@ -679,17 +693,6 @@ class _AddAccountDialogState extends ConsumerState<AddAccountDialog> {
                       children: [
                         Expanded(
                           child: _ProviderCard(
-                            title: 'Google / Gmail',
-                            subtitle: 'OAuth 2.0 PKCE',
-                            icon: Icons.g_mobiledata_rounded,
-                            isSelected: _selectedProvider == ProviderType.gmail,
-                            onTap: () => _onProviderChanged(ProviderType.gmail),
-                            palette: palette,
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: _ProviderCard(
                             title: 'Outlook / Microsoft 365',
                             subtitle: 'OAuth 2.0 Website Login',
                             icon: Icons.window_rounded,
@@ -737,8 +740,8 @@ class _AddAccountDialogState extends ConsumerState<AddAccountDialog> {
                       children: [
                         Expanded(
                           child: _ProviderCard(
-                            title: 'Generic IMAP / SMTP',
-                            subtitle: 'SSL/TLS 993 / 465',
+                            title: 'IMAP',
+                            subtitle: 'SSL/TLS · Incoming and outgoing mail',
                             icon: Icons.dns_outlined,
                             isSelected:
                                 _selectedProvider == ProviderType.genericImap &&
@@ -751,8 +754,8 @@ class _AddAccountDialogState extends ConsumerState<AddAccountDialog> {
                         const SizedBox(width: 10),
                         Expanded(
                           child: _ProviderCard(
-                            title: 'Generic POP3 / SMTP',
-                            subtitle: 'SSL/TLS 995 / 465',
+                            title: 'POP',
+                            subtitle: 'SSL/TLS · Incoming and outgoing mail',
                             icon: Icons.inbox_outlined,
                             isSelected: _incomingProtocol == 'pop3',
                             onTap: () =>
@@ -851,9 +854,7 @@ class _AddAccountDialogState extends ConsumerState<AddAccountDialog> {
                         children: [
                           Expanded(
                             child: _AuthMethodTab(
-                              title: _selectedProvider == ProviderType.gmail
-                                  ? 'Google OAuth 2.0 (Browser)'
-                                  : 'OAuth 2.0 (Browser)',
+                              title: 'OAuth 2.0 (Browser)',
                               icon: Icons.open_in_browser_rounded,
                               isSelected: _useOAuth,
                               onTap: () => setState(() {
@@ -866,9 +867,7 @@ class _AddAccountDialogState extends ConsumerState<AddAccountDialog> {
                           const SizedBox(width: 10),
                           Expanded(
                             child: _AuthMethodTab(
-                              title: _selectedProvider == ProviderType.gmail
-                                  ? 'App Password (Manual)'
-                                  : 'Password (Manual)',
+                              title: 'Password (Manual)',
                               icon: Icons.key_rounded,
                               isSelected: !_useOAuth,
                               onTap: () => setState(() {
@@ -1034,39 +1033,6 @@ class _AddAccountDialogState extends ConsumerState<AddAccountDialog> {
                       Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          if (_selectedProvider == ProviderType.gmail)
-                            Container(
-                              margin: const EdgeInsets.only(bottom: 10),
-                              padding: const EdgeInsets.all(10),
-                              decoration: BoxDecoration(
-                                color: palette.accent.withValues(alpha: 0.1),
-                                borderRadius: BorderRadius.circular(8),
-                                border: Border.all(
-                                  color: palette.accent.withValues(alpha: 0.3),
-                                ),
-                              ),
-                              child: Row(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Icon(
-                                    Icons.info_outline_rounded,
-                                    size: 16,
-                                    color: palette.accent,
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Expanded(
-                                    child: Text(
-                                      'Manual App Password mode: Google requires a 16-character App Password (with 2-Step Verification turned on at myaccount.google.com/apppasswords). Or switch to Google OAuth 2.0 above.',
-                                      style: TextStyle(
-                                        color: palette.text,
-                                        fontSize: 11.5,
-                                        height: 1.35,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
                           if (_selectedProvider == ProviderType.icloud)
                             Container(
                               margin: const EdgeInsets.only(bottom: 10),
@@ -1161,9 +1127,7 @@ class _AddAccountDialogState extends ConsumerState<AddAccountDialog> {
                               ),
                             ),
                           Text(
-                            _selectedProvider == ProviderType.gmail
-                                ? 'GOOGLE APP PASSWORD (16 CHARACTERS)'
-                                : _selectedProvider == ProviderType.icloud
+                            _selectedProvider == ProviderType.icloud
                                 ? 'APPLE APP-SPECIFIC PASSWORD'
                                 : _selectedProvider == ProviderType.yahoo
                                 ? 'YAHOO APP PASSWORD'
@@ -1367,26 +1331,44 @@ class _AddAccountDialogState extends ConsumerState<AddAccountDialog> {
                         ],
                       ),
                       const SizedBox(height: 10),
-                      Row(
+                      Wrap(
+                        spacing: 16,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
-                          Checkbox(
-                            value: _imapSsl,
-                            onChanged: (v) =>
-                                setState(() => _imapSsl = v ?? true),
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Checkbox(
+                                value: _imapSsl,
+                                onChanged: (v) =>
+                                    setState(() => _imapSsl = v ?? true),
+                              ),
+                              Text(
+                                'Incoming TLS (port selects mode)',
+                                style: TextStyle(
+                                  color: palette.text,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
                           ),
-                          Text(
-                            'Incoming SSL/TLS (off = STARTTLS)',
-                            style: TextStyle(color: palette.text, fontSize: 12),
-                          ),
-                          const SizedBox(width: 16),
-                          Checkbox(
-                            value: _smtpSsl,
-                            onChanged: (v) =>
-                                setState(() => _smtpSsl = v ?? true),
-                          ),
-                          Text(
-                            'SMTP SSL/TLS (off = STARTTLS)',
-                            style: TextStyle(color: palette.text, fontSize: 12),
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Checkbox(
+                                value: _smtpSsl,
+                                onChanged: (v) =>
+                                    setState(() => _smtpSsl = v ?? true),
+                              ),
+                              Text(
+                                'SMTP TLS (port selects mode)',
+                                style: TextStyle(
+                                  color: palette.text,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
                           ),
                         ],
                       ),

@@ -784,7 +784,7 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
             ),
           ),
 
-          // 3. Bottom Settings & Local Status Footer
+          // Keep the local-save status in the sidebar footer.
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
             decoration: BoxDecoration(
@@ -796,90 +796,6 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                // Settings Main Link
-                MouseRegion(
-                  cursor: SystemMouseCursors.click,
-                  child: GestureDetector(
-                    onTap: () {
-                      ref
-                          .read(navigationProvider.notifier)
-                          .openSettings(tab: 'general');
-                    },
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.settings_outlined,
-                          size: 16,
-                          color: navState.currentSection == NavSection.settings
-                              ? palette.accent
-                              : palette.muted,
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          'Settings',
-                          style: TextStyle(
-                            color:
-                                navState.currentSection == NavSection.settings
-                                ? palette.accent
-                                : palette.text,
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-
-                const SizedBox(height: 6),
-
-                // Sublinks: Appearance, Privacy & security
-                Padding(
-                  padding: const EdgeInsets.only(left: 24),
-                  child: Wrap(
-                    spacing: 12,
-                    runSpacing: 4,
-                    children: [
-                      MouseRegion(
-                        cursor: SystemMouseCursors.click,
-                        child: GestureDetector(
-                          onTap: () {
-                            ref
-                                .read(navigationProvider.notifier)
-                                .openSettings(tab: 'appearance');
-                          },
-                          child: Text(
-                            'Appearance',
-                            style: TextStyle(
-                              color: palette.muted,
-                              fontSize: 11,
-                            ),
-                          ),
-                        ),
-                      ),
-                      MouseRegion(
-                        cursor: SystemMouseCursors.click,
-                        child: GestureDetector(
-                          onTap: () {
-                            ref
-                                .read(navigationProvider.notifier)
-                                .openSettings(tab: 'privacy');
-                          },
-                          child: Text(
-                            'Privacy & security',
-                            style: TextStyle(
-                              color: palette.muted,
-                              fontSize: 11,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-
-                const SizedBox(height: 10),
-
                 // All changes saved locally status indicator
                 Row(
                   children: [

@@ -336,6 +336,22 @@ class _ComposeViewState extends ConsumerState<ComposeView> {
     }
 
     setState(() => _isSending = true);
+    final undoSeconds = mailState.undoSendSeconds;
+    if (undoSeconds > 0) {
+      final messenger = ScaffoldMessenger.of(context);
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text('Sending in $undoSeconds seconds…'),
+          duration: Duration(seconds: undoSeconds),
+          action: SnackBarAction(
+            label: 'Undo',
+            onPressed: () =>
+                ref.read(mailProvider.notifier).cancelPendingSend(),
+          ),
+        ),
+      );
+    }
 
     try {
       await ref
@@ -348,6 +364,7 @@ class _ComposeViewState extends ConsumerState<ComposeView> {
             subject: subject.isEmpty ? '(No subject)' : subject,
             bodyText: body,
             attachments: _attachments,
+            honorUndoSendDelay: true,
           );
 
       if (mounted) {
@@ -360,6 +377,11 @@ class _ComposeViewState extends ConsumerState<ComposeView> {
             duration: Duration(seconds: 3),
           ),
         );
+      }
+    } on SendCancelledException {
+      if (mounted) {
+        setState(() => _isSending = false);
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
       }
     } catch (e) {
       if (mounted) {
@@ -420,14 +442,41 @@ class _ComposeViewState extends ConsumerState<ComposeView> {
                 // 1. Top Header Row: 'New message' & 'Save draft'
                 Row(
                   children: [
-                    Text(
-                      'New message',
-                      style: TextStyle(
-                        color: palette.text,
-                        fontSize: 24,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: -0.3,
+                    Container(
+                      width: 40,
+                      height: 40,
+                      decoration: BoxDecoration(
+                        color: palette.accent.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(12),
                       ),
+                      child: Icon(
+                        Icons.edit_outlined,
+                        color: palette.accent,
+                        size: 19,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'New message',
+                          style: TextStyle(
+                            color: palette.text,
+                            fontSize: 22,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: -0.3,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          'Compose an email',
+                          style: TextStyle(
+                            color: palette.muted,
+                            fontSize: 11.5,
+                          ),
+                        ),
+                      ],
                     ),
                     const Spacer(),
                     Text(

@@ -10,11 +10,14 @@ import 'package:celestial_mail/core/models/email_message.dart';
 import 'package:celestial_mail/core/models/email_tag.dart';
 import 'package:celestial_mail/core/models/sync_status.dart';
 import 'package:celestial_mail/core/repositories/mail_repository.dart';
+import 'package:celestial_mail/core/theme/celestial_colors.dart';
+import 'package:celestial_mail/core/widgets/custom_title_bar.dart';
 import 'package:celestial_mail/core/rules/mail_rule.dart';
 import 'package:celestial_mail/core/theme/theme_provider.dart';
 import 'package:celestial_mail/features/mail/mail_provider.dart';
 import 'package:celestial_mail/features/settings/settings_view.dart';
 import 'package:celestial_mail/features/mail/sync_monitor_panel.dart';
+
 import 'helpers/mock_local_notifier_channel.dart';
 
 class _SyncMonitorFakeRepo implements MailRepository {
@@ -99,6 +102,7 @@ class _SyncMonitorFakeRepo implements MailRepository {
     DateTime? dateFrom,
     DateTime? dateTo,
     String? quickQuery,
+    bool useIndex = false,
   }) async => const [];
 
   @override
@@ -262,6 +266,78 @@ class _SyncMonitorFakeRepo implements MailRepository {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   mockLocalNotifierChannel();
+
+  testWidgets(
+    'Global search surface follows system brightness and shows focus clearly',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1440, 120);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
+      addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+
+      final repo = _SyncMonitorFakeRepo(accounts: const []);
+
+      Widget searchBar() => ProviderScope(
+        overrides: [mailRepositoryProvider.overrideWithValue(repo)],
+        child: MaterialApp(
+          themeMode: ThemeMode.system,
+          theme: ThemeData.light().copyWith(
+            inputDecorationTheme: const InputDecorationTheme(
+              filled: true,
+              fillColor: Colors.black,
+            ),
+          ),
+          darkTheme: ThemeData.dark().copyWith(
+            inputDecorationTheme: const InputDecorationTheme(
+              filled: true,
+              fillColor: Colors.black,
+            ),
+          ),
+          home: const Scaffold(
+            body: SizedBox(height: 60, child: ActionHeaderBar()),
+          ),
+        ),
+      );
+
+      await tester.pumpWidget(searchBar());
+      await tester.pumpAndSettle();
+
+      final textField = tester.widget<TextField>(find.byType(TextField).first);
+      expect(textField.decoration?.filled, isFalse);
+      expect(textField.decoration?.fillColor, Colors.transparent);
+
+      var surface = tester.widget<AnimatedContainer>(
+        find.byKey(const ValueKey('global-mail-search-surface')),
+      );
+      var decoration = surface.decoration! as BoxDecoration;
+      expect(decoration.color, CelestialThemePalette.dark.search);
+      expect(decoration.color, isNot(Colors.black));
+
+      await tester.tap(find.byType(TextField).first);
+      await tester.pumpAndSettle();
+      surface = tester.widget<AnimatedContainer>(
+        find.byKey(const ValueKey('global-mail-search-surface')),
+      );
+      decoration = surface.decoration! as BoxDecoration;
+      expect(
+        (decoration.border! as Border).top.color,
+        CelestialColors.darkAccent,
+      );
+
+      tester.platformDispatcher.platformBrightnessTestValue = Brightness.light;
+      await tester.pumpAndSettle();
+      surface = tester.widget<AnimatedContainer>(
+        find.byKey(const ValueKey('global-mail-search-surface')),
+      );
+      decoration = surface.decoration! as BoxDecoration;
+      expect(decoration.color, CelestialThemePalette.light.search);
+      expect(
+        (decoration.border! as Border).top.color,
+        CelestialColors.lightAccent,
+      );
+    },
+  );
 
   test(
     'RulesNotifier loads rules through the injected mail repository',
@@ -478,7 +554,7 @@ void main() {
   });
 
   testWidgets(
-    'SettingsView renders Receiving and Internet Speed & Performance sections',
+    'SettingsView groups receiving and speed controls on the Network page',
     (WidgetTester tester) async {
       tester.view.physicalSize = const Size(1400, 1100);
       tester.view.devicePixelRatio = 1.0;
@@ -492,7 +568,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Mail'));
+      await tester.tap(find.text('Network'));
       await tester.pumpAndSettle();
 
       expect(find.text('RECEIVING'), findsOneWidget);
@@ -542,21 +618,45 @@ void main() {
       );
       expect(find.text('Local-first SQLite encryption'), findsNothing);
 
-      await tester.tap(find.text('Read draft Privacy Policy'));
+      await tester.tap(find.text('View Privacy Policy'));
       await tester.pumpAndSettle();
-      expect(find.text('DRAFT — requires release review'), findsOneWidget);
-      expect(find.text('Credentials'), findsOneWidget);
+      expect(find.text('DRAFT — OWNER REVIEW REQUIRED'), findsNothing);
+      expect(find.text('Publication details'), findsNothing);
+      expect(find.textContaining('To be supplied'), findsNothing);
+      expect(find.text('Privacy Policy'), findsOneWidget);
+      expect(find.text('1. Local-first data storage'), findsOneWidget);
+      expect(find.text('2. Credential handling and Windows DPAPI'), findsOneWidget);
+      expect(find.text('3. Analytics and telemetry'), findsOneWidget);
       expect(
         find.textContaining(
-          'The database and .cma archives are not encrypted by the app',
+          'does not encrypt the SQLite database or .cma archive files',
         ),
         findsOneWidget,
       );
+
+      await tester.tap(find.byTooltip('Back'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('About'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('not configured in this build'), findsNothing);
+      await tester.tap(find.text('Terms & Conditions'));
+      await tester.pumpAndSettle();
+      expect(find.text('DRAFT — OWNER REVIEW REQUIRED'), findsNothing);
+      expect(find.text('Publication details'), findsNothing);
+      expect(find.textContaining('To be set by the publisher'), findsNothing);
+      expect(find.text('Terms & Conditions'), findsOneWidget);
+      expect(find.text('1. Acceptance of terms'), findsOneWidget);
+      expect(find.text('12. Warranty disclaimer'), findsOneWidget);
+      expect(find.text('13. Limitation of liability'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Back'));
+      await tester.pumpAndSettle();
+      expect(find.text('Terms & Conditions'), findsOneWidget);
     },
   );
 
   testWidgets(
-    'Backup settings expose native CMA export, validation, and import',
+    'Storage & backup keeps native CMA export, validation, and import together',
     (WidgetTester tester) async {
       tester.view.physicalSize = const Size(1400, 1100);
       tester.view.devicePixelRatio = 1.0;
@@ -570,7 +670,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Backup & restore'));
+      await tester.tap(find.text('Storage & backup'));
       await tester.pumpAndSettle();
 
       expect(find.text('Native CELESTIAL Mail Archive (.cma)'), findsOneWidget);
@@ -597,7 +697,7 @@ void main() {
             id: 'acc_failed',
             displayName: 'Failed Mail',
             emailAddress: 'failed@example.org',
-            providerType: ProviderType.gmail,
+            providerType: ProviderType.genericImap,
             authMode: AuthMode.oauth2,
             hasCredentials: true,
             syncState: SyncConnectionState.authenticationRequired,

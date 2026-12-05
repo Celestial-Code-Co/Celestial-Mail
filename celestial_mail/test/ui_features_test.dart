@@ -58,32 +58,33 @@ void main() {
     expect(find.byType(WallpaperCanvas), findsOneWidget);
   });
 
-  testWidgets('ReceivingAccountBadge renders name, email, and connection type', (
-    tester,
-  ) async {
-    const account = EmailAccount(
-      id: 'acc_1',
-      displayName: 'Abhinav',
-      emailAddress: 'nx@gmail.com',
-      providerType: ProviderType.genericPop3,
-      authMode: AuthMode.plainPassword,
-      incomingProtocol: 'pop3',
-    );
-    await tester.pumpWidget(
-      const MaterialApp(
-        home: Scaffold(
-          body: ReceivingAccountBadge(account: account, showPrefix: true),
+  testWidgets(
+    'ReceivingAccountBadge renders name, email, and connection type',
+    (tester) async {
+      const account = EmailAccount(
+        id: 'acc_1',
+        displayName: 'Abhinav',
+        emailAddress: 'nx@example.org',
+        providerType: ProviderType.genericPop3,
+        authMode: AuthMode.plainPassword,
+        incomingProtocol: 'pop3',
+      );
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: ReceivingAccountBadge(account: account, showPrefix: true),
+          ),
         ),
-      ),
-    );
-    expect(find.text('Received by: '), findsOneWidget);
-    expect(find.text('Abhinav | nx@gmail.com | POP3'), findsOneWidget);
+      );
+      expect(find.text('Received by: '), findsOneWidget);
+      expect(find.text('Abhinav | nx@example.org | POP3'), findsOneWidget);
 
-    await tester.tap(find.text('Abhinav | nx@gmail.com | POP3'));
-    await tester.pumpAndSettle();
-    expect(find.text('Incoming Server'), findsNothing);
-    expect(find.text('Close'), findsOneWidget);
-  });
+      await tester.tap(find.text('Abhinav | nx@example.org | POP3'));
+      await tester.pumpAndSettle();
+      expect(find.text('Incoming Server'), findsNothing);
+      expect(find.text('Close'), findsOneWidget);
+    },
+  );
 
   test('MailRule serializes and deserializes multi-condition AND/OR rules', () {
     const rule = MailRule(
@@ -98,10 +99,7 @@ void main() {
           operator: RuleConditionOperator.equals,
           value: 'stripe.com',
         ),
-        RuleCondition(
-          field: RuleConditionField.hasAttachment,
-          value: 'true',
-        ),
+        RuleCondition(field: RuleConditionField.hasAttachment, value: 'true'),
       ],
       actions: [
         RuleAction(type: RuleActionType.star),

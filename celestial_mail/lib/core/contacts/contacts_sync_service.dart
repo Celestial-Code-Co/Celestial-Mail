@@ -22,7 +22,6 @@ class ContactsSyncReport {
 }
 
 /// Provider contact and profile-photo synchronization for:
-/// - Google People API (syncToken + profile photos)
 /// - Microsoft Graph Contacts API (delta query + /photo/$value)
 /// - iCloud CardDAV (PROPFIND discovery + REPORT addressbook-query + vCard PHOTO)
 class ContactsSyncService {
@@ -41,10 +40,8 @@ class ContactsSyncService {
        _storageRootOverride = storageRootOverride;
 
   static bool supportsAccount(EmailAccount acc) {
-    if (!acc.isActive || !acc.hasCredentials) return false;
-    if (acc.providerType == ProviderType.gmail &&
-        acc.authMode == AuthMode.oauth2) {
-      return true;
+    if (!acc.isActive || !acc.hasCredentials || acc.isGoogleAccount) {
+      return false;
     }
     if ((acc.providerType == ProviderType.outlook ||
             acc.providerType == ProviderType.microsoft365) &&
@@ -64,10 +61,6 @@ class ContactsSyncService {
     final settings = await _native.getSettings();
     final token = await _native.getAccountAccessCredential(acc.id);
 
-    if (acc.providerType == ProviderType.gmail &&
-        acc.authMode == AuthMode.oauth2) {
-      return _syncGooglePeople(acc, token, settings);
-    }
     if ((acc.providerType == ProviderType.outlook ||
             acc.providerType == ProviderType.microsoft365) &&
         acc.authMode == AuthMode.oauth2) {
@@ -86,10 +79,6 @@ class ContactsSyncService {
     if (!supportsAccount(acc)) return null;
     final token = await _native.getAccountAccessCredential(acc.id);
 
-    if (acc.providerType == ProviderType.gmail &&
-        acc.authMode == AuthMode.oauth2) {
-      return _pushGoogleContact(acc, token, contact);
-    }
     if ((acc.providerType == ProviderType.outlook ||
             acc.providerType == ProviderType.microsoft365) &&
         acc.authMode == AuthMode.oauth2) {
@@ -107,20 +96,7 @@ class ContactsSyncService {
     if (remoteId == null || remoteId.isEmpty || !supportsAccount(acc)) return;
     final token = await _native.getAccountAccessCredential(acc.id);
 
-    if (acc.providerType == ProviderType.gmail &&
-        acc.authMode == AuthMode.oauth2) {
-      final res = await _client.delete(
-        Uri.parse(
-          'https://people.googleapis.com/v1/$remoteId:deleteContact',
-        ),
-        headers: {'Authorization': 'Bearer $token'},
-      );
-      if (res.statusCode >= 400 && res.statusCode != 404) {
-        throw Exception(
-          'Google contact delete failed (${res.statusCode}): ${res.body}',
-        );
-      }
-    } else if ((acc.providerType == ProviderType.outlook ||
+    if ((acc.providerType == ProviderType.outlook ||
             acc.providerType == ProviderType.microsoft365) &&
         acc.authMode == AuthMode.oauth2) {
       final res = await _client.delete(
@@ -152,166 +128,6 @@ class ContactsSyncService {
         }
       }
     }
-  }
-
-  Future<ContactsSyncReport> _syncGooglePeople(
-    EmailAccount acc,
-    String token,
-    Map<String, String> settings,
-  ) async {
-    final syncTokenKey = 'contacts_sync_token.${acc.id}';
-    String? syncToken = settings[syncTokenKey];
-    int pulled = 0;
-    int deleted = 0;
-    int photosSynced = 0;
-    final errors = <String>[];
-
-    const personFields =
-        'names,emailAddresses,phoneNumbers,organizations,biographies,photos';
-    String? pageToken;
-    String? nextSyncToken;
-    var retriedFull = false;
-
-    while (true) {
-      final params = <String, String>{
-        'personFields': personFields,
-        'pageSize': '500',
-        'requestSyncToken': 'true',
-      };
-      if (syncToken != null && syncToken.isNotEmpty) {
-        params['syncToken'] = syncToken;
-      }
-      if (pageToken != null && pageToken.isNotEmpty) {
-        params['pageToken'] = pageToken;
-      }
-
-      final uri = Uri.https(
-        'people.googleapis.com',
-        '/v1/people/me/connections',
-        params,
-      );
-      final res = await _client.get(
-        uri,
-        headers: {'Authorization': 'Bearer $token'},
-      );
-
-      if (res.statusCode == 410 && !retriedFull) {
-        retriedFull = true;
-        syncToken = null;
-        pageToken = null;
-        continue;
-      }
-
-      if (res.statusCode < 200 || res.statusCode >= 300) {
-        errors.add(
-          'Google Contacts sync failed (${res.statusCode}): ${res.body}',
-        );
-        return ContactsSyncReport(
-          pulled: pulled,
-          deleted: deleted,
-          photosSynced: photosSynced,
-          errors: errors,
-        );
-      }
-
-      final data = jsonDecode(res.body) as Map<String, dynamic>;
-      final connections = data['connections'] as List<dynamic>? ?? const [];
-      for (final raw in connections) {
-        final person = raw as Map<String, dynamic>;
-        final resourceName = person['resourceName'] as String?;
-        if (resourceName == null || resourceName.isEmpty) continue;
-
-        final localId = _localContactId('gpeople', acc.id, resourceName);
-        final metadata = person['metadata'] as Map<String, dynamic>? ?? const {};
-        if (metadata['deleted'] == true) {
-          await _native.deleteContact(localId);
-          deleted++;
-          continue;
-        }
-
-        final name = _firstNonEmpty(
-          (person['names'] as List<dynamic>?)
-                  ?.map((n) => (n as Map<String, dynamic>)['displayName']?.toString())
-                  .toList() ??
-              const [],
-        );
-        final email = _firstNonEmpty(
-          (person['emailAddresses'] as List<dynamic>?)
-                  ?.map((e) => (e as Map<String, dynamic>)['value']?.toString())
-                  .toList() ??
-              const [],
-        );
-        final phone = _firstNonEmpty(
-          (person['phoneNumbers'] as List<dynamic>?)
-                  ?.map((p) => (p as Map<String, dynamic>)['value']?.toString())
-                  .toList() ??
-              const [],
-        );
-        final company = _firstNonEmpty(
-          (person['organizations'] as List<dynamic>?)
-                  ?.map((o) => (o as Map<String, dynamic>)['name']?.toString())
-                  .toList() ??
-              const [],
-        );
-        final notes = _firstNonEmpty(
-          (person['biographies'] as List<dynamic>?)
-                  ?.map((b) => (b as Map<String, dynamic>)['value']?.toString())
-                  .toList() ??
-              const [],
-        );
-
-        final displayName = name ?? email ?? resourceName;
-        String? photoPath;
-        final photos = person['photos'] as List<dynamic>? ?? const [];
-        final nonDefaultPhoto = photos
-            .cast<Map<String, dynamic>>()
-            .where((p) => p['default'] != true && (p['url']?.toString().isNotEmpty ?? false))
-            .firstOrNull;
-        final photoUrl = nonDefaultPhoto?['url']?.toString();
-        if (photoUrl != null && photoUrl.isNotEmpty) {
-          photoPath = await _downloadAndCachePhoto(
-            localId,
-            photoUrl,
-            headers: {'Authorization': 'Bearer $token'},
-          );
-          if (photoPath != null) photosSynced++;
-        }
-
-        final now = DateTime.now().millisecondsSinceEpoch;
-        await _native.saveContact(
-          ContactRecord(
-            id: localId,
-            accountId: acc.id,
-            remoteId: resourceName,
-            etag: person['etag']?.toString(),
-            displayName: displayName,
-            email: email ?? '',
-            phone: phone,
-            company: company,
-            notes: notes,
-            photoPath: photoPath,
-            createdAt: now,
-            updatedAt: now,
-          ),
-        );
-        pulled++;
-      }
-
-      nextSyncToken = data['nextSyncToken'] as String?;
-      pageToken = data['nextPageToken'] as String?;
-      if (pageToken == null || pageToken.isEmpty) break;
-    }
-
-    if (nextSyncToken != null && nextSyncToken.isNotEmpty) {
-      await _native.setSetting(syncTokenKey, nextSyncToken);
-    }
-
-    return ContactsSyncReport(
-      pulled: pulled,
-      deleted: deleted,
-      photosSynced: photosSynced,
-      errors: errors,
-    );
   }
 
   Future<ContactsSyncReport> _syncMicrosoftGraph(
@@ -364,7 +180,9 @@ class ContactsSyncService {
 
         final email = _firstNonEmpty(
           (item['emailAddresses'] as List<dynamic>?)
-                  ?.map((e) => (e as Map<String, dynamic>)['address']?.toString())
+                  ?.map(
+                    (e) => (e as Map<String, dynamic>)['address']?.toString(),
+                  )
                   .toList() ??
               const [],
         );
@@ -380,7 +198,8 @@ class ContactsSyncService {
               const []),
         ]);
         final displayName =
-            _firstNonEmpty([item['displayName']?.toString(), email]) ?? remoteId;
+            _firstNonEmpty([item['displayName']?.toString(), email]) ??
+            remoteId;
         final company = _firstNonEmpty([item['companyName']?.toString()]);
         final notes = _firstNonEmpty([item['personalNotes']?.toString()]);
 
@@ -498,16 +317,14 @@ class ContactsSyncService {
     final cached = settings[settingKey];
     if (cached != null && cached.isNotEmpty) return cached;
 
-    final propReq = http.Request(
-      'PROPFIND',
-      Uri.parse('https://contacts.icloud.com/'),
-    )
-      ..headers.addAll({
-        'Authorization': basicAuth,
-        'Depth': '0',
-        'Content-Type': 'application/xml',
-      })
-      ..body = '''<?xml version="1.0" encoding="utf-8" ?>
+    final propReq =
+        http.Request('PROPFIND', Uri.parse('https://contacts.icloud.com/'))
+          ..headers.addAll({
+            'Authorization': basicAuth,
+            'Depth': '0',
+            'Content-Type': 'application/xml',
+          })
+          ..body = '''<?xml version="1.0" encoding="utf-8" ?>
 <d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>''';
     final propRes = await http.Response.fromStream(await _client.send(propReq));
     if (propRes.statusCode < 200 || propRes.statusCode >= 300) return null;
@@ -582,72 +399,6 @@ class ContactsSyncService {
     return resolvedUrl;
   }
 
-  Future<ContactRecord?> _pushGoogleContact(
-    EmailAccount acc,
-    String token,
-    ContactRecord contact,
-  ) async {
-    final payload = <String, dynamic>{
-      if (contact.etag != null && contact.etag!.isNotEmpty) 'etag': contact.etag,
-      'names': [
-        {'givenName': contact.displayName},
-      ],
-      if (contact.email.trim().isNotEmpty)
-        'emailAddresses': [
-          {'value': contact.email.trim()},
-        ],
-      if (contact.phone != null && contact.phone!.trim().isNotEmpty)
-        'phoneNumbers': [
-          {'value': contact.phone!.trim()},
-        ],
-      if (contact.company != null && contact.company!.trim().isNotEmpty)
-        'organizations': [
-          {'name': contact.company!.trim()},
-        ],
-      if (contact.notes != null && contact.notes!.trim().isNotEmpty)
-        'biographies': [
-          {'value': contact.notes!.trim()},
-        ],
-    };
-
-    final headers = {
-      'Authorization': 'Bearer $token',
-      'Content-Type': 'application/json',
-    };
-    final remoteId = contact.remoteId;
-    final res = (remoteId == null || remoteId.isEmpty)
-        ? await _client.post(
-            Uri.parse('https://people.googleapis.com/v1/people:createContact'),
-            headers: headers,
-            body: jsonEncode(payload),
-          )
-        : await _client.patch(
-            Uri.parse(
-              'https://people.googleapis.com/v1/$remoteId:updateContact?updatePersonFields=names,emailAddresses,phoneNumbers,organizations,biographies',
-            ),
-            headers: headers,
-            body: jsonEncode(payload),
-          );
-
-    if (res.statusCode < 200 || res.statusCode >= 300) {
-      throw Exception(
-        'Google contact push failed (${res.statusCode}): ${res.body}',
-      );
-    }
-
-    final decoded = jsonDecode(res.body) as Map<String, dynamic>;
-    final newRemoteId = decoded['resourceName']?.toString() ?? remoteId;
-    final now = DateTime.now().millisecondsSinceEpoch;
-    final updated = contact.copyWith(
-      accountId: () => acc.id,
-      remoteId: () => newRemoteId,
-      etag: () => decoded['etag']?.toString(),
-      updatedAt: now,
-    );
-    await _native.saveContact(updated);
-    return updated;
-  }
-
   Future<ContactRecord?> _pushMicrosoftContact(
     EmailAccount acc,
     String token,
@@ -717,7 +468,9 @@ class ContactsSyncService {
     final uid = (contact.remoteId != null && contact.remoteId!.isNotEmpty)
         ? contact.remoteId!
         : contact.id;
-    final target = bookUrl.endsWith('/') ? '$bookUrl$uid.vcf' : '$bookUrl/$uid.vcf';
+    final target = bookUrl.endsWith('/')
+        ? '$bookUrl$uid.vcf'
+        : '$bookUrl/$uid.vcf';
     final vcard = _buildVCard(uid, contact);
 
     final req = http.Request('PUT', Uri.parse(target))
@@ -884,7 +637,9 @@ class ContactsSyncService {
     );
     await photosDir.create(recursive: true);
     final safeName = localContactId.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
-    final file = File('${photosDir.path}${Platform.pathSeparator}$safeName.$ext');
+    final file = File(
+      '${photosDir.path}${Platform.pathSeparator}$safeName.$ext',
+    );
     await file.writeAsBytes(bytes, flush: true);
     return file.path;
   }

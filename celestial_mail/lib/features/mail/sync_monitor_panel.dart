@@ -18,10 +18,13 @@ class SyncStatusBarArea extends ConsumerWidget {
     final progress = mailState.syncProgress;
     final probe = mailState.internetSpeedProbe ?? progress.internetSpeedTest;
 
-    final isError = mailState.syncConnectionState.isError;
+    final isError =
+        mailState.notifySyncErrors && mailState.syncConnectionState.isError;
     final isCancelled =
         mailState.syncConnectionState == SyncConnectionState.cancelled;
-    final dotColor = _statusDotColor(mailState.syncConnectionState, palette);
+    final dotColor = mailState.notifySyncErrors
+        ? _statusDotColor(mailState.syncConnectionState, palette)
+        : palette.statusOnline;
     final fraction = progress.progressFraction;
 
     return Column(
@@ -632,28 +635,38 @@ class _SyncMonitorExpandedPanel extends ConsumerWidget {
               // Left Card: Email Download Statistics
               Expanded(
                 child: Container(
-                  padding: const EdgeInsets.all(10),
+                  padding: const EdgeInsets.all(14),
                   decoration: BoxDecoration(
                     color: palette.soft,
-                    borderRadius: BorderRadius.circular(8),
+                    borderRadius: BorderRadius.circular(12),
                     border: Border.all(color: palette.border),
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        'EMAIL SYNCHRONIZATION PROGRESS',
-                        style: TextStyle(
-                          color: palette.muted,
-                          fontSize: 9.5,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 0.8,
-                        ),
+                      Row(
+                        children: [
+                          Icon(
+                            Icons.sync_rounded,
+                            size: 14,
+                            color: palette.accent,
+                          ),
+                          const SizedBox(width: 7),
+                          Text(
+                            'EMAIL SYNCHRONIZATION PROGRESS',
+                            style: TextStyle(
+                              color: palette.textSecondary,
+                              fontSize: 10,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 0.7,
+                            ),
+                          ),
+                        ],
                       ),
                       const SizedBox(height: 6),
                       Wrap(
-                        spacing: 18,
-                        runSpacing: 6,
+                        spacing: 22,
+                        runSpacing: 10,
                         children: [
                           _MetricCell(
                             label: 'Messages',
@@ -740,10 +753,10 @@ class _SyncMonitorExpandedPanel extends ConsumerWidget {
               // Right Card: Live Network & Controlled Internet Speed Monitor
               Expanded(
                 child: Container(
-                  padding: const EdgeInsets.all(10),
+                  padding: const EdgeInsets.all(14),
                   decoration: BoxDecoration(
                     color: palette.soft,
-                    borderRadius: BorderRadius.circular(8),
+                    borderRadius: BorderRadius.circular(12),
                     border: Border.all(color: palette.border),
                   ),
                   child: Column(
@@ -751,13 +764,19 @@ class _SyncMonitorExpandedPanel extends ConsumerWidget {
                     children: [
                       Row(
                         children: [
+                          Icon(
+                            Icons.wifi_tethering_rounded,
+                            size: 14,
+                            color: palette.accent,
+                          ),
+                          const SizedBox(width: 7),
                           Text(
                             'NETWORK & SPEED MONITOR',
                             style: TextStyle(
-                              color: palette.muted,
-                              fontSize: 9.5,
+                              color: palette.textSecondary,
+                              fontSize: 10,
                               fontWeight: FontWeight.w700,
-                              letterSpacing: 0.8,
+                              letterSpacing: 0.7,
                             ),
                           ),
                           const Spacer(),
@@ -789,7 +808,7 @@ class _SyncMonitorExpandedPanel extends ConsumerWidget {
                               child: GestureDetector(
                                 onTap: () => ref
                                     .read(navigationProvider.notifier)
-                                    .openSettings(tab: 'mail'),
+                                    .openSettings(tab: 'network'),
                                 child: Text(
                                   'Configure Speed Test',
                                   style: TextStyle(
@@ -804,8 +823,8 @@ class _SyncMonitorExpandedPanel extends ConsumerWidget {
                       ),
                       const SizedBox(height: 6),
                       Wrap(
-                        spacing: 18,
-                        runSpacing: 6,
+                        spacing: 22,
+                        runSpacing: 10,
                         children: [
                           _MetricCell(
                             label: 'Connection status',
@@ -907,13 +926,13 @@ class _MetricCell extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Text(label, style: TextStyle(color: palette.muted, fontSize: 9.5)),
+        Text(label, style: TextStyle(color: palette.muted, fontSize: 10)),
         const SizedBox(height: 1),
         Text(
           value,
           style: TextStyle(
             color: valueColor,
-            fontSize: 11.5,
+            fontSize: 12,
             fontWeight: FontWeight.w600,
             fontFeatures: const [FontFeature.tabularFigures()],
           ),

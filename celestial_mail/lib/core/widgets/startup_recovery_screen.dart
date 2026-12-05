@@ -303,10 +303,11 @@ class StartupRecoveryScreen extends StatelessWidget {
               DragToMoveArea(
                 child: Row(
                   children: [
-                    const Icon(
-                      Icons.mail_outline_rounded,
-                      color: CelestialColors.darkAccent,
-                      size: 22,
+                    Image.asset(
+                      'assets/images/CelestialMail_Logo_44x44.png',
+                      width: 22,
+                      height: 22,
+                      fit: BoxFit.contain,
                     ),
                     const SizedBox(width: 8),
                     const Text(

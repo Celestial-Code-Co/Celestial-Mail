@@ -9,7 +9,10 @@ import '../models/task_item.dart';
 
 /// Explicit demonstration dataset ONLY available when compiled with
 /// `--dart-define=CELESTIAL_DEMO_MODE=true`. Never enabled in production.
-const bool kEnableDemoMode = bool.fromEnvironment('CELESTIAL_DEMO_MODE', defaultValue: false);
+const bool kEnableDemoMode = bool.fromEnvironment(
+  'CELESTIAL_DEMO_MODE',
+  defaultValue: false,
+);
 
 class SampleMailData {
   static final List<EmailAccount> accounts = [
@@ -21,15 +24,6 @@ class SampleMailData {
       authMode: AuthMode.oauth2,
       isDefault: true,
       unreadCount: 12,
-    ),
-    const EmailAccount(
-      id: 'acc_gmail',
-      displayName: 'Personal · Gmail',
-      emailAddress: 'alex.personal@gmail.com',
-      providerType: ProviderType.gmail,
-      authMode: AuthMode.oauth2,
-      isDefault: false,
-      unreadCount: 0,
     ),
   ];
 

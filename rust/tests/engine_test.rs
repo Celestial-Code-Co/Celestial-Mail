@@ -14,6 +14,94 @@ use celestial_mail_engine::storage::db::MailDatabase;
 use celestial_mail_engine::storage::models::*;
 
 #[test]
+fn test_full_text_index_toggle_uses_indexed_and_broad_matching() {
+    let mut db_path = temp_dir();
+    db_path.push(format!("test_search_index_{}.db", Uuid::new_v4().simple()));
+    let account_id = format!("search_{}", Uuid::new_v4().simple());
+    let db = MailDatabase::new(&db_path).unwrap();
+    db.insert_account(&AccountRecord {
+        id: account_id.clone(),
+        email: "search@example.org".to_string(),
+        display_name: "Search Test".to_string(),
+        provider_type: "genericImap".to_string(),
+        incoming_protocol: "imap".to_string(),
+        auth_mode: "password".to_string(),
+        imap_host: "imap.example.org".to_string(),
+        imap_port: 993,
+        imap_ssl: true,
+        smtp_host: "smtp.example.org".to_string(),
+        smtp_port: 465,
+        smtp_ssl: true,
+        is_active: true,
+        created_at: 1_700_000_000_000,
+    })
+    .unwrap();
+    let folder_id = db
+        .ensure_account_folder(&account_id, "inbox", "Inbox", "INBOX")
+        .unwrap();
+    db.save_messages_batch(&[MessageRecord {
+        id: "search_index_message".to_string(),
+        account_id,
+        folder_id,
+        server_uid: 1,
+        server_uidl: None,
+        sender_name: "Lunar Research".to_string(),
+        sender_address: "research@example.org".to_string(),
+        to_recipients: vec!["search@example.org".to_string()],
+        cc_recipients: Vec::new(),
+        bcc_recipients: Vec::new(),
+        subject: "Rocket launch update".to_string(),
+        snippet: "Launch window confirmed".to_string(),
+        body_text: "The rocket is ready for launch.".to_string(),
+        body_html: None,
+        timestamp: 1_700_000_000_000,
+        is_read: false,
+        is_starred: false,
+        is_important: false,
+        is_draft: false,
+        has_attachments: false,
+        size_bytes: 128,
+        attachments: Vec::new(),
+        tag_ids: Vec::new(),
+    }])
+    .unwrap();
+
+    let make_query = |term: &str, use_index: bool| SearchQuery {
+        sender: None,
+        recipient: None,
+        subject: None,
+        body: None,
+        account_id: None,
+        tag_id: None,
+        has_attachments: None,
+        is_read: None,
+        date_from_ms: None,
+        date_to_ms: None,
+        quick_query: Some(term.to_string()),
+        use_index: Some(use_index),
+        limit: Some(50),
+    };
+
+    assert_eq!(
+        db.search_messages(&make_query("rocket", true))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(db
+        .search_messages(&make_query("ock", true))
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        db.search_messages(&make_query("ock", false)).unwrap().len(),
+        1
+    );
+
+    drop(db);
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[test]
 fn test_database_account_persistence_and_restart() {
     let mut db_path = temp_dir();
     db_path.push(format!("test_mail_{}.db", Uuid::new_v4().simple()));

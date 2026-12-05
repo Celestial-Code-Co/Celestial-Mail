@@ -3,6 +3,8 @@ use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use serde::{Deserialize, Serialize};
 
+use crate::protocols::{is_loopback_test_endpoint, validate_endpoint};
+
 pub struct SmtpSessionConfig {
     pub host: String,
     pub port: u16,
@@ -34,10 +36,34 @@ pub struct SendEmailRequest {
 
 pub struct CelestialSmtpClient;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SmtpSecurityMode {
+    ImplicitTls,
+    StartTls,
+    Plaintext,
+}
+
 impl CelestialSmtpClient {
+    fn security_mode(config: &SmtpSessionConfig) -> SmtpSecurityMode {
+        if config.port == 465 || (config.ssl && config.port != 587 && config.port != 2525) {
+            SmtpSecurityMode::ImplicitTls
+        } else if matches!(config.port, 25 | 587 | 2525)
+            || !is_loopback_test_endpoint(&config.host, config.port)
+        {
+            SmtpSecurityMode::StartTls
+        } else {
+            SmtpSecurityMode::Plaintext
+        }
+    }
+
     fn build_transport(
         config: &SmtpSessionConfig,
     ) -> Result<AsyncSmtpTransport<Tokio1Executor>, String> {
+        validate_endpoint(&config.host, config.port, "SMTP")?;
+        if config.username.trim().is_empty() {
+            return Err("SMTP username is required".to_string());
+        }
+
         let creds = Credentials::new(config.username.clone(), config.password.clone());
         let auth_mechs = if config.use_oauth2 {
             vec![Mechanism::Xoauth2]
@@ -45,35 +71,35 @@ impl CelestialSmtpClient {
             vec![Mechanism::Plain, Mechanism::Login]
         };
 
-        // Port 465 or explicit SSL on non-STARTTLS ports uses implicit TLS (`relay`).
-        // Port 587 (or explicit STARTTLS port 2525) upgrades via STARTTLS (`starttls_relay`).
-        // Plain TCP without TLS is only allowed when `ssl = false` on non-standard ports (e.g. loopback tests).
-        if config.port == 465 || (config.ssl && config.port != 587 && config.port != 2525) {
-            Ok(AsyncSmtpTransport::<Tokio1Executor>::relay(&config.host)
-                .map_err(|e| format!("SMTP relay configuration failed: {}", e))?
-                .port(config.port)
-                .credentials(creds)
-                .authentication(auth_mechs)
-                .timeout(Some(std::time::Duration::from_secs(20)))
-                .build())
-        } else if config.port == 587 || config.port == 2525 || config.ssl {
-            Ok(
-                AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.host)
-                    .map_err(|e| format!("SMTP STARTTLS configuration failed: {}", e))?
+        match Self::security_mode(config) {
+            SmtpSecurityMode::ImplicitTls => {
+                Ok(AsyncSmtpTransport::<Tokio1Executor>::relay(&config.host)
+                    .map_err(|e| format!("SMTP TLS configuration failed: {}", e))?
                     .port(config.port)
                     .credentials(creds)
                     .authentication(auth_mechs)
                     .timeout(Some(std::time::Duration::from_secs(20)))
-                    .build(),
-            )
-        } else {
-            let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&config.host)
-                .port(config.port)
-                .timeout(Some(std::time::Duration::from_secs(20)));
-            if !config.password.is_empty() || config.use_oauth2 {
-                builder = builder.credentials(creds).authentication(auth_mechs);
+                    .build())
             }
-            Ok(builder.build())
+            SmtpSecurityMode::StartTls => Ok(AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(
+                &config.host,
+            )
+            .map_err(|e| format!("SMTP STARTTLS configuration failed: {}", e))?
+            .port(config.port)
+            .credentials(creds)
+            .authentication(auth_mechs)
+            .timeout(Some(std::time::Duration::from_secs(20)))
+            .build()),
+            SmtpSecurityMode::Plaintext => {
+                let mut builder =
+                    AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&config.host)
+                        .port(config.port)
+                        .timeout(Some(std::time::Duration::from_secs(20)));
+                if !config.password.is_empty() || config.use_oauth2 {
+                    builder = builder.credentials(creds).authentication(auth_mechs);
+                }
+                Ok(builder.build())
+            }
         }
     }
 
@@ -179,5 +205,53 @@ impl CelestialSmtpClient {
             .map_err(|e| format!("Failed to send email via SMTP: {}", e))?;
 
         Ok(format!("Sent successfully: {:?}", response))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CelestialSmtpClient, SmtpSecurityMode, SmtpSessionConfig};
+
+    fn config(host: &str, port: u16, ssl: bool) -> SmtpSessionConfig {
+        SmtpSessionConfig {
+            host: host.to_string(),
+            port,
+            ssl,
+            username: "user@example.test".to_string(),
+            password: "password".to_string(),
+            use_oauth2: false,
+        }
+    }
+
+    #[test]
+    fn standard_and_custom_remote_smtp_use_tls() {
+        assert_eq!(
+            CelestialSmtpClient::security_mode(&config("smtp.example.test", 465, false)),
+            SmtpSecurityMode::ImplicitTls
+        );
+        assert_eq!(
+            CelestialSmtpClient::security_mode(&config("smtp.example.test", 587, false)),
+            SmtpSecurityMode::StartTls
+        );
+        assert_eq!(
+            CelestialSmtpClient::security_mode(&config("smtp.example.test", 25, false)),
+            SmtpSecurityMode::StartTls
+        );
+        assert_eq!(
+            CelestialSmtpClient::security_mode(&config("smtp.example.test", 8465, false)),
+            SmtpSecurityMode::StartTls
+        );
+    }
+
+    #[test]
+    fn plaintext_smtp_remains_available_for_loopback_test_servers() {
+        assert_eq!(
+            CelestialSmtpClient::security_mode(&config("127.0.0.1", 50000, false)),
+            SmtpSecurityMode::Plaintext
+        );
+        assert_eq!(
+            CelestialSmtpClient::security_mode(&config("127.0.0.1", 1025, false)),
+            SmtpSecurityMode::StartTls
+        );
     }
 }

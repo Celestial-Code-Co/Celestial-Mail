@@ -11,6 +11,7 @@ import 'package:celestial_mail/core/models/sync_status.dart';
 import 'package:celestial_mail/core/rust/native_mail_service.dart';
 import 'package:celestial_mail/core/theme/theme_provider.dart';
 import 'package:celestial_mail/features/mail/mail_provider.dart';
+
 import 'helpers/mock_local_notifier_channel.dart';
 
 Future<(ServerSocket, int)> _startControlledImapServer(
@@ -351,13 +352,13 @@ void main() {
 
     // 6. Verify OAuth2 auth_mode + settings persist cleanly in SQLite
     await NativeMailService.instance.setSetting(
-      'oauth.client_id.gmail',
-      'test-client-id.apps.googleusercontent.com',
+      'oauth.client_id.microsoft365',
+      'test-microsoft-client-id',
     );
     final savedSettings = await NativeMailService.instance.getSettings();
     expect(
-      savedSettings['oauth.client_id.gmail'],
-      'test-client-id.apps.googleusercontent.com',
+      savedSettings['oauth.client_id.microsoft365'],
+      'test-microsoft-client-id',
     );
 
     await NativeMailService.instance.updateAccount(

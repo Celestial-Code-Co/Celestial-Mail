@@ -9,6 +9,7 @@ use crate::protocols::pop3::{CelestialPop3Client, Pop3SessionConfig, Pop3SyncOpt
 use crate::protocols::smtp::{
     CelestialSmtpClient, OutboxAttachment, SendEmailRequest, SmtpSessionConfig,
 };
+use crate::providers::provider_config::{ProviderRegistry, GOOGLE_INTEGRATION_DISABLED_ERROR};
 use crate::storage::db::MailDatabase;
 use crate::storage::models::*;
 use crate::synchronization::telemetry::{
@@ -130,8 +131,6 @@ impl SyncEngine {
                 } else {
                     " Re-authorize your account with OAuth in Settings > Accounts."
                 }
-            } else if email_lower.ends_with("@gmail.com") {
-                " For Gmail manual login, use a 16-character Google App Password or switch to Google OAuth 2.0."
             } else {
                 " Check your username and password in Account Settings."
             };
@@ -291,6 +290,36 @@ impl SyncEngine {
 
         let now_ms = chrono::Utc::now().timestamp_millis();
 
+        if ProviderRegistry::is_google_mail_auth_disabled(
+            &acc.email,
+            &acc.provider_type,
+            &acc.auth_mode,
+        ) {
+            let message = GOOGLE_INTEGRATION_DISABLED_ERROR.to_string();
+            let _ = self
+                .db
+                .update_account_sync_status(&AccountSyncStatusRecord {
+                    account_id: acc.id.clone(),
+                    last_sync_time: 0,
+                    sync_status: "sync_paused".to_string(),
+                    last_error: None,
+                    messages_retrieved: 0,
+                    messages_updated: 0,
+                });
+            return Ok(SyncResultRecord {
+                account_id: acc.id,
+                status: "sync_paused".to_string(),
+                message,
+                messages_retrieved: 0,
+                messages_updated: 0,
+                errors: Vec::new(),
+                timestamp_ms: now_ms,
+                total_bytes_downloaded: 0,
+                elapsed_ms: 0,
+                average_bytes_per_sec: 0.0,
+            });
+        }
+
         if !acc.is_active {
             let res = SyncResultRecord {
                 account_id: acc.id.clone(),
@@ -324,8 +353,6 @@ impl SyncEngine {
                 _ => {
                     let hint = if acc.auth_mode.eq_ignore_ascii_case("oauth2") {
                         " Please sign in with OAuth in Account Settings."
-                    } else if acc.email.to_lowercase().ends_with("@gmail.com") {
-                        " Please sign in with Google OAuth or enter a 16-character App Password in Account Settings."
                     } else {
                         " Please enter your password in Account Settings."
                     };
@@ -674,16 +701,8 @@ impl SyncEngine {
         }
 
         // 2. IMAP Protocol Sync (single reused session across folder discovery + all folders)
-        let effective_imap_host = if (acc.imap_host == "pop.gmail.com" || acc.imap_host.is_empty())
-            && (acc.provider_type == "gmail" || acc.email.to_lowercase().ends_with("@gmail.com"))
-        {
-            "imap.gmail.com".to_string()
-        } else {
-            acc.imap_host.clone()
-        };
-
         let imap_config = ImapSessionConfig {
-            host: effective_imap_host.clone(),
+            host: acc.imap_host.clone(),
             port: acc.imap_port,
             ssl: acc.imap_ssl,
             username: acc.email.clone(),
@@ -700,7 +719,7 @@ impl SyncEngine {
                     let (status, friendly) = Self::classify_error(
                         &err,
                         &acc.email,
-                        &effective_imap_host,
+                        &acc.imap_host,
                         acc.imap_port,
                         &acc.auth_mode,
                     );
@@ -738,7 +757,7 @@ impl SyncEngine {
 
         self.telemetry.set_phase(
             SyncPhase::DiscoveringMessages,
-            format!("Listing folders on {}...", effective_imap_host),
+            format!("Listing folders on {}...", acc.imap_host),
         );
 
         let discovered_folders =
@@ -754,7 +773,7 @@ impl SyncEngine {
                     let (status, friendly) = Self::classify_error(
                         &err,
                         &acc.email,
-                        &effective_imap_host,
+                        &acc.imap_host,
                         acc.imap_port,
                         &acc.auth_mode,
                     );
@@ -906,7 +925,7 @@ impl SyncEngine {
             let (status, friendly) = Self::classify_error(
                 &folder_errors[0],
                 &acc.email,
-                &effective_imap_host,
+                &acc.imap_host,
                 acc.imap_port,
                 &acc.auth_mode,
             );
@@ -1080,6 +1099,14 @@ impl SyncEngine {
         acc: &AccountRecord,
         password: &str,
     ) -> Result<u32, String> {
+        if ProviderRegistry::is_google_mail_auth_disabled(
+            &acc.email,
+            &acc.provider_type,
+            &acc.auth_mode,
+        ) {
+            return Err(GOOGLE_INTEGRATION_DISABLED_ERROR.to_string());
+        }
+
         let pending = self.db.get_pending_outbox().map_err(|e| e.to_string())?;
         let now_ms = chrono::Utc::now().timestamp_millis();
         let account_pending: Vec<_> = pending
@@ -1305,6 +1332,13 @@ impl SyncEngine {
             .get_account(&account_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("Account {} not found", account_id))?;
+        if ProviderRegistry::is_google_mail_auth_disabled(
+            &acc.email,
+            &acc.provider_type,
+            &acc.auth_mode,
+        ) {
+            return Err(GOOGLE_INTEGRATION_DISABLED_ERROR.to_string());
+        }
 
         let stored_secret = CredentialVault::get_secret(&account_id)
             .map_err(|_| format!("Missing credentials for {}", acc.email))?;
@@ -1312,16 +1346,8 @@ impl SyncEngine {
             OAuthTokenManager::resolve_secret(Some(&account_id), &acc.auth_mode, &stored_secret)
                 .await?;
 
-        let effective_imap_host = if (acc.imap_host == "pop.gmail.com" || acc.imap_host.is_empty())
-            && (acc.provider_type == "gmail" || acc.email.to_lowercase().ends_with("@gmail.com"))
-        {
-            "imap.gmail.com".to_string()
-        } else {
-            acc.imap_host.clone()
-        };
-
         let imap_config = ImapSessionConfig {
-            host: effective_imap_host,
+            host: acc.imap_host.clone(),
             port: acc.imap_port,
             ssl: acc.imap_ssl,
             username: acc.email.clone(),
@@ -1359,7 +1385,14 @@ impl SyncEngine {
         for acc in accounts {
             let is_pop3 = acc.incoming_protocol.eq_ignore_ascii_case("pop3")
                 || acc.provider_type.to_lowercase().contains("pop");
-            if !acc.is_active || is_pop3 {
+            if !acc.is_active
+                || is_pop3
+                || ProviderRegistry::is_google_mail_auth_disabled(
+                    &acc.email,
+                    &acc.provider_type,
+                    &acc.auth_mode,
+                )
+            {
                 continue;
             }
 
@@ -1394,6 +1427,13 @@ impl SyncEngine {
                         Ok(Some(a)) if a.is_active => a,
                         _ => break,
                     };
+                    if ProviderRegistry::is_google_mail_auth_disabled(
+                        &current_acc.email,
+                        &current_acc.provider_type,
+                        &current_acc.auth_mode,
+                    ) {
+                        break;
+                    }
 
                     let secret = match CredentialVault::get_secret(&account_id) {
                         Ok(s) if !s.trim().is_empty() => s,
@@ -1417,18 +1457,8 @@ impl SyncEngine {
                         }
                     };
 
-                    let host = if (current_acc.imap_host == "pop.gmail.com"
-                        || current_acc.imap_host.is_empty())
-                        && (current_acc.provider_type == "gmail"
-                            || current_acc.email.to_lowercase().ends_with("@gmail.com"))
-                    {
-                        "imap.gmail.com".to_string()
-                    } else {
-                        current_acc.imap_host.clone()
-                    };
-
                     let config = ImapSessionConfig {
-                        host,
+                        host: current_acc.imap_host.clone(),
                         port: current_acc.imap_port,
                         ssl: current_acc.imap_ssl,
                         username: current_acc.email.clone(),

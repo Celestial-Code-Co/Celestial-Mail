@@ -1,3 +1,5 @@
+import 'dart:ui' show ImageFilter;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:window_manager/window_manager.dart';
@@ -49,10 +51,11 @@ class _WindowTitleBarState extends ConsumerState<WindowTitleBar> {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(
-                  Icons.mail_outline_rounded,
-                  size: 16,
-                  color: palette.muted,
+                Image.asset(
+                  'assets/images/CelestialMail_Logo_44x44.png',
+                  width: 18,
+                  height: 18,
+                  fit: BoxFit.contain,
                 ),
                 const SizedBox(width: 8),
                 Text(
@@ -88,7 +91,7 @@ class _WindowTitleBarState extends ConsumerState<WindowTitleBar> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Text(
-                  'Local-first · No ads. No tracking.',
+                  'Local-first · Remote images are under your control',
                   style: TextStyle(
                     color: palette.muted,
                     fontSize: 11,
@@ -211,12 +214,44 @@ class ActionHeaderBar extends ConsumerStatefulWidget {
 class _ActionHeaderBarState extends ConsumerState<ActionHeaderBar> {
   final TextEditingController _searchCtrl = TextEditingController();
   final FocusNode _searchFocusNode = FocusNode();
+  bool _useSearchIndex = true;
+  bool _isSearchHovered = false;
+  bool _isSearchFocused = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _searchFocusNode.addListener(_handleSearchFocusChanged);
+  }
+
+  void _handleSearchFocusChanged() {
+    final hasFocus = _searchFocusNode.hasFocus;
+    if (mounted && _isSearchFocused != hasFocus) {
+      setState(() => _isSearchFocused = hasFocus);
+    }
+  }
 
   @override
   void dispose() {
+    _searchFocusNode.removeListener(_handleSearchFocusChanged);
     _searchCtrl.dispose();
     _searchFocusNode.dispose();
     super.dispose();
+  }
+
+  Future<void> _submitGlobalSearch(String value) async {
+    final query = value.trim();
+    if (query.isEmpty) return;
+    try {
+      await ref
+          .read(mailProvider.notifier)
+          .performAdvancedSearch(quickQuery: query, useIndex: _useSearchIndex);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Search failed: $error')));
+      }
+    }
   }
 
   @override
@@ -296,121 +331,165 @@ class _ActionHeaderBarState extends ConsumerState<ActionHeaderBar> {
 
           // Search your mail input field with Ctrl K badge
           Expanded(
-            child: Container(
-              height: 40,
-              constraints: const BoxConstraints(maxWidth: 580),
-              decoration: BoxDecoration(
-                color: palette.search,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: palette.searchBorder, width: 1.0),
-              ),
-              child: Row(
-                children: [
-                  const SizedBox(width: 12),
-                  Icon(Icons.search_rounded, size: 18, color: palette.muted),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: TextField(
-                      controller: _searchCtrl,
-                      focusNode: _searchFocusNode,
-                      style: TextStyle(color: palette.text, fontSize: 13),
-                      onChanged: (val) {
-                        ref
-                            .read(navigationProvider.notifier)
-                            .setSection(NavSection.mail);
-                        final mailNotifier = ref.read(mailProvider.notifier);
-                        if (mailState.isComposeOpen)
-                          mailNotifier.closeCompose();
-                        if (mailState.isAdvancedSearchOpen)
-                          mailNotifier.closeAdvancedSearch();
-                        mailNotifier.setSearchQuery(val);
-                      },
-                      decoration: InputDecoration(
-                        hintText: 'Search your mail',
-                        hintStyle: TextStyle(
-                          color: palette.muted,
-                          fontSize: 13,
-                        ),
-                        border: InputBorder.none,
-                        isDense: true,
-                        contentPadding: EdgeInsets.zero,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(12),
+              child: BackdropFilter(
+                filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+                child: MouseRegion(
+                  cursor: SystemMouseCursors.text,
+                  onEnter: (_) => setState(() => _isSearchHovered = true),
+                  onExit: (_) => setState(() => _isSearchHovered = false),
+                  child: AnimatedContainer(
+                    key: const ValueKey('global-mail-search-surface'),
+                    duration: const Duration(milliseconds: 180),
+                    curve: Curves.easeOut,
+                    height: 40,
+                    constraints: const BoxConstraints(maxWidth: 580),
+                    decoration: BoxDecoration(
+                      color: palette.search,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: _isSearchFocused
+                            ? palette.accent
+                            : palette.searchBorder,
+                        width: _isSearchFocused ? 1.5 : 1.0,
                       ),
+                      boxShadow: _isSearchFocused
+                          ? [
+                              BoxShadow(
+                                color: palette.accent.withValues(alpha: 0.24),
+                                blurRadius: 14,
+                                spreadRadius: 0.5,
+                                offset: const Offset(0, 2),
+                              ),
+                            ]
+                          : _isSearchHovered
+                          ? [
+                              BoxShadow(
+                                color: palette.accent.withValues(alpha: 0.09),
+                                blurRadius: 9,
+                                offset: const Offset(0, 2),
+                              ),
+                            ]
+                          : const [],
                     ),
-                  ),
-                  if (_searchCtrl.text.isNotEmpty ||
-                      mailState.isSearchResultsActive)
-                    MouseRegion(
-                      cursor: SystemMouseCursors.click,
-                      child: GestureDetector(
-                        onTap: () {
-                          _searchCtrl.clear();
-                          ref.read(mailProvider.notifier).clearSearchResults();
-                        },
-                        child: Tooltip(
-                          message: 'Clear search',
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 4,
-                            ),
-                            child: Icon(
-                              Icons.close_rounded,
-                              size: 16,
-                              color: palette.muted,
+                    child: Row(
+                      children: [
+                        const SizedBox(width: 12),
+                        Icon(
+                          Icons.search_rounded,
+                          size: 18,
+                          color: _isSearchFocused
+                              ? palette.accent
+                              : palette.textSecondary,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: TextField(
+                            controller: _searchCtrl,
+                            focusNode: _searchFocusNode,
+                            cursorColor: palette.accent,
+                            style: TextStyle(color: palette.text, fontSize: 13),
+                            onSubmitted: _submitGlobalSearch,
+                            onChanged: (val) {
+                              ref
+                                  .read(navigationProvider.notifier)
+                                  .setSection(NavSection.mail);
+                              final mailNotifier = ref.read(
+                                mailProvider.notifier,
+                              );
+                              if (mailState.isComposeOpen) {
+                                mailNotifier.closeCompose();
+                              }
+                              if (mailState.isAdvancedSearchOpen) {
+                                mailNotifier.closeAdvancedSearch();
+                              }
+                              mailNotifier.setSearchQuery(val);
+                            },
+                            decoration: InputDecoration(
+                              hintText: 'Search your mail',
+                              hintStyle: TextStyle(
+                                color: palette.textSecondary,
+                                fontSize: 13,
+                              ),
+                              filled: false,
+                              fillColor: Colors.transparent,
+                              border: InputBorder.none,
+                              isDense: true,
+                              contentPadding: EdgeInsets.zero,
                             ),
                           ),
                         ),
-                      ),
-                    ),
-                  // Advanced Filter / Search button
-                  MouseRegion(
-                    cursor: SystemMouseCursors.click,
-                    child: GestureDetector(
-                      onTap: () {
-                        ref
-                            .read(navigationProvider.notifier)
-                            .setSection(NavSection.mail);
-                        ref.read(mailProvider.notifier).openAdvancedSearch();
-                      },
-                      child: Tooltip(
-                        message: 'Advanced Search Options',
-                        child: Container(
+                        if (_searchCtrl.text.isNotEmpty ||
+                            mailState.isSearchResultsActive)
+                          _HeaderSearchIconButton(
+                            icon: Icons.close_rounded,
+                            tooltip: 'Clear search',
+                            color: palette.textSecondary,
+                            palette: palette,
+                            onPressed: () {
+                              _searchCtrl.clear();
+                              ref
+                                  .read(mailProvider.notifier)
+                                  .clearSearchResults();
+                            },
+                          ),
+                        _HeaderSearchIconButton(
+                          icon: Icons.storage_rounded,
+                          tooltip: _useSearchIndex
+                              ? 'Indexed full-text search is on. Press Enter to search all local mail.'
+                              : 'Indexed full-text search is off. Press Enter to use a broad match.',
+                          color: _useSearchIndex
+                              ? palette.accent
+                              : palette.textSecondary,
+                          palette: palette,
+                          selected: _useSearchIndex,
+                          onPressed: () => setState(
+                            () => _useSearchIndex = !_useSearchIndex,
+                          ),
+                        ),
+                        _HeaderSearchIconButton(
+                          icon: Icons.tune_rounded,
+                          tooltip: 'Advanced Search Options',
+                          color: palette.textSecondary,
+                          palette: palette,
+                          onPressed: () {
+                            ref
+                                .read(navigationProvider.notifier)
+                                .setSection(NavSection.mail);
+                            ref
+                                .read(mailProvider.notifier)
+                                .openAdvancedSearch();
+                          },
+                        ),
+                        const SizedBox(width: 4),
+                        Container(
+                          margin: const EdgeInsets.only(right: 10),
                           padding: const EdgeInsets.symmetric(
                             horizontal: 6,
-                            vertical: 4,
+                            vertical: 3,
                           ),
-                          child: Icon(
-                            Icons.tune_rounded,
-                            size: 16,
-                            color: palette.muted,
+                          decoration: BoxDecoration(
+                            color: palette.soft,
+                            borderRadius: BorderRadius.circular(5),
+                            border: Border.all(
+                              color: palette.border,
+                              width: 1.0,
+                            ),
+                          ),
+                          child: Text(
+                            'Ctrl K',
+                            style: TextStyle(
+                              color: palette.textSecondary,
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
                         ),
-                      ),
+                      ],
                     ),
                   ),
-                  const SizedBox(width: 6),
-                  // Ctrl K badge
-                  Container(
-                    margin: const EdgeInsets.only(right: 10),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 3,
-                    ),
-                    decoration: BoxDecoration(
-                      color: palette.soft,
-                      borderRadius: BorderRadius.circular(5),
-                      border: Border.all(color: palette.border, width: 1.0),
-                    ),
-                    child: Text(
-                      'Ctrl K',
-                      style: TextStyle(
-                        color: palette.muted,
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                ],
+                ),
               ),
             ),
           ),
@@ -642,6 +721,33 @@ class _ActionHeaderBarState extends ConsumerState<ActionHeaderBar> {
                   borderRadius: BorderRadius.circular(8),
                   onTap: () {
                     Navigator.pop(ctx);
+                    ref.read(navigationProvider.notifier).openSettings();
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 9,
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.settings_outlined,
+                          size: 16,
+                          color: palette.muted,
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          'Settings',
+                          style: TextStyle(color: palette.text, fontSize: 12.5),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () {
+                    Navigator.pop(ctx);
                     showDialog(
                       context: context,
                       barrierColor: Colors.black.withValues(alpha: 0.65),
@@ -738,6 +844,46 @@ class _HeaderIconButtonState extends State<_HeaderIconButton> {
                   ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _HeaderSearchIconButton extends StatelessWidget {
+  final IconData icon;
+  final String tooltip;
+  final Color color;
+  final CelestialThemePalette palette;
+  final VoidCallback onPressed;
+  final bool selected;
+
+  const _HeaderSearchIconButton({
+    required this.icon,
+    required this.tooltip,
+    required this.color,
+    required this.palette,
+    required this.onPressed,
+    this.selected = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return IconButton(
+      tooltip: tooltip,
+      onPressed: onPressed,
+      icon: Icon(icon, size: 16),
+      visualDensity: VisualDensity.compact,
+      style: IconButton.styleFrom(
+        foregroundColor: color,
+        backgroundColor: selected
+            ? palette.accent.withValues(alpha: 0.14)
+            : Colors.transparent,
+        hoverColor: palette.hover.withValues(alpha: 0.88),
+        focusColor: palette.accent.withValues(alpha: 0.22),
+        padding: EdgeInsets.zero,
+        minimumSize: const Size(30, 30),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
       ),
     );
   }

@@ -164,9 +164,8 @@ fn evaluate_condition(cond: &RuleCondition, msg: &MessageRecord) -> bool {
             let text = msg.body_text.to_lowercase();
             let snip = msg.snippet.to_lowercase();
             let html = msg.body_html.as_deref().unwrap_or("").to_lowercase();
-            let matched = text.contains(&needle)
-                || snip.contains(&needle)
-                || html.contains(&needle);
+            let matched =
+                text.contains(&needle) || snip.contains(&needle) || html.contains(&needle);
             if op == "not_contains" {
                 !matched
             } else {
@@ -294,10 +293,9 @@ pub fn apply_rules_to_messages(
                         if !action.value.trim().is_empty() {
                             match db.toggle_message_tag(&msg.id, &action.value) {
                                 Ok(_) => result.actions_applied += 1,
-                                Err(e) => result.errors.push(format!(
-                                    "Rule '{}': tag failed: {}",
-                                    rule.name, e
-                                )),
+                                Err(e) => result
+                                    .errors
+                                    .push(format!("Rule '{}': tag failed: {}", rule.name, e)),
                             }
                         }
                     }
@@ -347,7 +345,12 @@ pub fn apply_rules_to_messages(
                         }
                     }
                     "archive" => {
-                        match db.ensure_account_folder(&msg.account_id, "archive", "Archive", "Archive") {
+                        match db.ensure_account_folder(
+                            &msg.account_id,
+                            "archive",
+                            "Archive",
+                            "Archive",
+                        ) {
                             Ok(arch_id) => {
                                 if msg.folder_id != arch_id {
                                     if let Err(e) = db.move_message(&msg.id, &arch_id) {
@@ -386,7 +389,8 @@ pub fn apply_rules_to_messages(
                         } else {
                             // Queue into outbox for CELESTIAL Mail to send when online;
                             // explain that client-side rules require CELESTIAL Mail to run.
-                            let outbox_id = format!("fwd_rule_{}_{}", msg.id, Utc::now().timestamp_millis());
+                            let outbox_id =
+                                format!("fwd_rule_{}_{}", msg.id, Utc::now().timestamp_millis());
                             let fwd_subject = if msg.subject.to_lowercase().starts_with("fwd:") {
                                 msg.subject.clone()
                             } else {

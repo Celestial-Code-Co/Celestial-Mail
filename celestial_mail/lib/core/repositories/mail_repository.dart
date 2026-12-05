@@ -44,7 +44,11 @@ abstract class MailRepository {
   });
   Future<List<EmailFolder>> getAccountFolders(String accountId);
   Future<MailboxCounts> getMailboxCounts();
-  Future<List<EmailMessage>> getMessages(String filterId, {int limit = 200, int offset = 0});
+  Future<List<EmailMessage>> getMessages(
+    String filterId, {
+    int limit = 200,
+    int offset = 0,
+  });
   Future<List<EmailMessage>> searchMessages({
     String? sender,
     String? recipient,
@@ -57,6 +61,7 @@ abstract class MailRepository {
     DateTime? dateFrom,
     DateTime? dateTo,
     String? quickQuery,
+    bool useIndex = false,
   });
   Future<AccountSyncResult> syncAccount(String accountId);
   Future<List<SyncDiagnosticRecord>> getSyncDiagnostics(String accountId) =>
@@ -98,7 +103,11 @@ abstract class MailRepository {
   Future<String> moveMessage(String messageId, String targetFolderId);
   Future<void> deleteMessage(String messageId);
   Future<List<EmailTag>> getTags();
-  Future<EmailTag> saveTag({String? id, required String name, required Color color});
+  Future<EmailTag> saveTag({
+    String? id,
+    required String name,
+    required Color color,
+  });
   Future<bool> toggleMessageTag(String messageId, String tagId);
   Future<Map<String, String>> getSettings();
   Future<void> setSetting(String key, String value);
@@ -124,7 +133,7 @@ class NativeMailRepository implements MailRepository {
   final NativeMailService _service;
 
   NativeMailRepository([NativeMailService? service])
-      : _service = service ?? NativeMailService.instance;
+    : _service = service ?? NativeMailService.instance;
 
   @override
   Future<void> initialize() => _service.init();
@@ -164,7 +173,8 @@ class NativeMailRepository implements MailRepository {
   }
 
   @override
-  Future<void> removeAccount(String accountId) => _service.removeAccount(accountId);
+  Future<void> removeAccount(String accountId) =>
+      _service.removeAccount(accountId);
 
   @override
   Future<EmailAccount> updateAccount({
@@ -207,8 +217,11 @@ class NativeMailRepository implements MailRepository {
   Future<MailboxCounts> getMailboxCounts() => _service.getMailboxCounts();
 
   @override
-  Future<List<EmailMessage>> getMessages(String filterId, {int limit = 200, int offset = 0}) =>
-      _service.getMessages(filterId, limit: limit, offset: offset);
+  Future<List<EmailMessage>> getMessages(
+    String filterId, {
+    int limit = 200,
+    int offset = 0,
+  }) => _service.getMessages(filterId, limit: limit, offset: offset);
 
   @override
   Future<List<EmailMessage>> searchMessages({
@@ -223,6 +236,7 @@ class NativeMailRepository implements MailRepository {
     DateTime? dateFrom,
     DateTime? dateTo,
     String? quickQuery,
+    bool useIndex = false,
   }) {
     return _service.searchMessages(
       sender: sender,
@@ -236,11 +250,13 @@ class NativeMailRepository implements MailRepository {
       dateFrom: dateFrom,
       dateTo: dateTo,
       quickQuery: quickQuery,
+      useIndex: useIndex,
     );
   }
 
   @override
-  Future<AccountSyncResult> syncAccount(String accountId) => _service.syncAccount(accountId);
+  Future<AccountSyncResult> syncAccount(String accountId) =>
+      _service.syncAccount(accountId);
 
   @override
   Future<List<SyncDiagnosticRecord>> getSyncDiagnostics(String accountId) =>
@@ -250,7 +266,8 @@ class NativeMailRepository implements MailRepository {
   SyncProgressSnapshot getSyncProgress() => _service.getSyncProgress();
 
   @override
-  Future<EmailMessage> fetchMessageBody(String messageId) => _service.fetchMessageBody(messageId);
+  Future<EmailMessage> fetchMessageBody(String messageId) =>
+      _service.fetchMessageBody(messageId);
 
   @override
   Future<void> startIdleWatchers() => _service.startIdleWatchers();
@@ -259,7 +276,8 @@ class NativeMailRepository implements MailRepository {
   List<String> pollIdleUpdates() => _service.pollIdleUpdates();
 
   @override
-  Future<void> cancelSync([String? accountId]) => _service.cancelSync(accountId);
+  Future<void> cancelSync([String? accountId]) =>
+      _service.cancelSync(accountId);
 
   @override
   Future<void> setDownloadSpeedLimit(int bytesPerSec) =>
@@ -270,12 +288,11 @@ class NativeMailRepository implements MailRepository {
     required String downloadUrl,
     String? uploadUrl,
     int uploadBytes = 262144,
-  }) =>
-      _service.measureNetworkSpeed(
-        downloadUrl: downloadUrl,
-        uploadUrl: uploadUrl,
-        uploadBytes: uploadBytes,
-      );
+  }) => _service.measureNetworkSpeed(
+    downloadUrl: downloadUrl,
+    uploadUrl: uploadUrl,
+    uploadBytes: uploadBytes,
+  );
 
   @override
   Future<EmailMessage> sendEmail({
@@ -322,10 +339,12 @@ class NativeMailRepository implements MailRepository {
   }
 
   @override
-  Future<void> markRead(String messageId, bool isRead) => _service.markRead(messageId, isRead);
+  Future<void> markRead(String messageId, bool isRead) =>
+      _service.markRead(messageId, isRead);
 
   @override
-  Future<void> setStarred(String messageId, bool isStarred) => _service.setStarred(messageId, isStarred);
+  Future<void> setStarred(String messageId, bool isStarred) =>
+      _service.setStarred(messageId, isStarred);
 
   @override
   Future<void> setImportant(String messageId, bool isImportant) =>
@@ -336,14 +355,18 @@ class NativeMailRepository implements MailRepository {
       _service.moveMessage(messageId, targetFolderId);
 
   @override
-  Future<void> deleteMessage(String messageId) => _service.deleteMessage(messageId);
+  Future<void> deleteMessage(String messageId) =>
+      _service.deleteMessage(messageId);
 
   @override
   Future<List<EmailTag>> getTags() => _service.getTags();
 
   @override
-  Future<EmailTag> saveTag({String? id, required String name, required Color color}) =>
-      _service.saveTag(id: id, name: name, color: color);
+  Future<EmailTag> saveTag({
+    String? id,
+    required String name,
+    required Color color,
+  }) => _service.saveTag(id: id, name: name, color: color);
 
   @override
   Future<bool> toggleMessageTag(String messageId, String tagId) =>
@@ -353,7 +376,8 @@ class NativeMailRepository implements MailRepository {
   Future<Map<String, String>> getSettings() => _service.getSettings();
 
   @override
-  Future<void> setSetting(String key, String value) => _service.setSetting(key, value);
+  Future<void> setSetting(String key, String value) =>
+      _service.setSetting(key, value);
 
   @override
   Future<String?> getOAuthClientSecret(String key) =>

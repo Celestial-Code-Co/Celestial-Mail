@@ -2,6 +2,46 @@ pub mod imap;
 pub mod pop3;
 pub mod smtp;
 
+use std::net::IpAddr;
+
+pub(crate) fn validate_endpoint(host: &str, port: u16, protocol: &str) -> Result<(), String> {
+    let host = host.trim();
+    if host.is_empty() {
+        return Err(format!("{protocol} server host is required"));
+    }
+    if host.chars().any(char::is_whitespace) || host.contains("://") || host.contains('/') {
+        return Err(format!(
+            "{protocol} server host must be a hostname or IP address"
+        ));
+    }
+    if port == 0 {
+        return Err(format!(
+            "{protocol} server port must be between 1 and 65535"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+
+    let unwrapped = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    unwrapped
+        .parse::<IpAddr>()
+        .map(|address| address.is_loopback())
+        .unwrap_or(false)
+}
+
+pub(crate) fn is_loopback_test_endpoint(host: &str, port: u16) -> bool {
+    is_loopback_host(host) && port >= 49_152
+}
+
 use crate::attachments::attachment_manager::AttachmentManager;
 use crate::storage::models::AttachmentRecord;
 use mail_parser::MimeHeaders;
@@ -50,6 +90,29 @@ pub struct ParsedEmailContent {
     pub date_millis: Option<i64>,
     pub attachments: Vec<AttachmentRecord>,
     pub attachment_payloads: Vec<ParsedAttachment>,
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::{is_loopback_host, is_loopback_test_endpoint, validate_endpoint};
+
+    #[test]
+    fn endpoint_validation_rejects_missing_hosts_and_zero_ports() {
+        assert!(validate_endpoint("", 993, "IMAP").is_err());
+        assert!(validate_endpoint("imap.example.com", 0, "IMAP").is_err());
+        assert!(validate_endpoint("https://imap.example.com", 993, "IMAP").is_err());
+        assert!(validate_endpoint("imap.example.com", 993, "IMAP").is_ok());
+    }
+
+    #[test]
+    fn loopback_detection_handles_hostnames_and_ip_addresses() {
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(!is_loopback_host("mail.example.com"));
+        assert!(is_loopback_test_endpoint("127.0.0.1", 49_152));
+        assert!(!is_loopback_test_endpoint("127.0.0.1", 1_143));
+    }
 }
 
 /// Converts HTML email bodies to readable plain text when a text/plain part is absent.

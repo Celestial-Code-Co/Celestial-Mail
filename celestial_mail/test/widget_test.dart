@@ -16,6 +16,7 @@ import 'package:celestial_mail/features/calendar/calendar_provider.dart';
 import 'package:celestial_mail/features/calendar/calendar_view.dart';
 import 'package:celestial_mail/features/mail/mail_provider.dart';
 import 'package:celestial_mail/features/settings/settings_view.dart';
+
 import 'helpers/mock_local_notifier_channel.dart';
 
 class _InMemoryTestMailRepository implements MailRepository {
@@ -149,6 +150,7 @@ class _InMemoryTestMailRepository implements MailRepository {
     DateTime? dateFrom,
     DateTime? dateTo,
     String? quickQuery,
+    bool useIndex = false,
   }) async {
     return messages.where((m) {
       if (subject != null &&
@@ -316,11 +318,7 @@ class _InMemoryTestMailRepository implements MailRepository {
     String? folderId,
     String? accountId,
     List<String> messageIds = const [],
-  }) async => const {
-    'evaluated': 0,
-    'matched': 0,
-    'actions_applied': 0,
-  };
+  }) async => const {'evaluated': 0, 'matched': 0, 'actions_applied': 0};
 
   @override
   Future<String?> getOAuthClientSecret(String key) async => null;
@@ -440,7 +438,7 @@ void main() {
   );
 
   testWidgets(
-    'Gmail defaults to Google OAuth 2.0 browser flow with App Password as manual option',
+    'Add account dialog uses IMAP/POP without Gmail tile, keeps Auto-detect, and avoids Gmail auto-switch',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -458,26 +456,65 @@ void main() {
       );
       await tester.pump();
 
-      // Default Google/Gmail selection must show Google OAuth 2.0 mode, NOT App Password form or client secret input
-      expect(find.text('Google OAuth 2.0 (Browser)'), findsOneWidget);
-      expect(find.text('Connect Google'), findsOneWidget);
-      expect(find.text('GOOGLE OAUTH DESKTOP CLIENT ID'), findsNothing);
-      expect(
-        find.text('GOOGLE DESKTOP CLIENT SECRET (OPTIONAL · DPAPI VAULT)'),
-        findsNothing,
-      );
-      expect(find.text('GOOGLE APP PASSWORD (16 CHARACTERS)'), findsNothing);
-
-      // Switching explicitly to App Password (Manual) reveals the 16-char App Password input
-      await tester.tap(find.text('App Password (Manual)'));
-      await tester.pump();
-
-      expect(find.text('GOOGLE APP PASSWORD (16 CHARACTERS)'), findsOneWidget);
+      // No separate Gmail tile or Gmail-specific UI
+      expect(find.text('Gmail'), findsNothing);
+      expect(find.text('Google / Gmail'), findsNothing);
+      expect(find.text('Google OAuth 2.0 (Browser)'), findsNothing);
       expect(find.text('Connect Google'), findsNothing);
+      expect(find.text('GMAIL APP PASSWORD'), findsNothing);
+      expect(find.text('App Passwords'), findsNothing);
+      expect(find.text('IMAP (993)'), findsNothing);
+      expect(find.text('POP3 (995)'), findsNothing);
+
+      // Expected 5 providers with renamed IMAP & POP options
+      expect(find.text('Outlook / Microsoft 365'), findsOneWidget);
+      expect(find.text('Apple iCloud'), findsOneWidget);
+      expect(find.text('Yahoo Mail'), findsOneWidget);
+      expect(find.text('IMAP'), findsOneWidget);
+      expect(find.text('POP'), findsOneWidget);
+      expect(
+        find.text('SSL/TLS · Incoming and outgoing mail'),
+        findsNWidgets(2),
+      );
+      expect(find.text('PASSWORD / APP PASSWORD'), findsOneWidget);
+
+      // Entering a Gmail address must not auto-switch provider
+      await tester.enterText(
+        find.widgetWithText(TextField, 'name@example.com'),
+        'user@gmail.com',
+      );
+      await tester.pump();
+      expect(find.text('PASSWORD / APP PASSWORD'), findsOneWidget);
+
+      // Expand Advanced Server Settings and run Auto-detect for IMAP
+      await tester.ensureVisible(
+        find.text('Show advanced server configuration'),
+      );
+      await tester.tap(find.text('Show advanced server configuration'));
+      await tester.pump();
+      expect(find.text('Auto-detect server settings'), findsOneWidget);
+
+      await tester.ensureVisible(find.text('Auto-detect server settings'));
+      await tester.tap(find.text('Auto-detect server settings'));
+      await tester.pumpAndSettle();
+      expect(find.text('imap.gmail.com'), findsOneWidget);
+      expect(find.text('993'), findsAtLeastNWidgets(1));
+      expect(find.text('smtp.gmail.com'), findsOneWidget);
+      expect(find.text('465'), findsAtLeastNWidgets(1));
+
+      // Switch to POP manually and verify Auto-detect populates pop.gmail.com:995
+      await tester.ensureVisible(find.text('POP'));
+      await tester.tap(find.text('POP'));
+      await tester.pump();
+      await tester.ensureVisible(find.text('Auto-detect server settings'));
+      await tester.tap(find.text('Auto-detect server settings'));
+      await tester.pumpAndSettle();
+      expect(find.text('pop.gmail.com'), findsOneWidget);
+      expect(find.text('995'), findsAtLeastNWidgets(1));
     },
   );
 
-  testWidgets('Accounts settings expose only Google OAuth credentials', (
+  testWidgets('Accounts settings do not expose Google OAuth credentials', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(1440, 1000);
@@ -501,17 +538,107 @@ void main() {
     await tester.tap(find.text('Accounts'));
     await tester.pumpAndSettle();
 
-    expect(find.text('GOOGLE OAUTH CREDENTIALS'), findsOneWidget);
-    expect(find.text('Google OAuth Client ID'), findsOneWidget);
-    expect(find.text('Google OAuth Client Secret'), findsOneWidget);
-    expect(find.byType(TextField), findsNWidgets(2));
+    expect(find.text('GOOGLE OAUTH CREDENTIALS'), findsNothing);
+    expect(find.text('Google OAuth Client ID'), findsNothing);
+    expect(find.text('Google OAuth Client Secret'), findsNothing);
+    expect(find.text('Google / Gmail'), findsNothing);
     expect(find.text('Microsoft OAuth Client ID'), findsNothing);
     expect(find.text('Yahoo OAuth Client ID'), findsNothing);
-    expect(find.byTooltip('Show'), findsOneWidget);
+  });
 
-    await tester.tap(find.byTooltip('Show'));
-    await tester.pump();
-    expect(find.byTooltip('Hide'), findsOneWidget);
+  testWidgets('Legacy Google accounts cannot reconnect or synchronize', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 1000);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          mailRepositoryProvider.overrideWithValue(
+            _InMemoryTestMailRepository(
+              accounts: const [
+                EmailAccount(
+                  id: 'legacy_google',
+                  displayName: 'Legacy Google',
+                  emailAddress: 'user@gmail.com',
+                  providerType: ProviderType.gmail,
+                  authMode: AuthMode.oauth2,
+                  hasCredentials: true,
+                ),
+              ],
+            ),
+          ),
+        ],
+        child: const MaterialApp(home: Scaffold(body: SettingsView())),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Accounts'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Google integration disabled'), findsOneWidget);
+    expect(find.text('Google integration paused'), findsOneWidget);
+    expect(find.text('Reconnect Account'), findsNothing);
+    expect(find.text('Update Password'), findsNothing);
+    final syncButton = tester.widget<TextButton>(
+      find.ancestor(
+        of: find.text('Google integration disabled'),
+        matching: find.byType(TextButton),
+      ),
+    );
+    expect(syncButton.onPressed, isNull);
+  });
+
+  testWidgets('Manual Gmail App Password account can sync and update password', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 1000);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          mailRepositoryProvider.overrideWithValue(
+            _InMemoryTestMailRepository(
+              accounts: const [
+                EmailAccount(
+                  id: 'manual_gmail',
+                  displayName: 'Personal Gmail',
+                  emailAddress: 'user@gmail.com',
+                  providerType: ProviderType.gmail,
+                  authMode: AuthMode.appPassword,
+                  incomingProtocol: 'imap',
+                  imapHost: 'imap.gmail.com',
+                  imapPort: 993,
+                  imapSsl: true,
+                  smtpHost: 'smtp.gmail.com',
+                  smtpPort: 465,
+                  smtpSsl: true,
+                  hasCredentials: true,
+                ),
+              ],
+            ),
+          ),
+        ],
+        child: const MaterialApp(home: Scaffold(body: SettingsView())),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Accounts'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Google integration disabled'), findsNothing);
+    expect(find.text('Sync Now'), findsOneWidget);
+    expect(find.text('Update Password'), findsOneWidget);
   });
 
   testWidgets(

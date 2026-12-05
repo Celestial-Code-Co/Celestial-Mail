@@ -14,6 +14,7 @@ use tokio::net::TcpStream;
 use tokio_native_tls::{TlsConnector as TokioTlsConnector, TlsStream};
 
 use crate::protocols::parse_mime_bytes_with_dir;
+use crate::protocols::{is_loopback_test_endpoint, validate_endpoint};
 use crate::storage::db::MailDatabase;
 use crate::storage::models::{AttachmentRecord, FolderRecord, MessageRecord, SyncStateRecord};
 use crate::synchronization::telemetry::{MeteredStream, SyncPhase, SyncTelemetryTracker};
@@ -176,12 +177,22 @@ impl AsyncWrite for ImapTransportStream {
 pub struct CelestialImapClient;
 
 impl CelestialImapClient {
-    /// Connects to the IMAP server using implicit TLS (`ssl=true`), STARTTLS on standard port 143,
-    /// or plain TCP only when `ssl=false` on non-143 ports (e.g. loopback test servers).
+    /// Connects using implicit TLS or STARTTLS, allowing plaintext only on loopback ephemeral ports.
     pub async fn connect_with_telemetry(
         config: &ImapSessionConfig,
         telemetry: Option<&SyncTelemetryTracker>,
     ) -> Result<async_imap::Session<ImapTransportStream>, String> {
+        validate_endpoint(&config.host, config.port, "IMAP")?;
+        if !config.ssl && config.port == 993 {
+            return Err(
+                "IMAP port 993 requires implicit TLS. Enable SSL/TLS or use port 143 for STARTTLS."
+                    .to_string(),
+            );
+        }
+        if config.username.trim().is_empty() {
+            return Err("IMAP username is required".to_string());
+        }
+
         if let Some(t) = telemetry {
             t.set_phase(
                 SyncPhase::Connecting,
@@ -223,8 +234,8 @@ impl CelestialImapClient {
                 ImapTransportStream::tls(tls_stream, telemetry.cloned()),
                 false,
             )
-        } else if config.port == 143 {
-            // Negotiate RFC 2595 STARTTLS before sending credentials on port 143
+        } else if config.port == 143 || !is_loopback_test_endpoint(&config.host, config.port) {
+            // Negotiate STARTTLS before sending credentials on standard and custom ports.
             let mut reader = BufReader::new(tcp_stream);
             let mut greeting = String::new();
             tokio::time::timeout(
@@ -261,10 +272,7 @@ impl CelestialImapClient {
                     break;
                 }
                 if line.starts_with("S001 ") || line.is_empty() {
-                    return Err(format!(
-                        "IMAP server rejected STARTTLS on port 143: {}",
-                        line.trim()
-                    ));
+                    return Err(format!("IMAP server rejected STARTTLS: {}", line.trim()));
                 }
             }
 

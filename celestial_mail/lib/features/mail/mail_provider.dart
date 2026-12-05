@@ -21,6 +21,13 @@ enum MessageFilter { all, unread }
 
 enum MessageSort { newest, oldest, sender, subject }
 
+class SendCancelledException implements Exception {
+  const SendCancelledException();
+
+  @override
+  String toString() => 'Send cancelled';
+}
+
 class ComposeDraftPrefill {
   final String? draftId;
   final String? accountId;
@@ -83,6 +90,8 @@ class MailState {
   final String readingPaneLayout;
   final int previewMaxLines;
   final String defaultReplyBehavior;
+  final int undoSendSeconds;
+  final bool notifySyncErrors;
   final bool blockRemoteImages;
   final bool blockTracking;
   final bool loadExternalImages;
@@ -135,6 +144,8 @@ class MailState {
     this.readingPaneLayout = 'Right',
     this.previewMaxLines = 2,
     this.defaultReplyBehavior = 'Reply',
+    this.undoSendSeconds = 10,
+    this.notifySyncErrors = true,
     this.blockRemoteImages = true,
     this.blockTracking = true,
     this.loadExternalImages = false,
@@ -188,6 +199,8 @@ class MailState {
     String? readingPaneLayout,
     int? previewMaxLines,
     String? defaultReplyBehavior,
+    int? undoSendSeconds,
+    bool? notifySyncErrors,
     bool? blockRemoteImages,
     bool? blockTracking,
     bool? loadExternalImages,
@@ -255,6 +268,8 @@ class MailState {
       readingPaneLayout: readingPaneLayout ?? this.readingPaneLayout,
       previewMaxLines: previewMaxLines ?? this.previewMaxLines,
       defaultReplyBehavior: defaultReplyBehavior ?? this.defaultReplyBehavior,
+      undoSendSeconds: undoSendSeconds ?? this.undoSendSeconds,
+      notifySyncErrors: notifySyncErrors ?? this.notifySyncErrors,
       blockRemoteImages: blockRemoteImages ?? this.blockRemoteImages,
       blockTracking: blockTracking ?? this.blockTracking,
       loadExternalImages: loadExternalImages ?? this.loadExternalImages,
@@ -417,6 +432,8 @@ class MailState {
 }
 
 class MailNotifier extends Notifier<MailState> {
+  Completer<void>? _pendingSendCancellation;
+
   final Set<String> _activeSyncAccountIds = {};
   final Set<String> _fetchingBodyIds = {};
   Timer? _autoSyncTimer;
@@ -656,6 +673,14 @@ class MailNotifier extends Notifier<MailState> {
         break;
       case 'reply_behavior':
         state = state.copyWith(defaultReplyBehavior: value);
+        break;
+      case 'undo_send_seconds':
+        state = state.copyWith(
+          undoSendSeconds: (int.tryParse(value) ?? 10).clamp(0, 30).toInt(),
+        );
+        break;
+      case 'notify_sync_errors':
+        state = state.copyWith(notifySyncErrors: value != 'false');
         break;
       case 'block_remote_images':
         state = state.copyWith(blockRemoteImages: value == 'true');
@@ -1173,6 +1198,7 @@ class MailNotifier extends Notifier<MailState> {
     DateTime? dateFrom,
     DateTime? dateTo,
     String? quickQuery,
+    bool useIndex = false,
   }) async {
     final results = await _repo.searchMessages(
       sender: sender,
@@ -1186,6 +1212,7 @@ class MailNotifier extends Notifier<MailState> {
       dateFrom: dateFrom,
       dateTo: dateTo,
       quickQuery: quickQuery,
+      useIndex: useIndex,
     );
 
     state = state.copyWith(
@@ -1743,6 +1770,11 @@ class MailNotifier extends Notifier<MailState> {
     }
   }
 
+  void cancelPendingSend() {
+    final pending = _pendingSendCancellation;
+    if (pending != null && !pending.isCompleted) pending.complete();
+  }
+
   Future<EmailMessage> sendEmail({
     required String fromAccountId,
     required List<String> to,
@@ -1753,7 +1785,30 @@ class MailNotifier extends Notifier<MailState> {
     String? bodyHtml,
     List<EmailAttachment> attachments = const [],
     bool closeComposeOnSuccess = true,
+    bool honorUndoSendDelay = false,
   }) async {
+    final undoSeconds = state.undoSendSeconds;
+    if (honorUndoSendDelay && undoSeconds > 0) {
+      final cancellation = Completer<void>();
+      _pendingSendCancellation = cancellation;
+      state = state.copyWith(syncStatus: 'Sending in $undoSeconds seconds…');
+      var cancelled = false;
+      try {
+        await cancellation.future.timeout(Duration(seconds: undoSeconds));
+        cancelled = true;
+      } on TimeoutException {
+        // The undo window expired; continue with SMTP submission.
+      } finally {
+        if (identical(_pendingSendCancellation, cancellation)) {
+          _pendingSendCancellation = null;
+        }
+      }
+      if (cancelled) {
+        state = state.copyWith(syncStatus: 'Send cancelled · draft preserved');
+        throw const SendCancelledException();
+      }
+    }
+
     state = state.copyWith(syncStatus: 'Sending email via SMTP…');
 
     try {

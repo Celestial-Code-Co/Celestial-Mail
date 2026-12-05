@@ -30,6 +30,26 @@ class DiscoveredMailSettings {
 /// 3. Direct TCP/TLS port probing on standard mail subdomains
 class ServerAutodiscovery {
   static const Map<String, DiscoveredMailSettings> _knownDomains = {
+    'gmail.com': DiscoveredMailSettings(
+      incomingProtocol: 'imap',
+      incomingHost: 'imap.gmail.com',
+      incomingPort: 993,
+      incomingSsl: true,
+      smtpHost: 'smtp.gmail.com',
+      smtpPort: 465,
+      smtpSsl: true,
+      source: 'Built-in Gmail preset',
+    ),
+    'googlemail.com': DiscoveredMailSettings(
+      incomingProtocol: 'imap',
+      incomingHost: 'imap.gmail.com',
+      incomingPort: 993,
+      incomingSsl: true,
+      smtpHost: 'smtp.gmail.com',
+      smtpPort: 465,
+      smtpSsl: true,
+      source: 'Built-in Gmail preset',
+    ),
     'fastmail.com': DiscoveredMailSettings(
       incomingProtocol: 'imap',
       incomingHost: 'imap.fastmail.com',
@@ -130,6 +150,19 @@ class ServerAutodiscovery {
     final atIdx = trimmed.indexOf('@');
     if (atIdx < 1 || atIdx == trimmed.length - 1) return null;
     final domain = trimmed.substring(atIdx + 1);
+    if ((domain == 'gmail.com' || domain == 'googlemail.com') &&
+        preferredProtocol == 'pop3') {
+      return const DiscoveredMailSettings(
+        incomingProtocol: 'pop3',
+        incomingHost: 'pop.gmail.com',
+        incomingPort: 995,
+        incomingSsl: true,
+        smtpHost: 'smtp.gmail.com',
+        smtpPort: 465,
+        smtpSsl: true,
+        source: 'Built-in Gmail preset',
+      );
+    }
 
     if (preferredProtocol == 'imap' && _knownDomains.containsKey(domain)) {
       return _knownDomains[domain];
@@ -137,7 +170,9 @@ class ServerAutodiscovery {
 
     // 2. Try domain autoconfig and Mozilla ISPDB
     final autoconfigUrls = [
-      Uri.parse('https://autoconfig.$domain/mail/config-v1.1.xml?emailaddress=${Uri.encodeQueryComponent(trimmed)}'),
+      Uri.parse(
+        'https://autoconfig.$domain/mail/config-v1.1.xml?emailaddress=${Uri.encodeQueryComponent(trimmed)}',
+      ),
       Uri.parse('https://$domain/.well-known/autoconfig/mail/config-v1.1.xml'),
       Uri.parse('https://autoconfig.thunderbird.net/v1.1/$domain'),
     ];
@@ -160,7 +195,10 @@ class ServerAutodiscovery {
       final req = await client.getUrl(uri).timeout(const Duration(seconds: 4));
       final res = await req.close().timeout(const Duration(seconds: 4));
       if (res.statusCode < 200 || res.statusCode >= 300) return null;
-      return await res.transform(utf8.decoder).join().timeout(const Duration(seconds: 4));
+      return await res
+          .transform(utf8.decoder)
+          .join()
+          .timeout(const Duration(seconds: 4));
     } catch (_) {
       return null;
     } finally {
@@ -229,7 +267,8 @@ class ServerAutodiscovery {
       incomingHost: inHost,
       incomingPort: inPort,
       incomingSsl: inSsl ?? true,
-      smtpHost: outHost ?? inHost.replaceFirst(RegExp(r'^(imap|pop3?)\.'), 'smtp.'),
+      smtpHost:
+          outHost ?? inHost.replaceFirst(RegExp(r'^(imap|pop3?)\.'), 'smtp.'),
       smtpPort: outPort ?? 465,
       smtpSsl: outSsl ?? true,
       source: 'Autoconfig ($sourceHost)',
@@ -237,7 +276,10 @@ class ServerAutodiscovery {
   }
 
   static String? _extractTag(String block, String tag) {
-    final m = RegExp('<$tag>([^<]+)</$tag>', caseSensitive: false).firstMatch(block);
+    final m = RegExp(
+      '<$tag>([^<]+)</$tag>',
+      caseSensitive: false,
+    ).firstMatch(block);
     return m?.group(1)?.trim();
   }
 
@@ -247,8 +289,18 @@ class ServerAutodiscovery {
   ) async {
     final isPop = preferredProtocol == 'pop3';
     final inCandidates = isPop
-        ? [('pop.$domain', 995, true), ('pop3.$domain', 995, true), ('mail.$domain', 995, true), ('pop.$domain', 110, false)]
-        : [('imap.$domain', 993, true), ('mail.$domain', 993, true), ('imap.$domain', 143, false), ('mail.$domain', 143, false)];
+        ? [
+            ('pop.$domain', 995, true),
+            ('pop3.$domain', 995, true),
+            ('mail.$domain', 995, true),
+            ('pop.$domain', 110, false),
+          ]
+        : [
+            ('imap.$domain', 993, true),
+            ('mail.$domain', 993, true),
+            ('imap.$domain', 143, false),
+            ('mail.$domain', 143, false),
+          ];
 
     final outCandidates = [
       ('smtp.$domain', 465, true),
@@ -289,10 +341,18 @@ class ServerAutodiscovery {
   static Future<bool> _canConnect(String host, int port, bool useTls) async {
     try {
       if (useTls) {
-        final s = await SecureSocket.connect(host, port, timeout: const Duration(milliseconds: 2200));
+        final s = await SecureSocket.connect(
+          host,
+          port,
+          timeout: const Duration(milliseconds: 2200),
+        );
         await s.close();
       } else {
-        final s = await Socket.connect(host, port, timeout: const Duration(milliseconds: 2200));
+        final s = await Socket.connect(
+          host,
+          port,
+          timeout: const Duration(milliseconds: 2200),
+        );
         await s.close();
       }
       return true;

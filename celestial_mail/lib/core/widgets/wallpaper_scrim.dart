@@ -124,18 +124,24 @@ class WallpaperCanvas extends StatelessWidget {
           null,
           FileImage(file),
         );
-        return Image(
-          image: provider,
-          fit: _boxFitFor(settings.wallpaperPosition),
-          repeat: settings.wallpaperPosition == WallpaperPosition.tile
-              ? ImageRepeat.repeat
-              : ImageRepeat.noRepeat,
+        return Transform.scale(
+          scale: settings.wallpaperZoom.clamp(1.0, 2.2),
           alignment: Alignment.center,
-          width: double.infinity,
-          height: double.infinity,
-          filterQuality: FilterQuality.medium,
-          errorBuilder: (_, _, _) => _buildPresetLayer(
-            CelestialWallpaper.aurora,
+          child: Image(
+            image: provider,
+            fit: _boxFitFor(settings.wallpaperPosition),
+            repeat: settings.wallpaperPosition == WallpaperPosition.tile
+                ? ImageRepeat.repeat
+                : ImageRepeat.noRepeat,
+            alignment: Alignment(
+              settings.wallpaperFocusX.clamp(-1.0, 1.0),
+              settings.wallpaperFocusY.clamp(-1.0, 1.0),
+            ),
+            width: double.infinity,
+            height: double.infinity,
+            filterQuality: FilterQuality.medium,
+            errorBuilder: (_, _, _) =>
+                _buildPresetLayer(CelestialWallpaper.aurora),
           ),
         );
       }
@@ -218,8 +224,9 @@ class WallpaperCanvas extends StatelessWidget {
                   colors: [
                     Colors.transparent,
                     Colors.black.withValues(
-                      alpha: (settings.vignetteIntensity * (isDark ? 0.85 : 0.45))
-                          .clamp(0.0, 0.9),
+                      alpha:
+                          (settings.vignetteIntensity * (isDark ? 0.85 : 0.45))
+                              .clamp(0.0, 0.9),
                     ),
                   ],
                 ),

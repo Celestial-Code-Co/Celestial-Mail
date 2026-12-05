@@ -19,6 +19,7 @@ use crate::protocols::pop3::{CelestialPop3Client, Pop3SessionConfig};
 use crate::protocols::smtp::{
     CelestialSmtpClient, OutboxAttachment, SendEmailRequest, SmtpSessionConfig,
 };
+use crate::protocols::validate_endpoint;
 use crate::providers::provider_config::ProviderRegistry;
 use crate::storage::cma_archive::{create_cma_archive, import_cma_archive, validate_cma_archive};
 use crate::storage::db::MailDatabase;
@@ -1453,6 +1454,63 @@ struct AddAccountPayload {
     smtp_ssl: Option<bool>,
 }
 
+fn validate_account_server_settings(
+    incoming_protocol: &str,
+    incoming_host: &str,
+    incoming_port: u16,
+    smtp_host: &str,
+    smtp_port: u16,
+) -> Result<(), String> {
+    let protocol = if incoming_protocol.eq_ignore_ascii_case("imap") {
+        "IMAP"
+    } else if incoming_protocol.eq_ignore_ascii_case("pop3") {
+        "POP3"
+    } else {
+        return Err(format!(
+            "Unsupported incoming mail protocol: {}",
+            incoming_protocol
+        ));
+    };
+    validate_endpoint(incoming_host, incoming_port, protocol)?;
+    validate_endpoint(smtp_host, smtp_port, "SMTP")
+}
+
+#[cfg(test)]
+mod account_server_settings_tests {
+    use super::validate_account_server_settings;
+
+    #[test]
+    fn account_configuration_requires_supported_protocol_and_valid_endpoints() {
+        assert!(validate_account_server_settings(
+            "imap",
+            "imap.example.test",
+            993,
+            "smtp.example.test",
+            465
+        )
+        .is_ok());
+        assert!(
+            validate_account_server_settings("imap", "", 993, "smtp.example.test", 465).is_err()
+        );
+        assert!(validate_account_server_settings(
+            "imap",
+            "imap.example.test",
+            0,
+            "smtp.example.test",
+            465
+        )
+        .is_err());
+        assert!(validate_account_server_settings(
+            "smtp",
+            "imap.example.test",
+            993,
+            "smtp.example.test",
+            465
+        )
+        .is_err());
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn celestial_add_account(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
@@ -1470,6 +1528,15 @@ pub extern "C" fn celestial_add_account(payload_ptr: *const c_char) -> *mut c_ch
         let email_trimmed = payload.email.trim().to_string();
         if !email_trimmed.contains('@') {
             return to_c_string::<()>(Err("Invalid email address".to_string()));
+        }
+        if ProviderRegistry::is_google_mail_auth_disabled(
+            &email_trimmed,
+            payload.provider_type.as_deref().unwrap_or_default(),
+            payload.auth_mode.as_deref().unwrap_or("password"),
+        ) {
+            return to_c_string::<()>(Err(
+                crate::providers::provider_config::GOOGLE_INTEGRATION_DISABLED_ERROR.to_string(),
+            ));
         }
 
         if let Ok(existing_accounts) = ctx.db.get_accounts() {
@@ -1552,6 +1619,16 @@ pub extern "C" fn celestial_add_account(payload_ptr: *const c_char) -> *mut c_ch
             is_active: true,
             created_at: chrono::Utc::now().timestamp_millis(),
         };
+
+        if let Err(error) = validate_account_server_settings(
+            &record.incoming_protocol,
+            &record.imap_host,
+            record.imap_port,
+            &record.smtp_host,
+            record.smtp_port,
+        ) {
+            return to_c_string::<()>(Err(error));
+        }
 
         // Store credentials in Windows Credential Manager (DPAPI) before/with persisting account
         let has_credentials = if let Some(pwd) = payload.password {
@@ -1670,6 +1747,13 @@ async fn run_connection_test(
     smtp_port: u16,
     smtp_ssl: bool,
 ) -> Result<String, String> {
+    if email.trim().is_empty() {
+        return Err("Email address is required".to_string());
+    }
+    if secret.trim().is_empty() {
+        return Err("Password or access token is required".to_string());
+    }
+
     if incoming_protocol.eq_ignore_ascii_case("pop3") {
         let pop_config = Pop3SessionConfig {
             host: imap_host,
@@ -1682,7 +1766,7 @@ async fn run_connection_test(
         CelestialPop3Client::test_connection(&pop_config)
             .await
             .map_err(|e| format!("POP3 incoming connection failed: {}", e))?;
-    } else {
+    } else if incoming_protocol.eq_ignore_ascii_case("imap") {
         let imap_config = ImapSessionConfig {
             host: imap_host,
             port: imap_port,
@@ -1694,6 +1778,11 @@ async fn run_connection_test(
         CelestialImapClient::test_connection(&imap_config)
             .await
             .map_err(|e| format!("IMAP incoming connection failed: {}", e))?;
+    } else {
+        return Err(format!(
+            "Unsupported incoming mail protocol: {}",
+            incoming_protocol
+        ));
     }
 
     let smtp_config = SmtpSessionConfig {
@@ -1719,10 +1808,15 @@ pub extern "C" fn celestial_test_connection(payload_ptr: *const c_char) -> *mut 
             Ok(p) => p,
             Err(e) => return to_c_string::<()>(Err(format!("Invalid test payload: {}", e))),
         };
+        let auth_mode = payload.auth_mode.as_deref().unwrap_or("password");
+        if ProviderRegistry::is_google_mail_auth_disabled(&payload.email, "", auth_mode) {
+            return to_c_string::<()>(Err(
+                crate::providers::provider_config::GOOGLE_INTEGRATION_DISABLED_ERROR.to_string(),
+            ));
+        }
 
         let rt = get_runtime();
         rt.block_on(async {
-            let auth_mode = payload.auth_mode.as_deref().unwrap_or("password");
             let (secret, use_oauth2) =
                 match OAuthTokenManager::resolve_secret(None, auth_mode, &payload.password).await {
                     Ok(pair) => pair,
@@ -2530,6 +2624,16 @@ pub extern "C" fn celestial_update_account(payload_ptr: *const c_char) -> *mut c
             existing.is_active = ia;
         }
 
+        if let Err(error) = validate_account_server_settings(
+            &existing.incoming_protocol,
+            &existing.imap_host,
+            existing.imap_port,
+            &existing.smtp_host,
+            existing.smtp_port,
+        ) {
+            return to_c_string::<()>(Err(error));
+        }
+
         if let Err(e) = ctx.db.update_account(&existing) {
             return to_c_string::<()>(Err(format!("Failed to update account: {}", e)));
         }
@@ -2999,6 +3103,15 @@ pub extern "C" fn celestial_test_saved_account(payload_ptr: *const c_char) -> *m
             }
             Err(e) => return to_c_string::<()>(Err(format!("DB error: {}", e))),
         };
+        if ProviderRegistry::is_google_mail_auth_disabled(
+            &acc.email,
+            &acc.provider_type,
+            &acc.auth_mode,
+        ) {
+            return to_c_string::<()>(Err(
+                crate::providers::provider_config::GOOGLE_INTEGRATION_DISABLED_ERROR.to_string(),
+            ));
+        }
 
         let stored_secret = match CredentialVault::get_secret(&acc.id) {
             Ok(s) if !s.trim().is_empty() => s,
@@ -3374,7 +3487,10 @@ pub extern "C" fn celestial_move_folder(payload_ptr: *const c_char) -> *mut c_ch
             Ok(r) => r,
             Err(e) => return to_c_string::<()>(Err(format!("Invalid move_folder payload: {e}"))),
         };
-        match ctx.db.move_folder(&req.folder_id, req.new_parent_id.as_deref()) {
+        match ctx
+            .db
+            .move_folder(&req.folder_id, req.new_parent_id.as_deref())
+        {
             Ok(_) => to_c_string(Ok(true)),
             Err(e) => to_c_string::<()>(Err(format!("Failed to move folder: {e}"))),
         }
@@ -3440,7 +3556,10 @@ pub extern "C" fn celestial_move_messages_batch(payload_ptr: *const c_char) -> *
             Ok(r) => r,
             Err(e) => return to_c_string::<()>(Err(format!("Invalid batch move payload: {e}"))),
         };
-        match ctx.db.move_messages_batch(&req.message_ids, &req.target_folder_id) {
+        match ctx
+            .db
+            .move_messages_batch(&req.message_ids, &req.target_folder_id)
+        {
             Ok(count) => to_c_string(Ok(count)),
             Err(e) => to_c_string::<()>(Err(format!("Batch move failed: {e}"))),
         }
@@ -3467,7 +3586,10 @@ pub extern "C" fn celestial_copy_messages_batch(payload_ptr: *const c_char) -> *
             Ok(r) => r,
             Err(e) => return to_c_string::<()>(Err(format!("Invalid batch copy payload: {e}"))),
         };
-        match ctx.db.copy_messages_batch(&req.message_ids, &req.target_folder_id) {
+        match ctx
+            .db
+            .copy_messages_batch(&req.message_ids, &req.target_folder_id)
+        {
             Ok(count) => to_c_string(Ok(count)),
             Err(e) => to_c_string::<()>(Err(format!("Batch copy failed: {e}"))),
         }

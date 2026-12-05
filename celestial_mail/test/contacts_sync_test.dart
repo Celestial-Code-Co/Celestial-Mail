@@ -60,7 +60,7 @@ void main() {
     }
   });
 
-  test('Google People API syncs contacts, handles 410 resync, deletes, and caches photos', () async {
+  test('Google contact sync is disabled and makes no requests', () async {
     const acc = EmailAccount(
       id: 'acc_google',
       displayName: 'Gmail',
@@ -69,67 +69,10 @@ void main() {
       authMode: AuthMode.oauth2,
       hasCredentials: true,
     );
-    fakeNative.settings['contacts_sync_token.acc_google'] = 'expired-token';
-    fakeNative.contacts['gpeople_acc_google_people_deleted'] = const ContactRecord(
-      id: 'gpeople_acc_google_people_deleted',
-      accountId: 'acc_google',
-      remoteId: 'people/deleted',
-      displayName: 'Old Contact',
-      email: 'old@example.com',
-      createdAt: 100,
-    );
-
-    final mockClient = MockClient((request) async {
-      if (request.url.host == 'people.googleapis.com') {
-        if (request.url.queryParameters['syncToken'] == 'expired-token') {
-          return http.Response('Sync token expired', 410);
-        }
-        return http.Response(
-          jsonEncode({
-            'connections': [
-              {
-                'resourceName': 'people/c1',
-                'etag': 'etag-1',
-                'names': [
-                  {'displayName': 'Ada Lovelace'},
-                ],
-                'emailAddresses': [
-                  {'value': 'ada@analytical.org'},
-                ],
-                'phoneNumbers': [
-                  {'value': '+44-1234-5678'},
-                ],
-                'organizations': [
-                  {'name': 'Analytical Engine'},
-                ],
-                'biographies': [
-                  {'value': 'First programmer'},
-                ],
-                'photos': [
-                  {
-                    'url': 'https://lh3.googleusercontent.com/ada-photo',
-                    'default': false,
-                  },
-                ],
-              },
-              {
-                'resourceName': 'people/deleted',
-                'metadata': {'deleted': true},
-              },
-            ],
-            'nextSyncToken': 'fresh-sync-token',
-          }),
-          200,
-        );
-      }
-      if (request.url.host == 'lh3.googleusercontent.com') {
-        return http.Response.bytes(
-          [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
-          200,
-          headers: {'content-type': 'image/png'},
-        );
-      }
-      return http.Response('Not Found', 404);
+    var requestCount = 0;
+    final mockClient = MockClient((_) async {
+      requestCount++;
+      return http.Response('Unexpected request', 500);
     });
 
     final service = ContactsSyncService(
@@ -137,22 +80,23 @@ void main() {
       native: fakeNative,
       storageRootOverride: tempDir.path,
     );
+
+    expect(ContactsSyncService.supportsAccount(acc), isFalse);
     final report = await service.syncAccount(acc);
+    const contact = ContactRecord(
+      id: 'contact_google',
+      accountId: 'acc_google',
+      remoteId: 'people/contact',
+      displayName: 'Ada Lovelace',
+      email: 'ada@example.org',
+      createdAt: 100,
+    );
+    expect(await service.pushLocalUpsert(acc, contact), isNull);
+    await service.pushLocalDelete(acc, contact);
 
+    expect(report.pulled, 0);
     expect(report.errors, isEmpty);
-    expect(report.pulled, 1);
-    expect(report.deleted, 1);
-    expect(report.photosSynced, 1);
-    expect(fakeNative.settings['contacts_sync_token.acc_google'], 'fresh-sync-token');
-    expect(fakeNative.contacts.containsKey('gpeople_acc_google_people_deleted'), isFalse);
-
-    final ada = fakeNative.contacts['gpeople_acc_google_people_c1']!;
-    expect(ada.displayName, 'Ada Lovelace');
-    expect(ada.email, 'ada@analytical.org');
-    expect(ada.company, 'Analytical Engine');
-    expect(ada.photoPath, isNotNull);
-    expect(ada.photoPath!.endsWith('.png'), isTrue);
-    expect(File(ada.photoPath!).existsSync(), isTrue);
+    expect(requestCount, 0);
   });
 
   test('Microsoft Graph delta syncs contacts, handles @removed, and fetches /photo/\$value', () async {
@@ -241,19 +185,22 @@ void main() {
           207,
         );
       }
-      if (request.method == 'PROPFIND' && request.url.path == '/123/principal/') {
+      if (request.method == 'PROPFIND' &&
+          request.url.path == '/123/principal/') {
         return http.Response(
           '<multistatus><response><propstat><prop><addressbook-home-set><href>/123/carddavhome/</href></addressbook-home-set></prop></propstat></response></multistatus>',
           207,
         );
       }
-      if (request.method == 'PROPFIND' && request.url.path == '/123/carddavhome/') {
+      if (request.method == 'PROPFIND' &&
+          request.url.path == '/123/carddavhome/') {
         return http.Response(
           '<multistatus><response><href>/123/carddavhome/card/</href><propstat><prop><resourcetype><collection/><addressbook/></resourcetype></prop></propstat></response></multistatus>',
           207,
         );
       }
-      if (request.method == 'REPORT' && request.url.path == '/123/carddavhome/card/') {
+      if (request.method == 'REPORT' &&
+          request.url.path == '/123/carddavhome/card/') {
         final vcard = [
           'BEGIN:VCARD',
           'VERSION:3.0',
@@ -295,18 +242,9 @@ void main() {
     expect(File(alan.photoPath!).existsSync(), isTrue);
   });
 
-  test('OAuthService.scopesForProvider includes contacts scopes only when requested', () {
-    final mailOnlyGoogle = OAuthService.scopesForProvider(ProviderType.gmail);
-    expect(mailOnlyGoogle.contains('auth/contacts'), isFalse);
-
-    final withContactsGoogle = OAuthService.scopesForProvider(
-      ProviderType.gmail,
-      capabilities: {
-        ...OAuthService.defaultMailCapabilities,
-        OAuthCapability.syncContacts,
-      },
-    );
-    expect(withContactsGoogle.contains('https://www.googleapis.com/auth/contacts'), isTrue);
+  test('Google OAuth is disabled while Microsoft contacts scopes remain', () {
+    expect(OAuthService.descriptorFor(ProviderType.gmail), isNull);
+    expect(OAuthService.scopesForProvider(ProviderType.gmail), isEmpty);
 
     final withContactsMs = OAuthService.scopesForProvider(
       ProviderType.outlook,
@@ -315,6 +253,9 @@ void main() {
         OAuthCapability.syncContacts,
       },
     );
-    expect(withContactsMs.contains('https://graph.microsoft.com/Contacts.ReadWrite'), isTrue);
+    expect(
+      withContactsMs.contains('https://graph.microsoft.com/Contacts.ReadWrite'),
+      isTrue,
+    );
   });
 }

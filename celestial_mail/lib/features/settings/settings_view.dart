@@ -17,16 +17,17 @@ import '../../core/theme/theme_provider.dart';
 import '../navigation/navigation_provider.dart';
 import '../calendar/calendar_provider.dart';
 import '../mail/mail_provider.dart';
-import '../mail/rules_dialog.dart';
 import '../accounts/add_account_dialog.dart';
 import '../accounts/sync_diagnostics_dialog.dart';
 import '../import/import_wizard_dialog.dart';
 import 'appearance_settings_tab.dart';
+import 'legal_pages.dart';
 
 enum SettingsTab {
   general,
   appearance,
   mail,
+  network,
   accounts,
   privacy,
   notifications,
@@ -49,9 +50,6 @@ class SettingsView extends ConsumerStatefulWidget {
 }
 
 class _SettingsViewState extends ConsumerState<SettingsView> {
-  static final OAuthProviderDescriptor _googleOAuthDescriptor =
-      OAuthService.descriptorFor(ProviderType.gmail)!;
-
   SettingsTab _tab = SettingsTab.general;
 
   String _readingPane = 'Right';
@@ -72,13 +70,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       TextEditingController();
   final TextEditingController _customMessageLimitCtrl = TextEditingController();
   final TextEditingController _downloadFromDateCtrl = TextEditingController();
-  final TextEditingController _googleOAuthClientIdController =
-      TextEditingController();
-  final TextEditingController _googleOAuthClientSecretController =
-      TextEditingController();
   bool _speedTestEnabled = false;
-  bool _obscureGoogleOAuthClientSecret = true;
-  bool _savingGoogleOAuthClientSecret = false;
   String? _settingsPersistenceError;
 
   // Internet Speed & Receiving settings
@@ -133,11 +125,13 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       case 'storage':
         return SettingsTab.storage;
       case 'backup':
-        return SettingsTab.backup;
+        return SettingsTab.storage;
       case 'about':
         return SettingsTab.about;
       case 'mail':
         return SettingsTab.mail;
+      case 'network':
+        return SettingsTab.network;
       default:
         return SettingsTab.general;
     }
@@ -167,6 +161,60 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
         setState(
           () => _backupStatusMessage = 'Could not open storage folder: $e',
         );
+    }
+  }
+
+  Future<void> _resetStorageData() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Reset all local data?'),
+        content: const SizedBox(
+          width: 440,
+          child: Text(
+            'This will permanently remove all connected accounts and their saved credentials, '
+            'delete local emails, attachments, downloads, imports, exports, and backups, '
+            'and reset all settings to their defaults.\n\n'
+            'CELESTIAL Mail will restart automatically after resetting.',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFFEF4444),
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Reset & Restart'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() {
+      _storageBusy = true;
+      _backupStatusMessage = null;
+    });
+    try {
+      await NativeMailService.instance.resetAllData();
+      await Process.start(
+        Platform.resolvedExecutable,
+        Platform.executableArguments,
+        mode: ProcessStartMode.detached,
+      );
+      exit(0);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _storageBusy = false;
+          _backupStatusMessage = 'Reset failed: $e';
+        });
+      }
     }
   }
 
@@ -489,8 +537,6 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     _customSpeedLimitKBsCtrl.dispose();
     _customMessageLimitCtrl.dispose();
     _downloadFromDateCtrl.dispose();
-    _googleOAuthClientIdController.dispose();
-    _googleOAuthClientSecretController.dispose();
     super.dispose();
   }
 
@@ -597,10 +643,6 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
         setState(() {
           _settingsPersistenceError = null;
           if (s.containsKey('reading_pane')) _readingPane = s['reading_pane']!;
-          _googleOAuthClientIdController.text = OAuthService.resolveClientId(
-            _googleOAuthDescriptor,
-            s,
-          );
           if (s.containsKey('inbox_type')) _inboxType = s['inbox_type']!;
           if (s.containsKey('conversation_view'))
             _conversationView = s['conversation_view'] == 'true';
@@ -714,55 +756,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     }
   }
 
-  Future<void> _saveGoogleOAuthClientId() async {
-    final saved = await _updateSetting(
-      _googleOAuthDescriptor.clientIdSettingKey,
-      _googleOAuthClientIdController.text.trim(),
-    );
-    if (saved && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Google OAuth Client ID saved')),
-      );
-    }
-  }
-
-  Future<void> _saveGoogleOAuthClientSecret() async {
-    final secret = _googleOAuthClientSecretController.text.trim();
-    if (secret.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Enter a Google OAuth Client Secret before saving.'),
-        ),
-      );
-      return;
-    }
-
-    setState(() => _savingGoogleOAuthClientSecret = true);
-    try {
-      await NativeMailService.instance.setOAuthClientSecret(
-        'oauth_client_secret.gmail',
-        secret,
-      );
-      if (!mounted) return;
-      _googleOAuthClientSecretController.clear();
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Google OAuth Client Secret saved')),
-      );
-    } catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            backgroundColor: Colors.redAccent,
-            content: Text('Failed to save Google OAuth Client Secret: $error'),
-          ),
-        );
-      }
-    } finally {
-      if (mounted) setState(() => _savingGoogleOAuthClientSecret = false);
-    }
-  }
-
   Color _accountStatusColor(EmailAccount account) {
+    if (account.isGoogleMailIntegrationDisabled) return Colors.grey;
     if (account.syncState.isError ||
         !account.hasCredentials ||
         account.syncState == SyncConnectionState.offline) {
@@ -953,6 +948,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        _SettingsCategoryLabel('PREFERENCES', palette: palette),
                         _CategoryItem(
                           label: 'General',
                           isSelected: _tab == SettingsTab.general,
@@ -967,10 +963,18 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                               setState(() => _tab = SettingsTab.appearance),
                           palette: palette,
                         ),
+                        _SettingsCategoryLabel('MAIL', palette: palette),
                         _CategoryItem(
                           label: 'Mail',
                           isSelected: _tab == SettingsTab.mail,
                           onTap: () => setState(() => _tab = SettingsTab.mail),
+                          palette: palette,
+                        ),
+                        _CategoryItem(
+                          label: 'Network',
+                          isSelected: _tab == SettingsTab.network,
+                          onTap: () =>
+                              setState(() => _tab = SettingsTab.network),
                           palette: palette,
                         ),
                         _CategoryItem(
@@ -980,6 +984,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                               setState(() => _tab = SettingsTab.accounts),
                           palette: palette,
                         ),
+                        _SettingsCategoryLabel('APP', palette: palette),
                         _CategoryItem(
                           label: 'Privacy & security',
                           isSelected: _tab == SettingsTab.privacy,
@@ -1002,17 +1007,12 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                           palette: palette,
                         ),
                         _CategoryItem(
-                          label: 'Storage',
-                          isSelected: _tab == SettingsTab.storage,
+                          label: 'Storage & backup',
+                          isSelected:
+                              _tab == SettingsTab.storage ||
+                              _tab == SettingsTab.backup,
                           onTap: () =>
                               setState(() => _tab = SettingsTab.storage),
-                          palette: palette,
-                        ),
-                        _CategoryItem(
-                          label: 'Backup & restore',
-                          isSelected: _tab == SettingsTab.backup,
-                          onTap: () =>
-                              setState(() => _tab = SettingsTab.backup),
                           palette: palette,
                         ),
                         _CategoryItem(
@@ -1158,6 +1158,17 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
 
             const SizedBox(height: 20),
 
+            Text(
+              'Changes are saved on this device. Provider-specific preferences may require a sync.',
+              style: TextStyle(color: palette.muted, fontSize: 11.5),
+            ),
+          ],
+        );
+
+      case SettingsTab.network:
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
             // RECEIVING Card
             _SettingsCard(
               title: 'RECEIVING',
@@ -1657,16 +1668,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
 
             const SizedBox(height: 20),
 
-            _SettingsCard(
-              title: 'MAIL RULES',
-              palette: palette,
-              children: const [RulesManagementPanel()],
-            ),
-
-            const SizedBox(height: 20),
-
             Text(
-              'Changes are saved on this device. Provider-specific preferences may require a sync.',
+              'Network limits and sync preferences are saved on this device.',
               style: TextStyle(color: palette.muted, fontSize: 11.5),
             ),
           ],
@@ -1688,10 +1691,22 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                   subtitle:
                       'Prevents senders from tracking when you open emails.',
                   isOn: _blockRemoteImages,
-                  onToggle: () {
+                  onToggle: () async {
                     final next = !_blockRemoteImages;
-                    setState(() => _blockRemoteImages = next);
-                    _updateSetting('block_remote_images', next.toString());
+                    final policy = next ? 'ask' : 'always';
+                    setState(() {
+                      _blockRemoteImages = next;
+                      _remoteImagePolicy = policy;
+                    });
+                    final policySaved = await _updateSetting(
+                      'remote_image_policy',
+                      policy,
+                    );
+                    if (!policySaved) return;
+                    await _updateSetting(
+                      'block_remote_images',
+                      next.toString(),
+                    );
                   },
                   palette: palette,
                 ),
@@ -1759,7 +1774,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                   child: OutlinedButton.icon(
                     onPressed: _showPrivacyPolicyDialog,
                     icon: const Icon(Icons.policy_outlined, size: 16),
-                    label: const Text('Read draft Privacy Policy'),
+                    label: const Text('View Privacy Policy'),
                   ),
                 ),
               ],
@@ -1793,9 +1808,10 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                 ...mailState.accounts.map((acc) {
                   final statusColor = _accountStatusColor(acc);
                   final needsReconnect =
-                      acc.syncState.isError ||
-                      acc.syncState == SyncConnectionState.offline ||
-                      !acc.hasCredentials;
+                      !acc.isGoogleMailIntegrationDisabled &&
+                      (acc.syncState.isError ||
+                          acc.syncState == SyncConnectionState.offline ||
+                          !acc.hasCredentials);
                   final openCredentials = () => showDialog<void>(
                     context: context,
                     barrierColor: Colors.black.withValues(alpha: 0.65),
@@ -1935,8 +1951,14 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                             children: [
                               TextButton.icon(
                                 icon: const Icon(Icons.sync_rounded, size: 15),
-                                label: const Text('Sync Now'),
-                                onPressed: mailState.isSyncing
+                                label: Text(
+                                  acc.isGoogleMailIntegrationDisabled
+                                      ? 'Google integration disabled'
+                                      : 'Sync Now',
+                                ),
+                                onPressed:
+                                    mailState.isSyncing ||
+                                        acc.isGoogleMailIntegrationDisabled
                                     ? null
                                     : () => ref
                                           .read(mailProvider.notifier)
@@ -1966,7 +1988,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                                   ),
                                   onPressed: openCredentials,
                                 )
-                              else
+                              else if (!acc.isGoogleMailIntegrationDisabled)
                                 TextButton.icon(
                                   icon: const Icon(
                                     Icons.vpn_key_rounded,
@@ -1983,33 +2005,38 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                                   size: 15,
                                 ),
                                 label: Text(
-                                  acc.autoSyncEnabled
+                                  acc.isGoogleMailIntegrationDisabled
+                                      ? 'Google integration paused'
+                                      : acc.autoSyncEnabled
                                       ? 'Disable Auto Sync'
                                       : 'Enable Auto Sync',
                                 ),
-                                onPressed: () async {
-                                  try {
-                                    await ref
-                                        .read(mailProvider.notifier)
-                                        .setAccountAutoSync(
-                                          acc.id,
-                                          !acc.autoSyncEnabled,
-                                        );
-                                  } catch (error) {
-                                    if (context.mounted) {
-                                      ScaffoldMessenger.of(
-                                        context,
-                                      ).showSnackBar(
-                                        SnackBar(
-                                          backgroundColor: Colors.redAccent,
-                                          content: Text(
-                                            'Could not update automatic sync: $error',
-                                          ),
-                                        ),
-                                      );
-                                    }
-                                  }
-                                },
+                                onPressed: acc.isGoogleMailIntegrationDisabled
+                                    ? null
+                                    : () async {
+                                        try {
+                                          await ref
+                                              .read(mailProvider.notifier)
+                                              .setAccountAutoSync(
+                                                acc.id,
+                                                !acc.autoSyncEnabled,
+                                              );
+                                        } catch (error) {
+                                          if (context.mounted) {
+                                            ScaffoldMessenger.of(
+                                              context,
+                                            ).showSnackBar(
+                                              SnackBar(
+                                                backgroundColor:
+                                                    Colors.redAccent,
+                                                content: Text(
+                                                  'Could not update automatic sync: $error',
+                                                ),
+                                              ),
+                                            );
+                                          }
+                                        }
+                                      },
                               ),
                               TextButton.icon(
                                 icon: const Icon(
@@ -2060,345 +2087,12 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                 ),
               ],
             ),
-            const SizedBox(height: 20),
-            _SettingsCard(
-              title: 'GOOGLE OAUTH CREDENTIALS',
-              palette: palette,
-              children: [
-                _SettingsTextInputRow(
-                  label: 'Google OAuth Client ID',
-                  hintText: 'Paste Google OAuth Client ID',
-                  controller: _googleOAuthClientIdController,
-                  onSave: _saveGoogleOAuthClientId,
-                  palette: palette,
-                ),
-                const SizedBox(height: 12),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: _googleOAuthClientSecretController,
-                        obscureText: _obscureGoogleOAuthClientSecret,
-                        style: TextStyle(color: palette.text, fontSize: 12.5),
-                        decoration: InputDecoration(
-                          labelText: 'Google OAuth Client Secret',
-                          hintText: 'Paste Google OAuth Client Secret',
-                          labelStyle: TextStyle(
-                            color: palette.muted,
-                            fontSize: 12,
-                          ),
-                          filled: true,
-                          fillColor: palette.soft,
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 10,
-                          ),
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(8),
-                            borderSide: BorderSide(color: palette.border),
-                          ),
-                          enabledBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(8),
-                            borderSide: BorderSide(color: palette.border),
-                          ),
-                          suffixIcon: IconButton(
-                            tooltip: _obscureGoogleOAuthClientSecret
-                                ? 'Show'
-                                : 'Hide',
-                            icon: Icon(
-                              _obscureGoogleOAuthClientSecret
-                                  ? Icons.visibility_off_rounded
-                                  : Icons.visibility_rounded,
-                              size: 18,
-                              color: palette.muted,
-                            ),
-                            onPressed: () => setState(
-                              () => _obscureGoogleOAuthClientSecret =
-                                  !_obscureGoogleOAuthClientSecret,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    ElevatedButton(
-                      onPressed: _savingGoogleOAuthClientSecret
-                          ? null
-                          : _saveGoogleOAuthClientSecret,
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: palette.accent,
-                        foregroundColor: palette.actionText,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 12,
-                        ),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                      ),
-                      child: const Text(
-                        'Save',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
           ],
         );
 
       case SettingsTab.backup:
-        final mailState = ref.watch(mailProvider);
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _SettingsCard(
-              title: 'IMPORT FROM OTHER MAIL CLIENTS',
-              palette: palette,
-              children: [
-                Text(
-                  'Import accounts, folders, messages, contacts, and calendars from eM Client (read-only).',
-                  style: TextStyle(
-                    color: palette.muted,
-                    fontSize: 12.5,
-                    height: 1.4,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                ElevatedButton.icon(
-                  onPressed: () {
-                    showDialog(
-                      context: context,
-                      barrierColor: Colors.black.withValues(alpha: 0.6),
-                      builder: (_) => const ImportWizardDialog(),
-                    );
-                  },
-                  icon: const Icon(Icons.move_to_inbox_rounded, size: 16),
-                  label: const Text('Open Import Wizard (eM Client)'),
-                ),
-              ],
-            ),
-            const SizedBox(height: 16),
-            _SettingsCard(
-              title: 'BACKUP & RESTORE (NON-SECRET SETTINGS)',
-              palette: palette,
-              children: [
-                Text(
-                  'Export preferences and non-secret account configuration to JSON. Passwords and OAuth tokens stay encrypted inside Windows Credential Manager and are never exported.',
-                  style: TextStyle(
-                    color: palette.muted,
-                    fontSize: 12.5,
-                    height: 1.4,
-                  ),
-                ),
-                const SizedBox(height: 16),
-                Row(
-                  children: [
-                    ElevatedButton.icon(
-                      onPressed: () async {
-                        try {
-                          final settings = await NativeMailService.instance
-                              .getSettings();
-                          final storageRoot =
-                              NativeMailService.instance.storageRoot;
-                          if (storageRoot == null) {
-                            throw StateError(
-                              'Storage location is not initialized.',
-                            );
-                          }
-                          final dir = Directory('$storageRoot\\Exports');
-                          await dir.create(recursive: true);
-                          final outFile = File(
-                            '${dir.path}\\celestial_mail_backup.json',
-                          );
-                          final payload = {
-                            'exported_at': DateTime.now()
-                                .toUtc()
-                                .toIso8601String(),
-                            'settings': settings,
-                            'accounts': mailState.accounts
-                                .map(
-                                  (a) => {
-                                    'id': a.id,
-                                    'email': a.emailAddress,
-                                    'display_name': a.displayName,
-                                    'provider': a.providerType.name,
-                                    'auth_mode': a.authMode.name,
-                                    'incoming_protocol': a.incomingProtocol,
-                                    'imap_host': a.imapHost,
-                                    'imap_port': a.imapPort,
-                                    'imap_ssl': a.imapSsl,
-                                    'smtp_host': a.smtpHost,
-                                    'smtp_port': a.smtpPort,
-                                    'smtp_ssl': a.smtpSsl,
-                                  },
-                                )
-                                .toList(),
-                          };
-                          await outFile.writeAsString(
-                            const JsonEncoder.withIndent('  ').convert(payload),
-                          );
-                          if (mounted) {
-                            setState(() {
-                              _backupStatusMessage =
-                                  'Exported non-secret settings to ${outFile.path}';
-                            });
-                          }
-                        } catch (e) {
-                          if (mounted) {
-                            setState(() {
-                              _backupStatusMessage = 'Export failed: $e';
-                            });
-                          }
-                        }
-                      },
-                      icon: const Icon(Icons.download_rounded, size: 16),
-                      label: const Text('Export Settings Backup'),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: palette.accent,
-                        foregroundColor: palette.actionText,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 12,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    OutlinedButton.icon(
-                      onPressed: () async {
-                        try {
-                          final picked = await NativeMailService.instance
-                              .pickLocalFile();
-                          if (picked == null || picked.isEmpty) return;
-                          final file = File(picked);
-                          if (!await file.exists()) {
-                            throw Exception(
-                              'Selected backup file does not exist.',
-                            );
-                          }
-                          final decoded = jsonDecode(
-                            await file.readAsString(),
-                          ) as Map<String, dynamic>;
-                          final settingsMap =
-                              decoded['settings'] as Map<String, dynamic>?;
-                          if (settingsMap == null) {
-                            throw Exception(
-                              'Backup file does not contain a valid settings section.',
-                            );
-                          }
-                          int restored = 0;
-                          for (final entry in settingsMap.entries) {
-                            // Never import credentials or vault keys from JSON backups
-                            if (entry.key.contains('secret') ||
-                                entry.key.contains('password') ||
-                                entry.key.contains('token')) {
-                              continue;
-                            }
-                            final val = entry.value.toString();
-                            await NativeMailService.instance.setSetting(
-                              entry.key,
-                              val,
-                            );
-                            ref
-                                .read(mailProvider.notifier)
-                                .applyMailSetting(entry.key, val);
-                            restored++;
-                          }
-                          await _loadSettings();
-                          if (mounted) {
-                            setState(() {
-                              _backupStatusMessage =
-                                  'Restored $restored setting(s) from ${file.path}';
-                            });
-                          }
-                        } catch (e) {
-                          if (mounted) {
-                            setState(() {
-                              _backupStatusMessage = 'Restore failed: $e';
-                            });
-                          }
-                        }
-                      },
-                      icon: Icon(
-                        Icons.upload_file_rounded,
-                        size: 16,
-                        color: palette.text,
-                      ),
-                      label: Text(
-                        'Restore Settings Backup',
-                        style: TextStyle(color: palette.text),
-                      ),
-                      style: OutlinedButton.styleFrom(
-                        side: BorderSide(color: palette.border),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 12,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const Divider(height: 28),
-                Text(
-                  'Native CELESTIAL Mail Archive (.cma)',
-                  style: TextStyle(
-                    color: palette.text,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 5),
-                Text(
-                  'Versioned USTAR archive with a SQLite snapshot and attachments. Not encrypted. Import adds messages to Local Mail Archive; credentials and app settings are never imported. Imported messages are searchable and browsable with your mail.',
-                  style: TextStyle(
-                    color: palette.muted,
-                    fontSize: 12,
-                    height: 1.4,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    ElevatedButton.icon(
-                      onPressed: _storageBusy ? null : _exportCmaArchive,
-                      icon: const Icon(Icons.archive_outlined, size: 16),
-                      label: const Text('Export .cma Archive'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: _storageBusy ? null : _validateCmaArchive,
-                      icon: const Icon(Icons.fact_check_outlined, size: 16),
-                      label: const Text('Validate .cma Archive'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: _storageBusy ? null : _importCmaArchive,
-                      icon: const Icon(Icons.move_to_inbox_outlined, size: 16),
-                      label: const Text('Import .cma Archive'),
-                    ),
-                  ],
-                ),
-                if (_backupStatusMessage != null) ...[
-                  const SizedBox(height: 12),
-                  Text(
-                    _backupStatusMessage!,
-                    style: TextStyle(color: palette.text, fontSize: 12),
-                  ),
-                ],
-              ],
-            ),
-          ],
-        );
+      case SettingsTab.storage:
+        return _buildStorageAndBackup(palette);
 
       case SettingsTab.general:
         return _SettingsCard(
@@ -2725,141 +2419,65 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       case SettingsTab.shortcuts:
         return _KeyboardShortcutsSection(palette: palette);
 
-      case SettingsTab.storage:
-        final mailState = ref.watch(mailProvider);
-        final storageService = NativeMailService.instance;
-        final storageRoot = storageService.storageRoot;
-        final usageFuture = _storageUsageFuture ??= storageRoot == null
-            ? Future<StorageUsage>.error(
-                StateError('Storage location is not initialized.'),
-              )
-            : storageService.getStorageUsage();
-        return _SettingsCard(
-          title: 'STORAGE LOCATION',
-          palette: palette,
-          children: [
-            Text(
-              'Current storage directory',
-              style: TextStyle(
-                color: palette.text,
-                fontSize: 13.5,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-            const SizedBox(height: 5),
-            SelectableText(
-              storageRoot ?? 'Storage location unavailable',
-              style: TextStyle(color: palette.accent, fontSize: 12.5),
-            ),
-            const SizedBox(height: 14),
-            FutureBuilder<StorageUsage>(
-              future: usageFuture,
-              builder: (context, snapshot) {
-                if (snapshot.hasError) {
-                  return Text(
-                    'Could not read storage information: ${snapshot.error}',
-                    style: const TextStyle(
-                      color: Color(0xFFEF4444),
-                      fontSize: 12,
-                    ),
-                  );
-                }
-                if (!snapshot.hasData) {
-                  return const LinearProgressIndicator(minHeight: 2);
-                }
-                final usage = snapshot.data!;
-                return Wrap(
-                  spacing: 22,
-                  runSpacing: 10,
-                  children: [
-                    _StorageMetric(
-                      label: 'Database',
-                      value: _formatStorageSize(usage.databaseBytes),
-                      palette: palette,
-                    ),
-                    _StorageMetric(
-                      label: 'Attachments',
-                      value: _formatStorageSize(usage.attachmentBytes),
-                      palette: palette,
-                    ),
-                    _StorageMetric(
-                      label: 'Available disk space',
-                      value: _formatStorageSize(usage.availableBytes),
-                      palette: palette,
-                    ),
-                  ],
-                );
-              },
-            ),
-            const SizedBox(height: 14),
-            Text(
-              'Data folders: Data, Attachments, Downloads, Imports, Exports, Backups. '
-              'Passwords and OAuth tokens remain in Windows Credential Manager.',
-              style: TextStyle(color: palette.muted, fontSize: 12, height: 1.4),
-            ),
-            const SizedBox(height: 14),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                OutlinedButton.icon(
-                  onPressed: _storageBusy ? null : _changeStorageLocation,
-                  icon: const Icon(Icons.drive_file_move_outline, size: 16),
-                  label: const Text('Change storage location'),
-                ),
-                OutlinedButton.icon(
-                  onPressed: _storageBusy ? null : _openStorageFolder,
-                  icon: const Icon(Icons.folder_open_outlined, size: 16),
-                  label: const Text('Open storage folder'),
-                ),
-                OutlinedButton.icon(
-                  onPressed: _storageBusy ? null : _switchLocalProfile,
-                  icon: const Icon(Icons.switch_account_outlined, size: 16),
-                  label: const Text('Switch local profile'),
-                ),
-                ElevatedButton.icon(
-                  onPressed: _storageBusy ? null : _createDatabaseBackup,
-                  icon: const Icon(Icons.backup_outlined, size: 16),
-                  label: const Text('Back up database'),
-                ),
-                OutlinedButton.icon(
-                  onPressed: _storageBusy ? null : _restoreDatabase,
-                  icon: const Icon(Icons.restore_rounded, size: 16),
-                  label: const Text('Restore database'),
-                ),
-              ],
-            ),
-            if (_storageBusy) ...[
-              const SizedBox(height: 10),
-              const LinearProgressIndicator(minHeight: 2),
-            ],
-            if (_backupStatusMessage != null) ...[
-              const SizedBox(height: 10),
-              SelectableText(
-                _backupStatusMessage!,
-                style: TextStyle(color: palette.textSecondary, fontSize: 11.5),
-              ),
-            ],
-            const SizedBox(height: 12),
-            Text(
-              'Connected accounts: ${mailState.accounts.length} · Indexed messages (All Mail): ${mailState.mailboxCounts.allMailTotal}',
-              style: TextStyle(color: palette.muted, fontSize: 12.5),
-            ),
-          ],
-        );
-
       case SettingsTab.about:
         return _SettingsCard(
           title: 'ABOUT CELESTIAL MAIL',
           palette: palette,
           children: [
-            Text(
-              'CELESTIAL Mail (Flutter + Rust Engine)',
-              style: TextStyle(
-                color: palette.text,
-                fontSize: 15,
-                fontWeight: FontWeight.w700,
-              ),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(14),
+                  child: Image.asset(
+                    'assets/images/CelestialMail_Logo_44x44.png',
+                    width: 54,
+                    height: 54,
+                    fit: BoxFit.cover,
+                  ),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'CELESTIAL Mail',
+                        style: TextStyle(
+                          color: palette.text,
+                          fontSize: 18,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: -0.3,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'A private, local-first home for your email',
+                        style: TextStyle(color: palette.muted, fontSize: 12.5),
+                      ),
+                      const SizedBox(height: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: palette.soft,
+                          borderRadius: BorderRadius.circular(20),
+                        ),
+                        child: Text(
+                          'Version 1.0.0+1',
+                          style: TextStyle(
+                            color: palette.textSecondary,
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
             const SizedBox(height: 6),
             Text(
@@ -2870,14 +2488,9 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                 height: 1.45,
               ),
             ),
-            const SizedBox(height: 14),
+            const SizedBox(height: 12),
             Text(
-              'Project version: 1.0.0+1 (pubspec configuration; release builds may override it)',
-              style: TextStyle(color: palette.textSecondary, fontSize: 12),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              'Release channel, publisher, copyright notice, update service, and support link are not configured in this build.',
+              'Published by Celestial Code Co. Legal information and open-source notices are available offline below.',
               style: TextStyle(color: palette.muted, fontSize: 12, height: 1.4),
             ),
             const SizedBox(height: 14),
@@ -2898,6 +2511,11 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                   onPressed: _showPrivacyPolicyDialog,
                   icon: const Icon(Icons.policy_outlined, size: 16),
                   label: const Text('Privacy Policy'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: _showTermsAndConditionsDialog,
+                  icon: const Icon(Icons.description_outlined, size: 16),
+                  label: const Text('Terms & Conditions'),
                 ),
               ],
             ),
@@ -3051,102 +2669,401 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     final storageRoot =
         NativeMailService.instance.storageRoot ??
         'the configured app data folder';
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) {
-        final palette = CelestialThemePalette.of(dialogContext);
-        final sections = <(String, String)>[
-          (
-            'Review status',
-            'Draft for release review. Revised 1 December 2026. Confirm these statements against the packaged release and its provider permissions before publishing this policy.',
-          ),
-          (
-            'Data stored on this device',
-            'Mail, account metadata, settings, synchronization diagnostics, calendar/task data, and any imported contacts are stored in the configured local storage folder at $storageRoot. Downloaded attachments are stored in its Attachments folder. Native .cma archives and compose ZIP files are written under Exports when you request them. The database and .cma archives are not encrypted by the app; ZIP creation does not upload files.',
-          ),
-          (
-            'Credentials',
-            'Account passwords and OAuth tokens are stored separately in Windows Credential Manager. Ordinary settings exports omit passwords and OAuth tokens.',
-          ),
-          (
-            'Provider communication',
-            'When you connect, synchronize, or send mail, CELESTIAL Mail exchanges the information needed for that operation with the mail provider and recipients you selected. Mail can use IMAP, POP3, SMTP, or provider APIs depending on the account. OAuth permissions are shown by the provider during sign-in and depend on the account features you use.',
-          ),
-          (
-            'Remote message content',
-            'Remote images and known tracking pixels are handled according to the saved privacy settings. Allowing remote images can disclose network information to the image host when a message is displayed.',
-          ),
-          (
-            'Diagnostics, analytics, and AI',
-            'No app analytics or crash-reporting service is configured in this source tree. This statement needs confirmation for each release build. No AI service is configured in this build. Local diagnostic records may be shown or exported by you for troubleshooting.',
-          ),
-          (
-            'External services and user choices',
-            'The app communicates with providers for the accounts you configure and may open provider sign-in pages in your browser. You can disconnect accounts and control remote-image behavior in the app. This draft does not describe provider-specific retention practices; consult each provider’s own privacy information.',
-          ),
-        ];
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => PrivacyPolicyPage(storageRoot: storageRoot),
+      ),
+    );
+  }
 
-        return AlertDialog(
-          backgroundColor: palette.content,
-          title: Text(
-            'Privacy Policy',
-            style: TextStyle(color: palette.text, fontWeight: FontWeight.w700),
+  Future<void> _showTermsAndConditionsDialog() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => const TermsAndConditionsPage(),
+      ),
+    );
+  }
+
+  Widget _buildStorageAndBackup(CelestialThemePalette palette) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _buildStorageCard(palette),
+        const SizedBox(height: 18),
+        _buildBackupPanel(palette),
+      ],
+    );
+  }
+
+  Widget _buildStorageCard(CelestialThemePalette palette) {
+    final mailState = ref.watch(mailProvider);
+    final storageService = NativeMailService.instance;
+    final storageRoot = storageService.storageRoot;
+    final usageFuture = _storageUsageFuture ??= storageRoot == null
+        ? Future<StorageUsage>.error(
+            StateError('Storage location is not initialized.'),
+          )
+        : storageService.getStorageUsage();
+    return _SettingsCard(
+      title: 'STORAGE LOCATION',
+      palette: palette,
+      children: [
+        Text(
+          'Current storage directory',
+          style: TextStyle(
+            color: palette.text,
+            fontSize: 13.5,
+            fontWeight: FontWeight.w600,
           ),
-          content: SizedBox(
-            width: 640,
-            child: SingleChildScrollView(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: palette.soft,
-                      border: Border.all(color: palette.border),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Text(
-                      'DRAFT — requires release review',
-                      style: TextStyle(
-                        color: palette.accent,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                  for (final section in sections) ...[
-                    Text(
-                      section.$1,
-                      style: TextStyle(
-                        color: palette.text,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    const SizedBox(height: 5),
-                    Text(
-                      section.$2,
-                      style: TextStyle(
-                        color: palette.textSecondary,
-                        fontSize: 12,
-                        height: 1.45,
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-                  ],
-                ],
-              ),
+        ),
+        const SizedBox(height: 5),
+        SelectableText(
+          storageRoot ?? 'Storage location unavailable',
+          style: TextStyle(color: palette.accent, fontSize: 12.5),
+        ),
+        const SizedBox(height: 14),
+        FutureBuilder<StorageUsage>(
+          future: usageFuture,
+          builder: (context, snapshot) {
+            if (snapshot.hasError) {
+              return Text(
+                'Could not read storage information: ${snapshot.error}',
+                style: const TextStyle(color: Color(0xFFEF4444), fontSize: 12),
+              );
+            }
+            if (!snapshot.hasData) {
+              return const LinearProgressIndicator(minHeight: 2);
+            }
+            final usage = snapshot.data!;
+            return Wrap(
+              spacing: 22,
+              runSpacing: 10,
+              children: [
+                _StorageMetric(
+                  label: 'Database',
+                  value: _formatStorageSize(usage.databaseBytes),
+                  palette: palette,
+                ),
+                _StorageMetric(
+                  label: 'Attachments',
+                  value: _formatStorageSize(usage.attachmentBytes),
+                  palette: palette,
+                ),
+                _StorageMetric(
+                  label: 'Available disk space',
+                  value: _formatStorageSize(usage.availableBytes),
+                  palette: palette,
+                ),
+              ],
+            );
+          },
+        ),
+        const SizedBox(height: 14),
+        Text(
+          'Data folders: Data, Attachments, Downloads, Imports, Exports, Backups. '
+          'Passwords and OAuth tokens remain in Windows Credential Manager.',
+          style: TextStyle(color: palette.muted, fontSize: 12, height: 1.4),
+        ),
+        const SizedBox(height: 14),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            OutlinedButton.icon(
+              onPressed: _storageBusy ? null : _changeStorageLocation,
+              icon: const Icon(Icons.drive_file_move_outline, size: 16),
+              label: const Text('Change storage location'),
             ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('Close'),
+            OutlinedButton.icon(
+              onPressed: _storageBusy ? null : _openStorageFolder,
+              icon: const Icon(Icons.folder_open_outlined, size: 16),
+              label: const Text('Open storage folder'),
+            ),
+            OutlinedButton.icon(
+              onPressed: _storageBusy ? null : _switchLocalProfile,
+              icon: const Icon(Icons.switch_account_outlined, size: 16),
+              label: const Text('Switch local profile'),
+            ),
+            ElevatedButton.icon(
+              onPressed: _storageBusy ? null : _createDatabaseBackup,
+              icon: const Icon(Icons.backup_outlined, size: 16),
+              label: const Text('Back up database'),
+            ),
+            OutlinedButton.icon(
+              onPressed: _storageBusy ? null : _restoreDatabase,
+              icon: const Icon(Icons.restore_rounded, size: 16),
+              label: const Text('Restore database'),
+            ),
+            OutlinedButton.icon(
+              onPressed: _storageBusy ? null : _resetStorageData,
+              style: OutlinedButton.styleFrom(
+                foregroundColor: const Color(0xFFEF4444),
+                side: const BorderSide(color: Color(0xFFEF4444)),
+              ),
+              icon: const Icon(Icons.delete_forever_outlined, size: 16),
+              label: const Text('Reset'),
             ),
           ],
-        );
-      },
+        ),
+        if (_storageBusy) ...[
+          const SizedBox(height: 10),
+          const LinearProgressIndicator(minHeight: 2),
+        ],
+        if (_backupStatusMessage != null) ...[
+          const SizedBox(height: 10),
+          SelectableText(
+            _backupStatusMessage!,
+            style: TextStyle(color: palette.textSecondary, fontSize: 11.5),
+          ),
+        ],
+        const SizedBox(height: 12),
+        Text(
+          'Connected accounts: ${mailState.accounts.length} · Indexed messages (All Mail): ${mailState.mailboxCounts.allMailTotal}',
+          style: TextStyle(color: palette.muted, fontSize: 12.5),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildBackupPanel(CelestialThemePalette palette) {
+    final mailState = ref.watch(mailProvider);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _SettingsCard(
+          title: 'IMPORT FROM OTHER MAIL CLIENTS',
+          palette: palette,
+          children: [
+            Text(
+              'Import accounts, folders, messages, contacts, and calendars from eM Client (read-only).',
+              style: TextStyle(
+                color: palette.muted,
+                fontSize: 12.5,
+                height: 1.4,
+              ),
+            ),
+            const SizedBox(height: 12),
+            ElevatedButton.icon(
+              onPressed: () {
+                showDialog(
+                  context: context,
+                  barrierColor: Colors.black.withValues(alpha: 0.6),
+                  builder: (_) => const ImportWizardDialog(),
+                );
+              },
+              icon: const Icon(Icons.move_to_inbox_rounded, size: 16),
+              label: const Text('Open Import Wizard (eM Client)'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        _SettingsCard(
+          title: 'BACKUP & RESTORE (NON-SECRET SETTINGS)',
+          palette: palette,
+          children: [
+            Text(
+              'Export preferences and non-secret account configuration to JSON. Passwords and OAuth tokens stay encrypted inside Windows Credential Manager and are never exported.',
+              style: TextStyle(
+                color: palette.muted,
+                fontSize: 12.5,
+                height: 1.4,
+              ),
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                ElevatedButton.icon(
+                  onPressed: () async {
+                    try {
+                      final settings = await NativeMailService.instance
+                          .getSettings();
+                      final storageRoot =
+                          NativeMailService.instance.storageRoot;
+                      if (storageRoot == null) {
+                        throw StateError(
+                          'Storage location is not initialized.',
+                        );
+                      }
+                      final dir = Directory('$storageRoot\\Exports');
+                      await dir.create(recursive: true);
+                      final outFile = File(
+                        '${dir.path}\\celestial_mail_backup.json',
+                      );
+                      final payload = {
+                        'exported_at': DateTime.now().toUtc().toIso8601String(),
+                        'settings': settings,
+                        'accounts': mailState.accounts
+                            .map(
+                              (a) => {
+                                'id': a.id,
+                                'email': a.emailAddress,
+                                'display_name': a.displayName,
+                                'provider': a.providerType.name,
+                                'auth_mode': a.authMode.name,
+                                'incoming_protocol': a.incomingProtocol,
+                                'imap_host': a.imapHost,
+                                'imap_port': a.imapPort,
+                                'imap_ssl': a.imapSsl,
+                                'smtp_host': a.smtpHost,
+                                'smtp_port': a.smtpPort,
+                                'smtp_ssl': a.smtpSsl,
+                              },
+                            )
+                            .toList(),
+                      };
+                      await outFile.writeAsString(
+                        const JsonEncoder.withIndent('  ').convert(payload),
+                      );
+                      if (mounted) {
+                        setState(() {
+                          _backupStatusMessage =
+                              'Exported non-secret settings to ${outFile.path}';
+                        });
+                      }
+                    } catch (e) {
+                      if (mounted) {
+                        setState(() {
+                          _backupStatusMessage = 'Export failed: $e';
+                        });
+                      }
+                    }
+                  },
+                  icon: const Icon(Icons.download_rounded, size: 16),
+                  label: const Text('Export Settings Backup'),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: palette.accent,
+                    foregroundColor: palette.actionText,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 12,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    try {
+                      final picked = await NativeMailService.instance
+                          .pickLocalFile();
+                      if (picked == null || picked.isEmpty) return;
+                      final file = File(picked);
+                      if (!await file.exists()) {
+                        throw Exception('Selected backup file does not exist.');
+                      }
+                      final decoded = jsonDecode(
+                        await file.readAsString(),
+                      ) as Map<String, dynamic>;
+                      final settingsMap =
+                          decoded['settings'] as Map<String, dynamic>?;
+                      if (settingsMap == null) {
+                        throw Exception(
+                          'Backup file does not contain a valid settings section.',
+                        );
+                      }
+                      int restored = 0;
+                      for (final entry in settingsMap.entries) {
+                        // Never import credentials or vault keys from JSON backups
+                        if (entry.key.contains('secret') ||
+                            entry.key.contains('password') ||
+                            entry.key.contains('token')) {
+                          continue;
+                        }
+                        final val = entry.value.toString();
+                        await NativeMailService.instance.setSetting(
+                          entry.key,
+                          val,
+                        );
+                        ref
+                            .read(mailProvider.notifier)
+                            .applyMailSetting(entry.key, val);
+                        restored++;
+                      }
+                      await _loadSettings();
+                      if (mounted) {
+                        setState(() {
+                          _backupStatusMessage =
+                              'Restored $restored setting(s) from ${file.path}';
+                        });
+                      }
+                    } catch (e) {
+                      if (mounted) {
+                        setState(() {
+                          _backupStatusMessage = 'Restore failed: $e';
+                        });
+                      }
+                    }
+                  },
+                  icon: Icon(
+                    Icons.upload_file_rounded,
+                    size: 16,
+                    color: palette.text,
+                  ),
+                  label: Text(
+                    'Restore Settings Backup',
+                    style: TextStyle(color: palette.text),
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    side: BorderSide(color: palette.border),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 12,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const Divider(height: 28),
+            Text(
+              'Native CELESTIAL Mail Archive (.cma)',
+              style: TextStyle(
+                color: palette.text,
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 5),
+            Text(
+              'Versioned USTAR archive with a SQLite snapshot and attachments. Not encrypted. Import adds messages to Local Mail Archive; credentials and app settings are never imported. Imported messages are searchable and browsable with your mail.',
+              style: TextStyle(color: palette.muted, fontSize: 12, height: 1.4),
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                ElevatedButton.icon(
+                  onPressed: _storageBusy ? null : _exportCmaArchive,
+                  icon: const Icon(Icons.archive_outlined, size: 16),
+                  label: const Text('Export .cma Archive'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: _storageBusy ? null : _validateCmaArchive,
+                  icon: const Icon(Icons.fact_check_outlined, size: 16),
+                  label: const Text('Validate .cma Archive'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: _storageBusy ? null : _importCmaArchive,
+                  icon: const Icon(Icons.move_to_inbox_outlined, size: 16),
+                  label: const Text('Import .cma Archive'),
+                ),
+              ],
+            ),
+            if (_backupStatusMessage != null) ...[
+              const SizedBox(height: 12),
+              Text(
+                _backupStatusMessage!,
+                style: TextStyle(color: palette.text, fontSize: 12),
+              ),
+            ],
+          ],
+        ),
+      ],
     );
   }
 
@@ -3158,6 +3075,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
         return 'Appearance';
       case SettingsTab.mail:
         return 'Mail';
+      case SettingsTab.network:
+        return 'Network';
       case SettingsTab.accounts:
         return 'Accounts';
       case SettingsTab.privacy:
@@ -3167,9 +3086,9 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       case SettingsTab.shortcuts:
         return 'Keyboard shortcuts';
       case SettingsTab.storage:
-        return 'Storage';
+        return 'Storage & backup';
       case SettingsTab.backup:
-        return 'Backup & restore';
+        return 'Storage & backup';
       case SettingsTab.about:
         return 'About';
     }
@@ -3179,6 +3098,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     switch (tab) {
       case SettingsTab.mail:
         return 'Make your mail work the way you do.';
+      case SettingsTab.network:
+        return 'Control synchronization, downloads, and connection checks.';
       case SettingsTab.appearance:
         return 'Customize colors, glass panels, and ambient vignettes.';
       case SettingsTab.privacy:
@@ -3187,6 +3108,27 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
         return 'Manage your preferences for CELESTIAL Mail.';
     }
   }
+}
+
+class _SettingsCategoryLabel extends StatelessWidget {
+  final String label;
+  final CelestialThemePalette palette;
+
+  const _SettingsCategoryLabel(this.label, {required this.palette});
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.fromLTRB(10, 18, 8, 6),
+    child: Text(
+      label,
+      style: TextStyle(
+        color: palette.muted,
+        fontSize: 9.5,
+        fontWeight: FontWeight.w700,
+        letterSpacing: 1.0,
+      ),
+    ),
+  );
 }
 
 class _CategoryItem extends StatelessWidget {
@@ -3610,11 +3552,33 @@ class _EditAccountCredentialsDialogState
   bool get _supportsOAuth =>
       OAuthService.supportsOAuth(widget.account.providerType);
 
+  String? _serverSettingsError() {
+    final incomingProtocol = widget.account.incomingProtocol.toUpperCase();
+    if (_imapHostController.text.trim().isEmpty) {
+      return '$incomingProtocol server host is required.';
+    }
+    if (_smtpHostController.text.trim().isEmpty) {
+      return 'SMTP server host is required.';
+    }
+    final incomingPort = int.tryParse(_imapPortController.text.trim());
+    if (incomingPort == null || incomingPort < 1 || incomingPort > 65535) {
+      return '$incomingProtocol port must be a number from 1 to 65535.';
+    }
+    final smtpPort = int.tryParse(_smtpPortController.text.trim());
+    if (smtpPort == null || smtpPort < 1 || smtpPort > 65535) {
+      return 'SMTP port must be a number from 1 to 65535.';
+    }
+    if (widget.account.incomingProtocol == 'imap' &&
+        !_imapSsl &&
+        incomingPort == 993) {
+      return 'IMAP port 993 requires implicit TLS. Enable SSL/TLS or use port 143 for STARTTLS.';
+    }
+    return null;
+  }
+
   String get _effectiveManualAuthMode {
     final p = widget.account.providerType;
-    if (p == ProviderType.gmail ||
-        p == ProviderType.icloud ||
-        p == ProviderType.yahoo) {
+    if (p == ProviderType.icloud || p == ProviderType.yahoo) {
       return 'app_password';
     }
     return 'password';
@@ -3625,24 +3589,12 @@ class _EditAccountCredentialsDialogState
     super.initState();
     _passwordController = TextEditingController();
     _nameController = TextEditingController(text: widget.account.displayName);
-    _imapHostController = TextEditingController(
-      text: widget.account.imapHost.isNotEmpty
-          ? widget.account.imapHost
-          : (widget.account.emailAddress.toLowerCase().endsWith('@gmail.com')
-                ? 'imap.gmail.com'
-                : ''),
-    );
+    _imapHostController = TextEditingController(text: widget.account.imapHost);
     _imapPortController = TextEditingController(
       text: '${widget.account.imapPort}',
     );
     _imapSsl = widget.account.imapSsl;
-    _smtpHostController = TextEditingController(
-      text: widget.account.smtpHost.isNotEmpty
-          ? widget.account.smtpHost
-          : (widget.account.emailAddress.toLowerCase().endsWith('@gmail.com')
-                ? 'smtp.gmail.com'
-                : ''),
-    );
+    _smtpHostController = TextEditingController(text: widget.account.smtpHost);
     _smtpPortController = TextEditingController(
       text: '${widget.account.smtpPort}',
     );
@@ -3731,6 +3683,23 @@ class _EditAccountCredentialsDialogState
   }
 
   Future<void> _handleTest() async {
+    if (widget.account.isGoogleMailIntegrationDisabled) {
+      setState(() {
+        _statusMessage = 'Google / Gmail connections are temporarily disabled in this release.';
+        _isError = true;
+      });
+      return;
+    }
+
+    final serverSettingsError = _serverSettingsError();
+    if (serverSettingsError != null) {
+      setState(() {
+        _statusMessage = serverSettingsError;
+        _isError = true;
+      });
+      return;
+    }
+
     final secret = _useOAuth
         ? (_oauthTokenJson ?? '')
         : _passwordController.text.trim();
@@ -3753,14 +3722,10 @@ class _EditAccountCredentialsDialogState
           ? await NativeMailService.instance.testSavedAccount(
               accountId: widget.account.id,
               imapHost: _imapHostController.text.trim(),
-              imapPort:
-                  int.tryParse(_imapPortController.text.trim()) ??
-                  widget.account.imapPort,
+              imapPort: int.parse(_imapPortController.text.trim()),
               imapSsl: _imapSsl,
               smtpHost: _smtpHostController.text.trim(),
-              smtpPort:
-                  int.tryParse(_smtpPortController.text.trim()) ??
-                  widget.account.smtpPort,
+              smtpPort: int.parse(_smtpPortController.text.trim()),
               smtpSsl: _smtpSsl,
             )
           : await NativeMailService.instance.testConnection(
@@ -3769,14 +3734,10 @@ class _EditAccountCredentialsDialogState
               incomingProtocol: widget.account.incomingProtocol,
               authMode: _useOAuth ? 'oauth2' : _effectiveManualAuthMode,
               imapHost: _imapHostController.text.trim(),
-              imapPort:
-                  int.tryParse(_imapPortController.text.trim()) ??
-                  widget.account.imapPort,
+              imapPort: int.parse(_imapPortController.text.trim()),
               imapSsl: _imapSsl,
               smtpHost: _smtpHostController.text.trim(),
-              smtpPort:
-                  int.tryParse(_smtpPortController.text.trim()) ??
-                  widget.account.smtpPort,
+              smtpPort: int.parse(_smtpPortController.text.trim()),
               smtpSsl: _smtpSsl,
             );
       if (mounted) {
@@ -3798,6 +3759,23 @@ class _EditAccountCredentialsDialogState
   }
 
   Future<void> _handleSave() async {
+    if (widget.account.isGoogleMailIntegrationDisabled) {
+      setState(() {
+        _statusMessage = 'Google / Gmail connections are temporarily disabled in this release.';
+        _isError = true;
+      });
+      return;
+    }
+
+    final serverSettingsError = _serverSettingsError();
+    if (serverSettingsError != null) {
+      setState(() {
+        _statusMessage = serverSettingsError;
+        _isError = true;
+      });
+      return;
+    }
+
     final secret = _useOAuth
         ? (_oauthTokenJson ?? '')
         : _passwordController.text.trim();
@@ -3829,14 +3807,10 @@ class _EditAccountCredentialsDialogState
         password: secret.isNotEmpty ? secret : null,
         authMode: _useOAuth ? 'oauth2' : _effectiveManualAuthMode,
         imapHost: _imapHostController.text.trim(),
-        imapPort:
-            int.tryParse(_imapPortController.text.trim()) ??
-            widget.account.imapPort,
+        imapPort: int.parse(_imapPortController.text.trim()),
         imapSsl: _imapSsl,
         smtpHost: _smtpHostController.text.trim(),
-        smtpPort:
-            int.tryParse(_smtpPortController.text.trim()) ??
-            widget.account.smtpPort,
+        smtpPort: int.parse(_smtpPortController.text.trim()),
         smtpSsl: _smtpSsl,
       );
       // Reload mail provider data
@@ -3865,9 +3839,20 @@ class _EditAccountCredentialsDialogState
   @override
   Widget build(BuildContext context) {
     final palette = CelestialThemePalette.of(context);
-    final isGmail = widget.account.emailAddress.toLowerCase().endsWith(
-      '@gmail.com',
-    );
+    if (widget.account.isGoogleMailIntegrationDisabled) {
+      return AlertDialog(
+        title: const Text('Google integration paused'),
+        content: const Text(
+          'This Google / Gmail account is preserved locally, but connecting or syncing it is disabled in this release.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Close'),
+          ),
+        ],
+      );
+    }
 
     return Dialog(
       backgroundColor: Colors.transparent,
@@ -3935,9 +3920,7 @@ class _EditAccountCredentialsDialogState
                       }),
                     ),
                     ChoiceChip(
-                      label: Text(
-                        isGmail ? 'App Password (Manual)' : 'Password (Manual)',
-                      ),
+                      label: const Text('Password (Manual)'),
                       selected: !_useOAuth,
                       onSelected: (_) => setState(() {
                         _useOAuth = false;
@@ -4000,49 +3983,13 @@ class _EditAccountCredentialsDialogState
                 ),
                 const SizedBox(height: 12),
               ] else ...[
-                if (isGmail)
-                  Container(
-                    margin: const EdgeInsets.only(bottom: 12),
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: palette.accent.withValues(alpha: 0.1),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(
-                        color: palette.accent.withValues(alpha: 0.3),
-                      ),
-                    ),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Icon(
-                          Icons.info_outline_rounded,
-                          size: 16,
-                          color: palette.accent,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            'Manual App Password mode: generate a 16-character password at myaccount.google.com/apppasswords, or switch to OAuth 2.0 above.',
-                            style: TextStyle(
-                              color: palette.text,
-                              fontSize: 12,
-                              height: 1.35,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-
                 // Password Field
                 TextField(
                   controller: _passwordController,
                   obscureText: _obscure,
                   style: TextStyle(color: palette.text, fontSize: 13),
                   decoration: InputDecoration(
-                    labelText: isGmail
-                        ? 'Google App Password (16 chars)'
-                        : 'Password',
+                    labelText: 'Password',
                     labelStyle: TextStyle(color: palette.muted, fontSize: 12),
                     filled: true,
                     fillColor: palette.soft,
@@ -4209,7 +4156,7 @@ class _EditAccountCredentialsDialogState
                     onChanged: (v) => setState(() => _imapSsl = v ?? true),
                   ),
                   Text(
-                    'Incoming SSL/TLS',
+                    'Incoming TLS (port selects mode)',
                     style: TextStyle(color: palette.muted, fontSize: 11.5),
                   ),
                   const SizedBox(width: 16),
@@ -4218,7 +4165,7 @@ class _EditAccountCredentialsDialogState
                     onChanged: (v) => setState(() => _smtpSsl = v ?? true),
                   ),
                   Text(
-                    'SMTP SSL/TLS',
+                    'SMTP TLS (port selects mode)',
                     style: TextStyle(color: palette.muted, fontSize: 11.5),
                   ),
                 ],

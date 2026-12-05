@@ -3,8 +3,10 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:math';
+
 import 'package:ffi/ffi.dart';
 import 'package:url_launcher/url_launcher.dart';
+
 import '../models/email_account.dart';
 
 typedef _ShellExecuteWC = IntPtr Function(
@@ -26,7 +28,9 @@ typedef _ShellExecuteWDart = int Function(
 
 class OAuthCancelledException implements Exception {
   final String message;
-  const OAuthCancelledException([this.message = 'OAuth sign-in was cancelled.']);
+  const OAuthCancelledException([
+    this.message = 'OAuth sign-in was cancelled.',
+  ]);
 
   @override
   String toString() => message;
@@ -107,7 +111,8 @@ class OAuthSignInResult {
   String toCredentialJson() {
     return jsonEncode({
       'access_token': accessToken,
-      if (refreshToken != null && refreshToken!.isNotEmpty) 'refresh_token': refreshToken,
+      if (refreshToken != null && refreshToken!.isNotEmpty)
+        'refresh_token': refreshToken,
       'token_endpoint': tokenEndpoint,
       'client_id': clientId,
       if (clientSecret != null && clientSecret!.trim().isNotEmpty)
@@ -142,30 +147,7 @@ class OAuthService {
     final scopes = <String>[];
     switch (provider) {
       case ProviderType.gmail:
-        if (capabilities.contains(OAuthCapability.readProfile)) {
-          scopes.addAll(['openid', 'email', 'profile']);
-        }
-        if (useImapSmtpProtocol &&
-            (capabilities.contains(OAuthCapability.readMessages) ||
-                capabilities.contains(OAuthCapability.modifyMailbox) ||
-                capabilities.contains(OAuthCapability.sendMessages))) {
-          // Gmail IMAP/SMTP SASL XOAUTH2 requires https://mail.google.com/.
-          scopes.add('https://mail.google.com/');
-        } else {
-          if (capabilities.contains(OAuthCapability.readMessages)) {
-            scopes.add('https://www.googleapis.com/auth/gmail.readonly');
-          }
-          if (capabilities.contains(OAuthCapability.modifyMailbox)) {
-            scopes.add('https://www.googleapis.com/auth/gmail.modify');
-          }
-          if (capabilities.contains(OAuthCapability.sendMessages)) {
-            scopes.add('https://www.googleapis.com/auth/gmail.send');
-          }
-        }
-        if (capabilities.contains(OAuthCapability.syncContacts)) {
-          scopes.add('https://www.googleapis.com/auth/contacts');
-        }
-        return scopes.toSet().join(' ');
+        return '';
 
       case ProviderType.outlook:
       case ProviderType.microsoft365:
@@ -208,33 +190,15 @@ class OAuthService {
     }
   }
 
-  static const _gmail = OAuthProviderDescriptor(
-    providerType: ProviderType.gmail,
-    displayName: 'Google',
-    clientIdSettingKey: 'oauth.client_id.gmail',
-    supportsOptionalClientSecret: false,
-    authorizeEndpoint: 'https://accounts.google.com/o/oauth2/v2/auth',
-    tokenEndpoint: 'https://oauth2.googleapis.com/token',
-    userInfoEndpoint: 'https://www.googleapis.com/oauth2/v3/userinfo',
-    scope: 'openid email profile https://mail.google.com/',
-    extraAuthParams: {
-      'access_type': 'offline',
-      'prompt': 'consent',
-    },
-    defaultClientId: String.fromEnvironment(
-      'GOOGLE_OAUTH_CLIENT_ID',
-      defaultValue: '15520661871-qd28h9ed6lut363edad0nfiv3rt05m86.apps.googleusercontent.com',
-    ),
-  );
-
   static const _outlook = OAuthProviderDescriptor(
     providerType: ProviderType.outlook,
     displayName: 'Outlook.com',
     clientIdSettingKey: 'oauth.client_id.outlookcom',
-    authorizeEndpoint: 'https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize',
-    tokenEndpoint: 'https://login.microsoftonline.com/consumers/oauth2/v2.0/token',
-    scope:
-        'offline_access openid email profile https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send',
+    authorizeEndpoint:
+        'https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize',
+    tokenEndpoint:
+        'https://login.microsoftonline.com/consumers/oauth2/v2.0/token',
+    scope: 'offline_access openid email profile https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send',
     defaultClientId: String.fromEnvironment('OUTLOOK_OAUTH_CLIENT_ID'),
   );
 
@@ -242,11 +206,11 @@ class OAuthService {
     providerType: ProviderType.microsoft365,
     displayName: 'Microsoft 365',
     clientIdSettingKey: 'oauth.client_id.microsoft365',
-    authorizeEndpoint: 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize',
+    authorizeEndpoint:
+        'https://login.microsoftonline.com/common/oauth2/v2.0/authorize',
     tokenEndpoint: 'https://login.microsoftonline.com/common/oauth2/v2.0/token',
-    scope:
-        'offline_access openid email profile https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send',
-    defaultClientId: String.fromEnvironment('MICROSOFT365_OAUTH_CLIENT_ID'),
+    scope: 'offline_access openid email profile https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send',
+    defaultClientId: '025e555c-9580-40b9-85b3-9b9a00986179',
   );
 
   static const _yahoo = OAuthProviderDescriptor(
@@ -265,7 +229,7 @@ class OAuthService {
   static OAuthProviderDescriptor? descriptorFor(ProviderType provider) {
     switch (provider) {
       case ProviderType.gmail:
-        return _gmail;
+        return null;
       case ProviderType.outlook:
         return _outlook;
       case ProviderType.microsoft365:
@@ -277,22 +241,16 @@ class OAuthService {
     }
   }
 
-  static bool supportsOAuth(ProviderType provider) => descriptorFor(provider) != null;
+  static bool supportsOAuth(ProviderType provider) =>
+      descriptorFor(provider) != null;
 
   /// A non-empty saved ID is the user's explicit provider configuration and
   /// takes precedence over a build-time fallback.
-  static const String _legacyDeletedGmailClientId =
-      '837466522264-8nd86iofr6duusvjucb9clqcck0apkgo.apps.googleusercontent.com';
-
   static String resolveClientId(
     OAuthProviderDescriptor descriptor,
     Map<String, String> settings,
   ) {
     final savedId = (settings[descriptor.clientIdSettingKey] ?? '').trim();
-    if (descriptor.providerType == ProviderType.gmail &&
-        savedId == _legacyDeletedGmailClientId) {
-      return descriptor.defaultClientId.trim();
-    }
     return savedId.isNotEmpty ? savedId : descriptor.defaultClientId.trim();
   }
 
@@ -312,19 +270,19 @@ class OAuthService {
     Map<String, String> settings,
   ) {
     final savedId = (settings[descriptor.clientIdSettingKey] ?? '').trim();
-    if (descriptor.providerType == ProviderType.gmail &&
-        savedId == _legacyDeletedGmailClientId) {
-      return false;
-    }
     final fallback = descriptor.defaultClientId.trim();
     return savedId.isNotEmpty && savedId != fallback;
   }
 
   /// Generates a 64-character URL-safe PKCE code verifier per RFC 7636.
   static String generateCodeVerifier([Random? rng]) {
-    const charset = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~';
+    const charset =
+        'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~';
     final random = rng ?? Random.secure();
-    return List.generate(64, (_) => charset[random.nextInt(charset.length)]).join();
+    return List.generate(
+      64,
+      (_) => charset[random.nextInt(charset.length)],
+    ).join();
   }
 
   /// Generates a random CSRF state string.
@@ -343,17 +301,74 @@ class OAuthService {
   /// Pure-Dart RFC 6234 SHA-256 implementation (no external package required).
   static List<int> sha256Bytes(List<int> input) {
     const k = <int>[
-      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-      0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-      0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-      0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+      0x428a2f98,
+      0x71374491,
+      0xb5c0fbcf,
+      0xe9b5dba5,
+      0x3956c25b,
+      0x59f111f1,
+      0x923f82a4,
+      0xab1c5ed5,
+      0xd807aa98,
+      0x12835b01,
+      0x243185be,
+      0x550c7dc3,
+      0x72be5d74,
+      0x80deb1fe,
+      0x9bdc06a7,
+      0xc19bf174,
+      0xe49b69c1,
+      0xefbe4786,
+      0x0fc19dc6,
+      0x240ca1cc,
+      0x2de92c6f,
+      0x4a7484aa,
+      0x5cb0a9dc,
+      0x76f988da,
+      0x983e5152,
+      0xa831c66d,
+      0xb00327c8,
+      0xbf597fc7,
+      0xc6e00bf3,
+      0xd5a79147,
+      0x06ca6351,
+      0x14292967,
+      0x27b70a85,
+      0x2e1b2138,
+      0x4d2c6dfc,
+      0x53380d13,
+      0x650a7354,
+      0x766a0abb,
+      0x81c2c92e,
+      0x92722c85,
+      0xa2bfe8a1,
+      0xa81a664b,
+      0xc24b8b70,
+      0xc76c51a3,
+      0xd192e819,
+      0xd6990624,
+      0xf40e3585,
+      0x106aa070,
+      0x19a4c116,
+      0x1e376c08,
+      0x2748774c,
+      0x34b0bcb5,
+      0x391c0cb3,
+      0x4ed8aa4a,
+      0x5b9cca4f,
+      0x682e6ff3,
+      0x748f82ee,
+      0x78a5636f,
+      0x84c87814,
+      0x8cc70208,
+      0x90befffa,
+      0xa4506ceb,
+      0xbef9a3f7,
+      0xc67178f2,
     ];
 
-    int rotr(int x, int n) => ((x & 0xffffffff) >>> n) | ((x << (32 - n)) & 0xffffffff);
+    int rotr(int x, int n) =>
+        ((x & 0xffffffff) >>> n) | ((x << (32 - n)) & 0xffffffff);
 
     final bitLen = input.length * 8;
     final padded = List<int>.from(input)..add(0x80);
@@ -377,14 +392,21 @@ class OAuthService {
     for (int offset = 0; offset < padded.length; offset += 64) {
       for (int i = 0; i < 16; i++) {
         final j = offset + i * 4;
-        w[i] = ((padded[j] & 0xff) << 24) |
+        w[i] =
+            ((padded[j] & 0xff) << 24) |
             ((padded[j + 1] & 0xff) << 16) |
             ((padded[j + 2] & 0xff) << 8) |
             (padded[j + 3] & 0xff);
       }
       for (int i = 16; i < 64; i++) {
-        final s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ ((w[i - 15] & 0xffffffff) >>> 3);
-        final s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ ((w[i - 2] & 0xffffffff) >>> 10);
+        final s0 =
+            rotr(w[i - 15], 7) ^
+            rotr(w[i - 15], 18) ^
+            ((w[i - 15] & 0xffffffff) >>> 3);
+        final s1 =
+            rotr(w[i - 2], 17) ^
+            rotr(w[i - 2], 19) ^
+            ((w[i - 2] & 0xffffffff) >>> 10);
         w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & 0xffffffff;
       }
 
@@ -445,7 +467,8 @@ class OAuthService {
     }
     if (uri.scheme == 'https') return;
     final host = uri.host.toLowerCase();
-    if (uri.scheme == 'http' && (host == '127.0.0.1' || host == 'localhost' || host == '::1')) {
+    if (uri.scheme == 'http' &&
+        (host == '127.0.0.1' || host == 'localhost' || host == '::1')) {
       return;
     }
     throw Exception('OAuth token endpoint must use HTTPS.');
@@ -479,9 +502,18 @@ class OAuthService {
     Future<void> Function(Uri authorizeUri)? browserLauncher,
     Duration timeout = const Duration(minutes: 3),
   }) async {
+    if (provider == ProviderType.gmail ||
+        overrideDescriptor?.providerType == ProviderType.gmail) {
+      throw Exception(
+        'Google / Gmail authentication is temporarily disabled in this release.',
+      );
+    }
+
     final descriptor = overrideDescriptor ?? descriptorFor(provider);
     if (descriptor == null) {
-      throw Exception('OAuth 2.0 sign-in is not supported for ${provider.name}.');
+      throw Exception(
+        'OAuth 2.0 sign-in is not supported for ${provider.name}.',
+      );
     }
 
     final trimmedClientId = clientId.trim();
@@ -502,7 +534,8 @@ class OAuthService {
     final codeVerifier = generateCodeVerifier();
     final codeChallenge = computeS256Challenge(codeVerifier);
     final expectedState = generateState();
-    final effectiveScope = (scopeOverride != null && scopeOverride.trim().isNotEmpty)
+    final effectiveScope =
+        (scopeOverride != null && scopeOverride.trim().isNotEmpty)
         ? scopeOverride.trim()
         : descriptor.scope;
 
@@ -514,15 +547,18 @@ class OAuthService {
       'code_challenge': codeChallenge,
       'code_challenge_method': 'S256',
       'state': expectedState,
-      if (loginHint != null && loginHint.trim().contains('@')) 'login_hint': loginHint.trim(),
+      if (loginHint != null && loginHint.trim().contains('@'))
+        'login_hint': loginHint.trim(),
       ...descriptor.extraAuthParams,
     };
 
-    final authUri = Uri.parse(descriptor.authorizeEndpoint).replace(queryParameters: queryParams);
+    final authUri = Uri.parse(descriptor.authorizeEndpoint)
+        .replace(queryParameters: queryParams);
     final codeCompleter = Completer<String>();
     final codeFuture = codeCompleter.future.timeout(
       timeout,
-      onTimeout: () => throw TimeoutException('OAuth browser sign-in timed out.'),
+      onTimeout: () =>
+          throw TimeoutException('OAuth browser sign-in timed out.'),
     );
     // Attach an early error observer so callbacks finishing before browserLauncher returns
     // do not trigger unhandled-zone exceptions.
@@ -546,7 +582,8 @@ class OAuthService {
           return;
         }
 
-        if (req.uri.path != '/oauth/callback/' && req.uri.path != '/oauth/callback') {
+        if (req.uri.path != '/oauth/callback/' &&
+            req.uri.path != '/oauth/callback') {
           req.response.statusCode = HttpStatus.notFound;
           await req.response.close();
           return;
@@ -556,11 +593,13 @@ class OAuthService {
           req.response
             ..statusCode = HttpStatus.conflict
             ..headers.contentType = ContentType.html
-            ..write(_buildResultHtml(
-              success: false,
-              title: 'Authorization callback already processed',
-              message: 'This OAuth callback has already been used or expired. Return to CELESTIAL Mail.',
-            ));
+            ..write(
+              _buildResultHtml(
+                success: false,
+                title: 'Authorization callback already processed',
+                message: 'This OAuth callback has already been used or expired. Return to CELESTIAL Mail.',
+              ),
+            );
           await req.response.close();
           return;
         }
@@ -571,19 +610,25 @@ class OAuthService {
         final state = params['state'];
         final code = params['code'];
 
-        if (state == null || state.isEmpty || !_constantTimeEquals(state, expectedState)) {
+        if (state == null ||
+            state.isEmpty ||
+            !_constantTimeEquals(state, expectedState)) {
           callbackConsumed = true;
           req.response
             ..statusCode = HttpStatus.badRequest
             ..headers.contentType = ContentType.html
-            ..write(_buildResultHtml(
-              success: false,
-              title: 'Invalid OAuth callback',
-              message: 'Security state mismatch or missing state parameter.',
-            ));
+            ..write(
+              _buildResultHtml(
+                success: false,
+                title: 'Invalid OAuth callback',
+                message: 'Security state mismatch or missing state parameter.',
+              ),
+            );
           await req.response.close();
           if (!codeCompleter.isCompleted) {
-            codeCompleter.completeError(Exception('Invalid OAuth callback state.'));
+            codeCompleter.completeError(
+              Exception('Invalid OAuth callback state.'),
+            );
           }
           return;
         }
@@ -594,11 +639,13 @@ class OAuthService {
           req.response
             ..statusCode = HttpStatus.ok
             ..headers.contentType = ContentType.html
-            ..write(_buildResultHtml(
-              success: false,
-              title: '${descriptor.displayName} sign-in blocked or canceled',
-              message: friendlyErr,
-            ));
+            ..write(
+              _buildResultHtml(
+                success: false,
+                title: '${descriptor.displayName} sign-in blocked or canceled',
+                message: friendlyErr,
+              ),
+            );
           await req.response.close();
           if (!codeCompleter.isCompleted) {
             codeCompleter.completeError(Exception(friendlyErr));
@@ -611,14 +658,18 @@ class OAuthService {
           req.response
             ..statusCode = HttpStatus.badRequest
             ..headers.contentType = ContentType.html
-            ..write(_buildResultHtml(
-              success: false,
-              title: 'Invalid OAuth callback',
-              message: 'Missing authorization code in callback.',
-            ));
+            ..write(
+              _buildResultHtml(
+                success: false,
+                title: 'Invalid OAuth callback',
+                message: 'Missing authorization code in callback.',
+              ),
+            );
           await req.response.close();
           if (!codeCompleter.isCompleted) {
-            codeCompleter.completeError(Exception('Invalid OAuth callback: missing authorization code.'));
+            codeCompleter.completeError(
+              Exception('Invalid OAuth callback: missing authorization code.'),
+            );
           }
           return;
         }
@@ -627,11 +678,13 @@ class OAuthService {
         req.response
           ..statusCode = HttpStatus.ok
           ..headers.contentType = ContentType.html
-          ..write(_buildResultHtml(
-            success: true,
-            title: '${descriptor.displayName} authorization received',
-            message: 'You can return to CELESTIAL Mail now.',
-          ));
+          ..write(
+            _buildResultHtml(
+              success: true,
+              title: '${descriptor.displayName} authorization received',
+              message: 'You can return to CELESTIAL Mail now.',
+            ),
+          );
         await req.response.close();
         if (!codeCompleter.isCompleted) {
           codeCompleter.complete(code);
@@ -656,7 +709,8 @@ class OAuthService {
         throw const OAuthCancelledException();
       }
 
-      final effectiveSecret = descriptor.supportsOptionalClientSecret &&
+      final effectiveSecret =
+          descriptor.supportsOptionalClientSecret &&
               clientSecret != null &&
               clientSecret.trim().isNotEmpty
           ? clientSecret.trim()
@@ -665,14 +719,15 @@ class OAuthService {
       final tokenResponse = await _exchangeCodeForTokens(
         tokenEndpoint: descriptor.tokenEndpoint,
         clientId: trimmedClientId,
-        clientSecret: provider == ProviderType.gmail ? null : (effectiveSecret),
+        clientSecret: effectiveSecret,
         code: code,
         codeVerifier: codeVerifier,
         redirectUri: redirectUri,
       );
 
       final grantedScope = (tokenResponse['scope'] as String?)?.trim() ?? '';
-      if ((provider == ProviderType.outlook || provider == ProviderType.microsoft365) &&
+      if ((provider == ProviderType.outlook ||
+              provider == ProviderType.microsoft365) &&
           effectiveScope.toLowerCase().contains('imap.accessasuser.all') &&
           grantedScope.isNotEmpty &&
           !grantedScope.toLowerCase().contains('imap.accessasuser.all')) {
@@ -683,12 +738,20 @@ class OAuthService {
         );
       }
 
-      String? resolvedEmail = loginHint?.trim().isNotEmpty == true ? loginHint!.trim() : null;
+      String? resolvedEmail = loginHint?.trim().isNotEmpty == true
+          ? loginHint!.trim()
+          : null;
       String? resolvedName;
 
-      final idClaims = _extractIdTokenClaims(tokenResponse['id_token'] as String?);
+      final idClaims = _extractIdTokenClaims(
+        tokenResponse['id_token'] as String?,
+      );
       if (idClaims != null) {
-        final claimEmail = (idClaims['email'] ?? idClaims['preferred_username'] ?? idClaims['upn']) as String?;
+        final claimEmail =
+            (idClaims['email'] ??
+                    idClaims['preferred_username'] ??
+                    idClaims['upn'])
+                as String?;
         if (claimEmail != null && claimEmail.trim().contains('@')) {
           resolvedEmail ??= claimEmail.trim();
         }
@@ -707,18 +770,23 @@ class OAuthService {
         );
         if (profile != null) {
           final profileEmail = profile['email'] as String?;
-          if (resolvedEmail == null && profileEmail != null && profileEmail.trim().isNotEmpty) {
+          if (resolvedEmail == null &&
+              profileEmail != null &&
+              profileEmail.trim().isNotEmpty) {
             resolvedEmail = profileEmail.trim();
           }
           final profileName = profile['name'] as String?;
-          if (resolvedName == null && profileName != null && profileName.trim().isNotEmpty) {
+          if (resolvedName == null &&
+              profileName != null &&
+              profileName.trim().isNotEmpty) {
             resolvedName = profileName.trim();
           }
         }
       }
 
       final expiresIn = (tokenResponse['expires_in'] as num?)?.toInt() ?? 3600;
-      final expiresAt = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000 + expiresIn;
+      final expiresAt =
+          DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000 + expiresIn;
 
       return OAuthSignInResult(
         accessToken: tokenResponse['access_token'] as String,
@@ -726,7 +794,7 @@ class OAuthService {
         expiresAtSeconds: expiresAt,
         tokenEndpoint: descriptor.tokenEndpoint,
         clientId: trimmedClientId,
-        clientSecret: provider == ProviderType.gmail ? null : (effectiveSecret),
+        clientSecret: effectiveSecret,
         email: resolvedEmail,
         displayName: resolvedName,
       );
@@ -748,7 +816,9 @@ class OAuthService {
       if (descLower.contains('aadsts50020')) {
         return 'Microsoft account is not in the configured tenant (AADSTS50020). Ensure your Microsoft app registration supports both organizational and personal accounts.';
       }
-      if (descLower.contains('aadsts65001') || lower == 'consent_required' || lower == 'interaction_required') {
+      if (descLower.contains('aadsts65001') ||
+          lower == 'consent_required' ||
+          lower == 'interaction_required') {
         return 'Microsoft requires user or administrator consent for mail permissions (${errDesc ?? err}).';
       }
       if (descLower.contains('aadsts700016')) {
@@ -756,9 +826,6 @@ class OAuthService {
       }
     }
     if (lower == 'access_denied') {
-      if (descriptor.providerType == ProviderType.gmail) {
-        return 'Google blocked authorization (403 access_denied). If your Google Cloud OAuth consent screen is in Testing mode, add your Gmail address under Google Cloud Console -> Google Auth Platform -> Audience -> Test users, or use App Password (Manual) mode.';
-      }
       return '${descriptor.displayName} OAuth access was denied (${errDesc ?? err}).';
     }
     return '${descriptor.displayName} OAuth failed: ${errDesc ?? err}';
@@ -777,17 +844,28 @@ class OAuthService {
     client.connectionTimeout = const Duration(seconds: 20);
     try {
       final request = await client.postUrl(Uri.parse(tokenEndpoint));
-      request.headers.contentType = ContentType('application', 'x-www-form-urlencoded', charset: 'utf-8');
+      request.headers.contentType = ContentType(
+        'application',
+        'x-www-form-urlencoded',
+        charset: 'utf-8',
+      );
       request.headers.set('Accept', 'application/json');
 
-      final body = {
-        'client_id': clientId,
-        if (clientSecret != null && clientSecret.isNotEmpty) 'client_secret': clientSecret,
-        'code': code,
-        'code_verifier': codeVerifier,
-        'redirect_uri': redirectUri,
-        'grant_type': 'authorization_code',
-      }.entries.map((e) => '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}').join('&');
+      final body =
+          {
+                'client_id': clientId,
+                if (clientSecret != null && clientSecret.isNotEmpty)
+                  'client_secret': clientSecret,
+                'code': code,
+                'code_verifier': codeVerifier,
+                'redirect_uri': redirectUri,
+                'grant_type': 'authorization_code',
+              }.entries
+              .map(
+                (e) =>
+                    '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}',
+              )
+              .join('&');
 
       request.write(body);
       final response = await request.close();
@@ -806,9 +884,16 @@ class OAuthService {
       }
 
       if (response.statusCode < 200 || response.statusCode >= 300) {
-        final errCode = (decoded['error'] ?? 'http_${response.statusCode}').toString();
-        final errDesc = (decoded['error_description'] ?? decoded['error'] ?? 'HTTP ${response.statusCode}').toString();
-        throw Exception('OAuth token exchange failed (HTTP ${response.statusCode}, $errCode): $errDesc');
+        final errCode = (decoded['error'] ?? 'http_${response.statusCode}')
+            .toString();
+        final errDesc =
+            (decoded['error_description'] ??
+                    decoded['error'] ??
+                    'HTTP ${response.statusCode}')
+                .toString();
+        throw Exception(
+          'OAuth token exchange failed (HTTP ${response.statusCode}, $errCode): $errDesc',
+        );
       }
 
       final accessToken = decoded['access_token'] as String?;
@@ -822,7 +907,10 @@ class OAuthService {
     }
   }
 
-  Future<Map<String, dynamic>?> _tryFetchUserInfo(String endpoint, String accessToken) async {
+  Future<Map<String, dynamic>?> _tryFetchUserInfo(
+    String endpoint,
+    String accessToken,
+  ) async {
     final client = HttpClient();
     client.connectionTimeout = const Duration(seconds: 10);
     try {
@@ -842,7 +930,10 @@ class OAuthService {
 
   Future<void> _openSystemBrowser(Uri uri) async {
     try {
-      final launched = await launchUrl(uri, mode: LaunchMode.externalApplication);
+      final launched = await launchUrl(
+        uri,
+        mode: LaunchMode.externalApplication,
+      );
       if (launched) return;
     } catch (_) {
       // Fall back to Win32 ShellExecuteW on Windows if url_launcher is unavailable (e.g. unit tests)
@@ -850,13 +941,23 @@ class OAuthService {
 
     if (Platform.isWindows) {
       final shell32 = DynamicLibrary.open('shell32.dll');
-      final shellExecute = shell32.lookupFunction<_ShellExecuteWC, _ShellExecuteWDart>('ShellExecuteW');
+      final shellExecute = shell32
+          .lookupFunction<_ShellExecuteWC, _ShellExecuteWDart>('ShellExecuteW');
       final opPtr = 'open'.toNativeUtf16();
       final urlPtr = uri.toString().toNativeUtf16();
       try {
-        final result = shellExecute(nullptr, opPtr, urlPtr, nullptr, nullptr, 1);
+        final result = shellExecute(
+          nullptr,
+          opPtr,
+          urlPtr,
+          nullptr,
+          nullptr,
+          1,
+        );
         if (result <= 32) {
-          throw Exception('Windows could not open the browser (ShellExecuteW error $result).');
+          throw Exception(
+            'Windows could not open the browser (ShellExecuteW error $result).',
+          );
         }
         return;
       } finally {
@@ -864,10 +965,16 @@ class OAuthService {
         calloc.free(urlPtr);
       }
     }
-    throw UnsupportedError('Could not launch system browser for OAuth sign-in.');
+    throw UnsupportedError(
+      'Could not launch system browser for OAuth sign-in.',
+    );
   }
 
-  String _buildResultHtml({required bool success, required String title, required String message}) {
+  String _buildResultHtml({
+    required bool success,
+    required String title,
+    required String message,
+  }) {
     final accent = success ? '#38bdf8' : '#f87171';
     return '''
 <!doctype html>

@@ -52,8 +52,7 @@ class _AppearanceSettingsTabState extends ConsumerState<AppearanceSettingsTab> {
           !lower.endsWith('.jpeg') &&
           !lower.endsWith('.webp')) {
         setState(() {
-          _statusMessage =
-              'Unsupported image format. Please choose PNG, JPG, JPEG, or WebP.';
+          _statusMessage = 'Unsupported image format. Please choose PNG, JPG, JPEG, or WebP.';
           _isError = true;
         });
         return;
@@ -145,7 +144,12 @@ class _AppearanceSettingsTabState extends ConsumerState<AppearanceSettingsTab> {
         _draft = ref.read(themeSettingsProvider);
         _hasPendingChanges = false;
         _isSaving = false;
-        _statusMessage = 'Restored default appearance for ${_draft.themeMode == ThemeMode.light ? 'Light' : 'Dark'} theme.';
+        _statusMessage =
+            'Restored default appearance for ${_draft.themeMode == ThemeMode.light
+                ? 'Light'
+                : _draft.themeMode == ThemeMode.dark
+                ? 'Dark'
+                : 'System'} theme.';
         _isError = false;
       });
     } catch (e) {
@@ -197,10 +201,7 @@ class _AppearanceSettingsTabState extends ConsumerState<AppearanceSettingsTab> {
     final palette = widget.palette;
     final liveSettings = ref.watch(themeSettingsProvider);
 
-    if (!_hasPendingChanges &&
-        liveSettings.themeMode != _draft.themeMode) {
-      _draft = liveSettings;
-    }
+    if (!_hasPendingChanges) _draft = liveSettings;
 
     final customFileName =
         _draft.customWallpaperPath != null &&
@@ -211,7 +212,7 @@ class _AppearanceSettingsTabState extends ConsumerState<AppearanceSettingsTab> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        // 1. Theme Mode (Strictly Light & Dark)
+        // 1. Theme mode follows the device by default, with explicit overrides.
         _AppearanceCard(
           title: 'THEME MODE',
           palette: palette,
@@ -233,6 +234,21 @@ class _AppearanceSettingsTabState extends ConsumerState<AppearanceSettingsTab> {
                         _draft = _draft.copyWith(themeMode: ThemeMode.light);
                       });
                     }
+                  },
+                  palette: palette,
+                ),
+                _ChoicePill(
+                  label: 'System',
+                  icon: Icons.settings_suggest_rounded,
+                  isSelected: liveSettings.themeMode == ThemeMode.system,
+                  onTap: () async {
+                    await ref
+                        .read(themeSettingsProvider.notifier)
+                        .setThemeMode(ThemeMode.system);
+                    if (mounted)
+                      setState(() {
+                        _draft = _draft.copyWith(themeMode: ThemeMode.system);
+                      });
                   },
                   palette: palette,
                 ),
@@ -276,8 +292,14 @@ class _AppearanceSettingsTabState extends ConsumerState<AppearanceSettingsTab> {
                 children: [
                   WallpaperCanvas(
                     settings: _draft,
-                    isDark: _draft.themeMode == ThemeMode.dark,
-                    basePageColor: _draft.themeMode == ThemeMode.dark
+                    isDark:
+                        (_draft.themeMode == ThemeMode.dark ||
+                        (_draft.themeMode == ThemeMode.system &&
+                            palette.isDark)),
+                    basePageColor:
+                        (_draft.themeMode == ThemeMode.dark ||
+                            (_draft.themeMode == ThemeMode.system &&
+                                palette.isDark))
                         ? CelestialColors.darkPage
                         : CelestialColors.lightPage,
                     decodeCacheWidth: 720,
@@ -385,9 +407,8 @@ class _AppearanceSettingsTabState extends ConsumerState<AppearanceSettingsTab> {
                     (preset) => _ChoicePill(
                       label: _presetLabel(preset),
                       isSelected: _draft.wallpaper == preset,
-                      onTap: () => _updateDraft(
-                        _draft.copyWith(wallpaper: preset),
-                      ),
+                      onTap: () =>
+                          _updateDraft(_draft.copyWith(wallpaper: preset)),
                       palette: palette,
                     ),
                   )
@@ -454,15 +475,43 @@ class _AppearanceSettingsTabState extends ConsumerState<AppearanceSettingsTab> {
                     (pos) => _ChoicePill(
                       label: _positionLabel(pos),
                       isSelected: _draft.wallpaperPosition == pos,
-                      onTap: () => _updateDraft(
-                        _draft.copyWith(wallpaperPosition: pos),
-                      ),
+                      onTap: () =>
+                          _updateDraft(_draft.copyWith(wallpaperPosition: pos)),
                       palette: palette,
                     ),
                   )
                   .toList(),
             ),
             const SizedBox(height: 14),
+            _SliderRow(
+              label: 'Zoom & crop',
+              valueLabel: '${(_draft.wallpaperZoom * 100).round()}%',
+              value: _draft.wallpaperZoom,
+              min: 1.0,
+              max: 2.2,
+              onChanged: (v) => _updateDraft(_draft.copyWith(wallpaperZoom: v)),
+              palette: palette,
+            ),
+            _SliderRow(
+              label: 'Horizontal focus',
+              valueLabel: _draft.wallpaperFocusX.toStringAsFixed(1),
+              value: _draft.wallpaperFocusX,
+              min: -1.0,
+              max: 1.0,
+              onChanged: (v) =>
+                  _updateDraft(_draft.copyWith(wallpaperFocusX: v)),
+              palette: palette,
+            ),
+            _SliderRow(
+              label: 'Vertical focus',
+              valueLabel: _draft.wallpaperFocusY.toStringAsFixed(1),
+              value: _draft.wallpaperFocusY,
+              min: -1.0,
+              max: 1.0,
+              onChanged: (v) =>
+                  _updateDraft(_draft.copyWith(wallpaperFocusY: v)),
+              palette: palette,
+            ),
             _SliderRow(
               label: 'Blur Intensity',
               valueLabel: '${_draft.blurIntensity.toStringAsFixed(0)} px',
@@ -569,9 +618,7 @@ class _AppearanceSettingsTabState extends ConsumerState<AppearanceSettingsTab> {
                 ElevatedButton.icon(
                   onPressed: _isSaving ? null : _applyWallpaper,
                   icon: const Icon(Icons.check_rounded, size: 16),
-                  label: Text(
-                    _isSaving ? 'Applying…' : 'Apply Wallpaper',
-                  ),
+                  label: Text(_isSaving ? 'Applying…' : 'Apply Wallpaper'),
                   style: ElevatedButton.styleFrom(
                     backgroundColor: palette.accent,
                     foregroundColor: palette.actionText,

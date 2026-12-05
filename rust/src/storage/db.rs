@@ -54,7 +54,10 @@ impl MailDatabase {
     }
 
     pub fn close_for_testing(&self) -> Result<()> {
-        let mut connection = self.conn.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut connection = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
         let replacement = Connection::open_in_memory()?;
         let current = std::mem::replace(&mut *connection, replacement);
         current.close().map_err(|(_, error)| error)
@@ -636,13 +639,22 @@ impl MailDatabase {
             conn.execute("ALTER TABLE folders ADD COLUMN parent_id TEXT", [])?;
         }
         if !folder_cols.iter().any(|c| c == "is_favorite") {
-            conn.execute("ALTER TABLE folders ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0", [])?;
+            conn.execute(
+                "ALTER TABLE folders ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
         }
         if !folder_cols.iter().any(|c| c == "is_local_only") {
-            conn.execute("ALTER TABLE folders ADD COLUMN is_local_only INTEGER NOT NULL DEFAULT 0", [])?;
+            conn.execute(
+                "ALTER TABLE folders ADD COLUMN is_local_only INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
         }
         if !folder_cols.iter().any(|c| c == "sort_order") {
-            conn.execute("ALTER TABLE folders ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0", [])?;
+            conn.execute(
+                "ALTER TABLE folders ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
         }
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_folders_account_parent ON folders(account_id, parent_id)",
@@ -683,6 +695,12 @@ impl MailDatabase {
                 sender_name,
                 sender_address
             );",
+        );
+        let _ = conn.execute(
+            "INSERT INTO messages_fts (id, subject, snippet, body_text, sender_name, sender_address) \
+             SELECT m.id, m.subject, m.snippet, m.body_text, m.sender_name, m.sender_address \
+             FROM messages m WHERE NOT EXISTS (SELECT 1 FROM messages_fts f WHERE f.id = m.id)",
+            [],
         );
 
         // Record schema version without altering existing tables or user settings
@@ -1467,12 +1485,27 @@ impl MailDatabase {
         if let Some(ref quick) = q.quick_query {
             let qq = quick.trim();
             if !qq.is_empty() {
-                conditions.push("(LOWER(m.subject) LIKE ? OR LOWER(m.sender_name) LIKE ? OR LOWER(m.sender_address) LIKE ? OR LOWER(m.body_text) LIKE ?)".to_string());
-                let pat = format!("%{}%", qq.to_lowercase());
-                sql_params.push(pat.clone().into());
-                sql_params.push(pat.clone().into());
-                sql_params.push(pat.clone().into());
-                sql_params.push(pat.into());
+                if q.use_index.unwrap_or(false) {
+                    let fts_query = qq
+                        .split_whitespace()
+                        .map(|term| format!("\"{}\"", term.replace('\"', "\"\"")))
+                        .collect::<Vec<_>>()
+                        .join(" AND ");
+                    if !fts_query.is_empty() {
+                        conditions.push(
+                            "m.id IN (SELECT id FROM messages_fts WHERE messages_fts MATCH ?)"
+                                .to_string(),
+                        );
+                        sql_params.push(fts_query.into());
+                    }
+                } else {
+                    conditions.push("(LOWER(m.subject) LIKE ? OR LOWER(m.sender_name) LIKE ? OR LOWER(m.sender_address) LIKE ? OR LOWER(m.body_text) LIKE ?)".to_string());
+                    let pat = format!("%{}%", qq.to_lowercase());
+                    sql_params.push(pat.clone().into());
+                    sql_params.push(pat.clone().into());
+                    sql_params.push(pat.clone().into());
+                    sql_params.push(pat.into());
+                }
             }
         }
         if let Some(has_att) = q.has_attachments {
@@ -2424,7 +2457,11 @@ impl MailDatabase {
         Ok(new_id)
     }
 
-    pub fn move_messages_batch(&self, message_ids: &[String], target_folder_id: &str) -> Result<usize> {
+    pub fn move_messages_batch(
+        &self,
+        message_ids: &[String],
+        target_folder_id: &str,
+    ) -> Result<usize> {
         let mut moved = 0;
         for id in message_ids {
             if self.move_message(id, target_folder_id).is_ok() {
@@ -2434,7 +2471,11 @@ impl MailDatabase {
         Ok(moved)
     }
 
-    pub fn copy_messages_batch(&self, message_ids: &[String], target_folder_id: &str) -> Result<usize> {
+    pub fn copy_messages_batch(
+        &self,
+        message_ids: &[String],
+        target_folder_id: &str,
+    ) -> Result<usize> {
         let mut copied = 0;
         for id in message_ids {
             if self.copy_message(id, target_folder_id).is_ok() {
@@ -2480,9 +2521,14 @@ impl MailDatabase {
     pub fn save_mail_rule(&self, rule: &crate::storage::rules::MailRuleRecord) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         let now = chrono::Utc::now().timestamp();
-        let cond_json = serde_json::to_string(&rule.conditions).unwrap_or_else(|_| "[]".to_string());
+        let cond_json =
+            serde_json::to_string(&rule.conditions).unwrap_or_else(|_| "[]".to_string());
         let act_json = serde_json::to_string(&rule.actions).unwrap_or_else(|_| "[]".to_string());
-        let created = if rule.created_at > 0 { rule.created_at } else { now };
+        let created = if rule.created_at > 0 {
+            rule.created_at
+        } else {
+            now
+        };
         conn.execute(
             "INSERT OR REPLACE INTO mail_rules (
                 id, name, enabled, priority, match_mode, conditions_json, actions_json,
@@ -2507,7 +2553,10 @@ impl MailDatabase {
     pub fn delete_mail_rule(&self, rule_id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM mail_rules WHERE id = ?1", params![rule_id])?;
-        conn.execute("DELETE FROM rule_executions WHERE rule_id = ?1", params![rule_id])?;
+        conn.execute(
+            "DELETE FROM rule_executions WHERE rule_id = ?1",
+            params![rule_id],
+        )?;
         Ok(())
     }
 

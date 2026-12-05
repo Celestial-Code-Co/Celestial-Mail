@@ -139,9 +139,7 @@ class _ContactsViewState extends ConsumerState<ContactsView> {
         .where(ContactsSyncService.supportsAccount)
         .toList();
     if (accounts.isEmpty) {
-      _showMessage(
-        'Connect a Google, Microsoft, or iCloud account to sync contacts.',
-      );
+      _showMessage('Connect a Microsoft or iCloud account to sync contacts.');
       return;
     }
 
@@ -390,7 +388,7 @@ class _ContactsViewState extends ConsumerState<ContactsView> {
                 const SizedBox(width: 9),
                 Expanded(
                   child: Text(
-                    'Contacts are stored locally and can sync with connected Google, Microsoft, and iCloud accounts (including profile photos).',
+                    'Contacts are stored locally and can sync with connected Microsoft and iCloud accounts (including profile photos).',
                     style: TextStyle(
                       color: palette.textSecondary,
                       fontSize: 12,

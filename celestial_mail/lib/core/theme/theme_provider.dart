@@ -16,6 +16,9 @@ class ThemeSettings {
   final double wallpaperOpacity;
   final double vignetteIntensity;
   final double overlayDarkness;
+  final double wallpaperZoom;
+  final double wallpaperFocusX;
+  final double wallpaperFocusY;
   final bool showInSidebar;
   final bool showInMessageList;
   final bool showInReadingPane;
@@ -23,7 +26,7 @@ class ThemeSettings {
   final String? persistenceError;
 
   const ThemeSettings({
-    this.themeMode = ThemeMode.dark,
+    this.themeMode = ThemeMode.system,
     this.isAmoledBlack = false,
     this.wallpaper = CelestialWallpaper.aurora,
     this.customWallpaperPath,
@@ -33,6 +36,9 @@ class ThemeSettings {
     this.wallpaperOpacity = 0.78,
     this.vignetteIntensity = 0.55,
     this.overlayDarkness = 0.42,
+    this.wallpaperZoom = 1.0,
+    this.wallpaperFocusX = 0.0,
+    this.wallpaperFocusY = 0.0,
     this.showInSidebar = true,
     this.showInMessageList = true,
     this.showInReadingPane = false,
@@ -41,10 +47,10 @@ class ThemeSettings {
   });
 
   factory ThemeSettings.defaultsFor(ThemeMode mode) {
-    final isLight = mode == ThemeMode.light;
+    final isLight = mode != ThemeMode.dark;
     if (isLight) {
-      return const ThemeSettings(
-        themeMode: ThemeMode.light,
+      return ThemeSettings(
+        themeMode: mode,
         isAmoledBlack: false,
         wallpaper: CelestialWallpaper.aurora,
         customWallpaperPath: null,
@@ -107,6 +113,9 @@ class ThemeSettings {
     double? wallpaperOpacity,
     double? vignetteIntensity,
     double? overlayDarkness,
+    double? wallpaperZoom,
+    double? wallpaperFocusX,
+    double? wallpaperFocusY,
     bool? showInSidebar,
     bool? showInMessageList,
     bool? showInReadingPane,
@@ -126,6 +135,9 @@ class ThemeSettings {
       wallpaperOpacity: wallpaperOpacity ?? this.wallpaperOpacity,
       vignetteIntensity: vignetteIntensity ?? this.vignetteIntensity,
       overlayDarkness: overlayDarkness ?? this.overlayDarkness,
+      wallpaperZoom: wallpaperZoom ?? this.wallpaperZoom,
+      wallpaperFocusX: wallpaperFocusX ?? this.wallpaperFocusX,
+      wallpaperFocusY: wallpaperFocusY ?? this.wallpaperFocusY,
       showInSidebar: showInSidebar ?? this.showInSidebar,
       showInMessageList: showInMessageList ?? this.showInMessageList,
       showInReadingPane: showInReadingPane ?? this.showInReadingPane,
@@ -139,14 +151,30 @@ class ThemeSettings {
 
 class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
   MailRepository get _repo => ref.read(mailRepositoryProvider);
+  bool _hasLoadedPersistedSettings = false;
+  bool _isLoadingPersistedSettings = false;
 
   @override
   ThemeSettings build() {
-    Future.microtask(() => loadPersistedSettings());
+    ref.listen<MailState>(mailProvider, (previous, next) {
+      if (next.isInitialLoadDone &&
+          !next.isStartupInitializing &&
+          next.startupError == null) {
+        Future.microtask(loadPersistedSettings);
+      }
+    });
+    final mailState = ref.read(mailProvider);
+    if (mailState.isInitialLoadDone &&
+        !mailState.isStartupInitializing &&
+        mailState.startupError == null) {
+      Future.microtask(loadPersistedSettings);
+    }
     return const ThemeSettings();
   }
 
   Future<void> loadPersistedSettings() async {
+    if (_hasLoadedPersistedSettings || _isLoadingPersistedSettings) return;
+    _isLoadingPersistedSettings = true;
     try {
       final settings = await _repo.getSettings();
       ThemeMode mode = state.themeMode;
@@ -154,12 +182,14 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
       if (settings.containsKey('theme_mode')) {
         switch (settings['theme_mode']) {
           case 'dark':
+            mode = ThemeMode.dark;
+            break;
           case 'system':
+            mode = ThemeMode.system;
+            break;
           case 'amoled':
             mode = ThemeMode.dark;
-            if (settings['theme_mode'] != 'dark') {
-              await _repo.setSetting('theme_mode', 'dark');
-            }
+            await _repo.setSetting('theme_mode', 'dark');
             break;
           case 'light':
             mode = ThemeMode.light;
@@ -207,7 +237,8 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
         return raw.toLowerCase() == 'true';
       }
 
-      final isAmoled = mode == ThemeMode.dark && wall == CelestialWallpaper.none;
+      final isAmoled =
+          mode == ThemeMode.dark && wall == CelestialWallpaper.none;
 
       state = ThemeSettings(
         themeMode: mode,
@@ -245,6 +276,24 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
           0.0,
           0.95,
         ),
+        wallpaperZoom: parseDouble(
+          'wallpaper_zoom',
+          defaults.wallpaperZoom,
+          1.0,
+          2.2,
+        ),
+        wallpaperFocusX: parseDouble(
+          'wallpaper_focus_x',
+          defaults.wallpaperFocusX,
+          -1.0,
+          1.0,
+        ),
+        wallpaperFocusY: parseDouble(
+          'wallpaper_focus_y',
+          defaults.wallpaperFocusY,
+          -1.0,
+          1.0,
+        ),
         showInSidebar: parseBool(
           'wallpaper_show_sidebar',
           defaults.showInSidebar,
@@ -263,27 +312,30 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
         ),
         persistenceError: null,
       );
+      _hasLoadedPersistedSettings = true;
     } catch (e) {
       debugPrint(
         '[ThemeSettingsNotifier] Failed to load persisted theme settings: $e',
       );
       state = state.copyWith(persistenceError: () => e.toString());
+    } finally {
+      _isLoadingPersistedSettings = false;
     }
   }
 
   Future<void> setThemeMode(ThemeMode mode) async {
-    final selectedMode = mode == ThemeMode.light
-        ? ThemeMode.light
-        : ThemeMode.dark;
     state = state.copyWith(
-      themeMode: selectedMode,
+      themeMode: mode,
       isAmoledBlack:
-          selectedMode == ThemeMode.dark &&
-          state.wallpaper == CelestialWallpaper.none,
+          mode == ThemeMode.dark && state.wallpaper == CelestialWallpaper.none,
       persistenceError: () => null,
     );
-    final str = selectedMode == ThemeMode.light ? 'light' : 'dark';
-    await _persistSetting('theme_mode', str, 'theme');
+    final value = switch (mode) {
+      ThemeMode.light => 'light',
+      ThemeMode.dark => 'dark',
+      ThemeMode.system => 'system',
+    };
+    await _persistSetting('theme_mode', value, 'theme');
   }
 
   Future<void> setAmoledBlack() async {
@@ -309,7 +361,10 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
 
   Future<void> setBlurIntensity(double blur) async {
     final clamped = blur.clamp(0.0, 30.0);
-    state = state.copyWith(blurIntensity: clamped, persistenceError: () => null);
+    state = state.copyWith(
+      blurIntensity: clamped,
+      persistenceError: () => null,
+    );
     await _persistSetting(
       'blur_intensity',
       clamped.toString(),
@@ -398,11 +453,11 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
   Future<void> restoreDefaultAppearance() async {
     final defaults = ThemeSettings.defaultsFor(state.themeMode);
     state = defaults;
-    await _persistSetting(
-      'theme_mode',
-      defaults.themeMode == ThemeMode.light ? 'light' : 'dark',
-      'theme',
-    );
+    await _persistSetting('theme_mode', switch (defaults.themeMode) {
+      ThemeMode.light => 'light',
+      ThemeMode.dark => 'dark',
+      ThemeMode.system => 'system',
+    }, 'theme');
     await _persistAllWallpaperFields(defaults);
   }
 
@@ -410,16 +465,16 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
     try {
       await Future.wait([
         _repo.setSetting('wallpaper', s.wallpaper.name),
-        _repo.setSetting(
-          'custom_wallpaper_path',
-          s.customWallpaperPath ?? '',
-        ),
+        _repo.setSetting('custom_wallpaper_path', s.customWallpaperPath ?? ''),
         _repo.setSetting('wallpaper_position', s.wallpaperPosition.name),
         _repo.setSetting('glass_opacity', s.glassOpacity.toString()),
         _repo.setSetting('blur_intensity', s.blurIntensity.toString()),
         _repo.setSetting('wallpaper_opacity', s.wallpaperOpacity.toString()),
         _repo.setSetting('vignette_intensity', s.vignetteIntensity.toString()),
         _repo.setSetting('overlay_darkness', s.overlayDarkness.toString()),
+        _repo.setSetting('wallpaper_zoom', s.wallpaperZoom.toString()),
+        _repo.setSetting('wallpaper_focus_x', s.wallpaperFocusX.toString()),
+        _repo.setSetting('wallpaper_focus_y', s.wallpaperFocusY.toString()),
         _repo.setSetting('wallpaper_show_sidebar', s.showInSidebar.toString()),
         _repo.setSetting(
           'wallpaper_show_message_list',
@@ -445,11 +500,7 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
     }
   }
 
-  Future<void> _persistSetting(
-    String key,
-    String value,
-    String label,
-  ) async {
+  Future<void> _persistSetting(String key, String value, String label) async {
     try {
       await _repo.setSetting(key, value);
     } catch (e) {

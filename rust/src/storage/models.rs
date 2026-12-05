@@ -259,6 +259,7 @@ pub struct SearchQuery {
     pub date_from_ms: Option<i64>,
     pub date_to_ms: Option<i64>,
     pub quick_query: Option<String>,
+    pub use_index: Option<bool>,
     pub limit: Option<u32>,
 }
 

@@ -73,12 +73,25 @@ class EmailAccount {
 
   bool get isValid => id.isNotEmpty;
 
+  bool get isGoogleAccount {
+    final normalizedEmail = emailAddress.trim().toLowerCase();
+    return providerType == ProviderType.gmail ||
+        normalizedEmail.endsWith('@gmail.com') ||
+        normalizedEmail.endsWith('@googlemail.com');
+  }
+
+  bool get isGoogleMailIntegrationDisabled {
+    return isGoogleAccount && authMode == AuthMode.oauth2;
+  }
+
   String get providerLabel {
     switch (providerType) {
       case ProviderType.localArchive:
         return 'Local mail archive';
       case ProviderType.gmail:
-        return 'Google / Gmail';
+        return authMode == AuthMode.oauth2
+            ? 'Google / Gmail (OAuth disabled)'
+            : 'Gmail';
       case ProviderType.microsoft365:
         return 'Microsoft 365';
       case ProviderType.outlook:
@@ -95,12 +108,13 @@ class EmailAccount {
   }
 
   String get connectionBadgeLabel {
+    if (isGoogleMailIntegrationDisabled) return 'Google integration disabled';
     if (providerType == ProviderType.localArchive) {
       return 'Local Archive';
     }
     if (incomingProtocol.toLowerCase() == 'pop3' ||
         providerType == ProviderType.genericPop3) {
-      return 'POP3';
+      return providerType == ProviderType.gmail ? 'Gmail POP3' : 'POP3';
     }
     switch (providerType) {
       case ProviderType.gmail:
@@ -123,13 +137,14 @@ class EmailAccount {
   }
 
   String get connectionMethod {
+    if (isGoogleMailIntegrationDisabled) return 'Temporarily disabled';
     if (providerType == ProviderType.localArchive) {
       return 'Stored on this device · No network connection';
     }
     if (authMode == AuthMode.oauth2) {
       switch (providerType) {
         case ProviderType.gmail:
-          return '${incomingProtocol.toUpperCase()} · Gmail OAuth 2.0';
+          return 'Temporarily disabled';
         case ProviderType.microsoft365:
           return '${incomingProtocol.toUpperCase()} · Microsoft 365 OAuth 2.0';
         case ProviderType.outlook:
@@ -138,8 +153,9 @@ class EmailAccount {
           return '${incomingProtocol.toUpperCase()} · OAuth 2.0';
       }
     }
-    final authLabel =
-        authMode == AuthMode.appPassword ? 'App Password' : 'Password';
+    final authLabel = authMode == AuthMode.appPassword
+        ? 'App Password'
+        : 'Password';
     return '${incomingProtocol.toUpperCase()} · $authLabel';
   }
 
@@ -149,7 +165,10 @@ class EmailAccount {
     if (trimmed.isEmpty) {
       return emailAddress.isNotEmpty ? emailAddress[0].toUpperCase() : 'M';
     }
-    final parts = trimmed.split(RegExp(r'\s+')).where((p) => p.isNotEmpty).toList();
+    final parts = trimmed
+        .split(RegExp(r'\s+'))
+        .where((p) => p.isNotEmpty)
+        .toList();
     if (parts.length > 1) {
       return (parts[0][0] + parts[1][0]).toUpperCase();
     }

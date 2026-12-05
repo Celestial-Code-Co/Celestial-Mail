@@ -1655,6 +1655,39 @@ class NativeMailService {
     await Process.start('explorer.exe', [root], runInShell: false);
   }
 
+  /// Removes all connected accounts and their stored credentials, closes the
+  /// native database, and deletes all local storage folders (`Data`,
+  /// `Attachments`, `Downloads`, `Imports`, `Exports`, `Backups`).
+  Future<void> resetAllData() async {
+    final root = _storageRoot;
+    if (!_isInitialized || root == null) {
+      throw StateError('The mail engine storage location is not initialized.');
+    }
+
+    final accounts = await getAccounts();
+    for (final account in accounts) {
+      await removeAccount(account.id);
+    }
+
+    await closeForTesting();
+    _isInitialized = false;
+
+    const folders = [
+      'Data',
+      'Attachments',
+      'Downloads',
+      'Imports',
+      'Exports',
+      'Backups',
+    ];
+    for (final folder in folders) {
+      final dir = Directory('$root${Platform.pathSeparator}$folder');
+      if (await dir.exists()) {
+        await dir.delete(recursive: true);
+      }
+    }
+  }
+
   Future<List<EmailAccount>> getAccounts() async {
     if (!_isInitialized) await init();
 
@@ -2142,6 +2175,7 @@ class NativeMailService {
     DateTime? dateFrom,
     DateTime? dateTo,
     String? quickQuery,
+    bool useIndex = false,
     int limit = 500,
   }) async {
     if (!_isInitialized) await init();
@@ -2159,6 +2193,7 @@ class NativeMailService {
       if (dateTo != null) 'date_to_ms': dateTo.millisecondsSinceEpoch,
       if (quickQuery != null && quickQuery.isNotEmpty)
         'quick_query': quickQuery,
+      'use_index': useIndex,
       'limit': limit,
     });
 
