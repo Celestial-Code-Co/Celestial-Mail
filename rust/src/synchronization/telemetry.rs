@@ -341,6 +341,15 @@ impl SyncTelemetryTracker {
         }
     }
 
+    pub fn with_cancel_flag(&self, cancel_flag: Arc<AtomicBool>) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            cancel_flag,
+            speed_limiter: self.speed_limiter.clone(),
+            download_speed_limit: self.download_speed_limit.clone(),
+        }
+    }
+
     pub fn cancel_token(&self) -> Arc<AtomicBool> {
         self.cancel_flag.clone()
     }

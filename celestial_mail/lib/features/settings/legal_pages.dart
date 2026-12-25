@@ -160,7 +160,7 @@ class PrivacyPolicyPage extends StatelessWidget {
         LegalSection(
           heading: 'Local-first data storage',
           body:
-              'Celestial Mail is designed as a local-first desktop email client. Depending on the features you use, account configuration, mail headers and message bodies, folder state, attachment metadata, contacts, calendars and events, tasks, mail rules, application settings, and synchronization diagnostics are stored on your device in a local SQLite database at $storageRoot. By default, this folder is placed in a CELESTIAL Mail subfolder of Documents, or in a custom folder you select. Celestial Mail does not encrypt the SQLite database or .cma archive files.',
+              'Celestial Mail is designed as a local-first desktop email client. Depending on the features you use, account configuration, mail headers and message bodies, folder state, attachment metadata, contacts, calendars and events, tasks, mail rules, application settings, and synchronization diagnostics are stored on your device in a local SQLite database at $storageRoot and encrypted .cst containers. By default, this folder is placed in a CELESTIAL Mail subfolder of Documents, or in a custom folder you select. Celestial Mail does not encrypt the live SQLite working database itself, while .cst stores are encrypted at rest.',
         ),
         const LegalSection(
           heading: 'Credential handling and Windows DPAPI',
@@ -200,7 +200,7 @@ class PrivacyPolicyPage extends StatelessWidget {
         const LegalSection(
           heading: 'Data backup, restoration, and user control',
           body:
-              'You can export and import local .cma archives and SQLite database backups, change your local storage folder, or use "Reset all local data" in Settings to remove connected accounts, saved credentials, local database data, attachments, downloads, imports, exports, backups, and app settings managed by the reset flow. Uninstalling Celestial Mail or resetting local data does not automatically delete emails or accounts stored with your email provider, nor does it delete files you moved outside the managed storage folder.',
+              'You can export and validate encrypted .cst stores and SQLite database backups, change your local storage folder, or use "Reset all local data" in Settings to remove connected accounts, saved credentials, local database data, attachments, downloads, imports, exports, backups, and app settings managed by the reset flow. Uninstalling Celestial Mail or resetting local data does not automatically delete emails or accounts stored with your email provider, nor does it delete files you moved outside the managed storage folder.',
         ),
         const LegalSection(
           heading: 'Policy updates',
@@ -255,7 +255,7 @@ class TermsAndConditionsPage extends StatelessWidget {
         LegalSection(
           heading: 'Local storage and data management',
           body:
-              'Celestial Mail stores messages, attachments, settings, and diagnostics locally in an unencrypted SQLite database and optional .cma archive files. Account credentials are stored in Windows Credential Manager (DPAPI). Resetting local data removes app-managed local storage and credentials only; it does not delete data held by email providers, recipients, or files moved outside the managed folder.',
+              'Celestial Mail stores working messages, attachments, settings, and diagnostics locally in an unencrypted SQLite database and encrypted .cst archive containers. Account credentials are stored in Windows Credential Manager (DPAPI). Resetting local data removes app-managed local storage and credentials only; it does not delete data held by email providers, recipients, or files moved outside the managed folder.',
         ),
         LegalSection(
           heading: 'Acceptable use',
@@ -275,7 +275,7 @@ class TermsAndConditionsPage extends StatelessWidget {
         LegalSection(
           heading: 'Security responsibilities',
           body:
-              'You are responsible for securing access to your device, your operating system user account, your App Passwords, and any exported database backups or .cma archives, as well as choosing appropriate TLS/SSL settings for your mail servers.',
+              'You are responsible for securing access to your device, your operating system user account, your App Passwords, and any exported database backups or .cst stores, as well as choosing appropriate TLS/SSL settings for your mail servers.',
         ),
         LegalSection(
           heading: 'Service limitations',

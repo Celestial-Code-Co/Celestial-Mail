@@ -1,7 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:celestial_mail/core/auth/oauth_service.dart';
 import 'package:celestial_mail/core/contacts/contacts_sync_service.dart';
 import 'package:celestial_mail/core/models/contact.dart';
 import 'package:celestial_mail/core/models/email_account.dart';
@@ -240,22 +239,5 @@ void main() {
     expect(alan.company, 'GC&CS');
     expect(alan.photoPath, isNotNull);
     expect(File(alan.photoPath!).existsSync(), isTrue);
-  });
-
-  test('Google OAuth is disabled while Microsoft contacts scopes remain', () {
-    expect(OAuthService.descriptorFor(ProviderType.gmail), isNull);
-    expect(OAuthService.scopesForProvider(ProviderType.gmail), isEmpty);
-
-    final withContactsMs = OAuthService.scopesForProvider(
-      ProviderType.outlook,
-      capabilities: {
-        ...OAuthService.defaultMailCapabilities,
-        OAuthCapability.syncContacts,
-      },
-    );
-    expect(
-      withContactsMs.contains('https://graph.microsoft.com/Contacts.ReadWrite'),
-      isTrue,
-    );
   });
 }

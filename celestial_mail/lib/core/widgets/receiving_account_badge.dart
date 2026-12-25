@@ -125,7 +125,9 @@ class ReceivingAccountBadge extends StatelessWidget {
     final name = acc.displayName.trim().isNotEmpty
         ? acc.displayName.trim()
         : acc.emailAddress.split('@').first;
-    final label = '$name | ${acc.emailAddress} | ${acc.connectionBadgeLabel}';
+    final label = compact
+        ? name
+        : '$name | ${acc.emailAddress} | ${acc.connectionBadgeLabel}';
 
     final pill = InkWell(
       onTap: () => _showAccountDetails(context, acc),
@@ -177,12 +179,16 @@ class ReceivingAccountBadge extends StatelessWidget {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Text(
-          'Received by: ',
-          style: TextStyle(
-            color: palette.muted,
-            fontSize: 11.5,
-            fontWeight: FontWeight.w500,
+        Flexible(
+          child: Text(
+            'Received by: ',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: palette.muted,
+              fontSize: 11.5,
+              fontWeight: FontWeight.w500,
+            ),
           ),
         ),
         Flexible(child: pill),

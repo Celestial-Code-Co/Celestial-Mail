@@ -90,6 +90,7 @@ pub struct ParsedEmailContent {
     pub date_millis: Option<i64>,
     pub attachments: Vec<AttachmentRecord>,
     pub attachment_payloads: Vec<ParsedAttachment>,
+    pub cid_attachments: Vec<(String, String)>, // (attachment_id, content_id)
 }
 
 #[cfg(test)]
@@ -208,6 +209,7 @@ pub fn parse_mime_bytes_with_dir(
             date_millis: None,
             attachments: Vec::new(),
             attachment_payloads: Vec::new(),
+            cid_attachments: Vec::new(),
         };
     };
 
@@ -291,24 +293,45 @@ pub fn parse_mime_bytes_with_dir(
 
     let mut attachments = Vec::new();
     let mut attachment_payloads = Vec::new();
+    let mut cid_attachments = Vec::new();
     for att in m.attachments() {
         let contents = att.contents();
         let att_id = format!("att_{}", Uuid::new_v4().simple());
-        let filename = att.attachment_name().unwrap_or("attachment").to_string();
-        let content_type = att
+        let cid = att
+            .content_id()
+            .map(|s| s.trim_matches(|c| c == '<' || c == '>').to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref clean_cid) = cid {
+            cid_attachments.push((att_id.clone(), clean_cid.clone()));
+        }
+        let filename = att
+            .attachment_name()
+            .map(|s| s.to_string())
+            .or_else(|| cid.as_ref().map(|c| format!("cid_{c}")))
+            .unwrap_or_else(|| "attachment".to_string());
+        let parsed_ct = att
             .content_type()
             .map(|c| c.ctype().to_string())
             .unwrap_or_else(|| "application/octet-stream".to_string());
+        let content_type = if parsed_ct == "application/octet-stream" {
+            AttachmentManager::detect_mime_type(&filename, contents)
+        } else {
+            parsed_ct
+        };
         let size_bytes = contents.len() as u64;
 
         if let Some(base_dir) = attachments_dir {
             let mut local_path = None;
             let mut is_downloaded = false;
-            if let Ok(saved_path) = AttachmentManager::save_attachment(
-                base_dir, message_id, &att_id, &filename, contents,
-            ) {
-                local_path = Some(saved_path);
-                is_downloaded = true;
+            let is_valid = !content_type.starts_with("image/")
+                || AttachmentManager::validate_bytes(&content_type, contents).is_ok();
+            if is_valid {
+                if let Ok(saved_path) = AttachmentManager::save_attachment(
+                    base_dir, message_id, &att_id, &filename, contents,
+                ) {
+                    local_path = Some(saved_path);
+                    is_downloaded = true;
+                }
             }
             attachments.push(AttachmentRecord {
                 id: att_id,
@@ -350,5 +373,76 @@ pub fn parse_mime_bytes_with_dir(
         date_millis,
         attachments,
         attachment_payloads,
+        cid_attachments,
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MimeExtraMetadata {
+    pub message_id_hdr: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub list_id: Option<String>,
+    pub spam_status: String,
+    pub raw_headers: String,
+    pub cid_filenames: Vec<(String, String)>, // (cid, filename)
+}
+
+pub fn extract_mime_extra_metadata(raw_body: &[u8]) -> MimeExtraMetadata {
+    let raw_text = String::from_utf8_lossy(raw_body);
+    let headers_part = raw_text
+        .split("\r\n\r\n")
+        .next()
+        .or_else(|| raw_text.split("\n\n").next())
+        .unwrap_or("");
+    let raw_headers: String = headers_part.chars().take(32_768).collect();
+
+    let parser = mail_parser::MessageParser::default();
+    let Some(m) = parser.parse(raw_body) else {
+        return MimeExtraMetadata {
+            message_id_hdr: None,
+            in_reply_to: None,
+            list_id: None,
+            spam_status: "clean".to_string(),
+            raw_headers,
+            cid_filenames: Vec::new(),
+        };
+    };
+
+    let message_id_hdr = m.message_id().map(|s| s.to_string());
+    let in_reply_to = m.in_reply_to().as_text().map(|s| s.to_string());
+    let mut list_id = None;
+    let mut spam_status = "clean".to_string();
+    for line in raw_headers.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("list-id:") {
+            list_id = Some(line[8..].trim().to_string());
+        } else if lower.starts_with("x-spam-flag:") && lower.contains("yes") {
+            spam_status = "spam".to_string();
+        } else if lower.starts_with("x-spam-status:") && lower.contains("yes") {
+            spam_status = "spam".to_string();
+        }
+    }
+
+    let mut cid_filenames = Vec::new();
+    for att in m.attachments() {
+        if let Some(cid) = att.content_id() {
+            let clean_cid = cid.trim_matches(|c| c == '<' || c == '>').to_string();
+            if !clean_cid.is_empty() {
+                let fname = att
+                    .attachment_name()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("cid_{clean_cid}"));
+                cid_filenames.push((clean_cid, fname));
+            }
+        }
+    }
+
+    MimeExtraMetadata {
+        message_id_hdr,
+        in_reply_to,
+        list_id,
+        spam_status,
+        raw_headers,
+        cid_filenames,
     }
 }

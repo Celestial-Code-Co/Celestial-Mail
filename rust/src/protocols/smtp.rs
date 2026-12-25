@@ -60,46 +60,125 @@ impl CelestialSmtpClient {
         config: &SmtpSessionConfig,
     ) -> Result<AsyncSmtpTransport<Tokio1Executor>, String> {
         validate_endpoint(&config.host, config.port, "SMTP")?;
-        if config.username.trim().is_empty() {
+        let username = config.username.trim();
+        if username.contains('\r') || username.contains('\n') {
+            return Err("SMTP username contains invalid line-break characters".to_string());
+        }
+        if config.password.contains('\r') || config.password.contains('\n') {
+            return Err("SMTP password contains invalid line-break characters".to_string());
+        }
+
+        let mode = Self::security_mode(config);
+        let no_auth = !config.use_oauth2 && username.is_empty() && config.password.is_empty();
+        if !no_auth && username.is_empty() {
             return Err("SMTP username is required".to_string());
         }
 
-        let creds = Credentials::new(config.username.clone(), config.password.clone());
+        let creds = Credentials::new(username.to_string(), config.password.clone());
         let auth_mechs = if config.use_oauth2 {
             vec![Mechanism::Xoauth2]
         } else {
             vec![Mechanism::Plain, Mechanism::Login]
         };
 
-        match Self::security_mode(config) {
+        match mode {
             SmtpSecurityMode::ImplicitTls => {
-                Ok(AsyncSmtpTransport::<Tokio1Executor>::relay(&config.host)
+                let mut builder = AsyncSmtpTransport::<Tokio1Executor>::relay(&config.host)
                     .map_err(|e| format!("SMTP TLS configuration failed: {}", e))?
                     .port(config.port)
-                    .credentials(creds)
-                    .authentication(auth_mechs)
-                    .timeout(Some(std::time::Duration::from_secs(20)))
-                    .build())
+                    .timeout(Some(std::time::Duration::from_secs(20)));
+                if !no_auth {
+                    builder = builder.credentials(creds).authentication(auth_mechs);
+                }
+                Ok(builder.build())
             }
-            SmtpSecurityMode::StartTls => Ok(AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(
-                &config.host,
-            )
-            .map_err(|e| format!("SMTP STARTTLS configuration failed: {}", e))?
-            .port(config.port)
-            .credentials(creds)
-            .authentication(auth_mechs)
-            .timeout(Some(std::time::Duration::from_secs(20)))
-            .build()),
+            SmtpSecurityMode::StartTls => {
+                let mut builder =
+                    AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.host)
+                        .map_err(|e| format!("SMTP STARTTLS configuration failed: {}", e))?
+                        .port(config.port)
+                        .timeout(Some(std::time::Duration::from_secs(20)));
+                if !no_auth {
+                    builder = builder.credentials(creds).authentication(auth_mechs);
+                }
+                Ok(builder.build())
+            }
             SmtpSecurityMode::Plaintext => {
                 let mut builder =
                     AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&config.host)
                         .port(config.port)
                         .timeout(Some(std::time::Duration::from_secs(20)));
-                if !config.password.is_empty() || config.use_oauth2 {
+                if !no_auth && (!config.password.is_empty() || config.use_oauth2) {
                     builder = builder.credentials(creds).authentication(auth_mechs);
                 }
                 Ok(builder.build())
             }
+        }
+    }
+
+    /// Formats lettre SMTP errors with protocol/authentication context while redacting secrets.
+    fn format_smtp_error(
+        err: &lettre::transport::smtp::Error,
+        config: &SmtpSessionConfig,
+        sending: bool,
+    ) -> String {
+        let raw = crate::security::redact_secret_and_sensitive_text(
+            &err.to_string(),
+            &[&config.password],
+        );
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("authentication")
+            && (lower.contains("unsupported")
+                || lower.contains("no compatible")
+                || lower.contains("mechanism")
+                || lower.contains("504 "))
+        {
+            return format!(
+                "SMTP unsupported authentication mechanism on {}:{}: {}",
+                config.host, config.port, raw
+            );
+        }
+        if config.use_oauth2
+            && (lower.contains("xoauth2")
+                || lower.contains("535")
+                || lower.contains("invalid credentials"))
+        {
+            return format!(
+                "SMTP XOAUTH2 authentication failed for {}: {}",
+                config.username, raw
+            );
+        }
+        if lower.contains("535")
+            || lower.contains("authentication")
+            || lower.contains("credentials")
+        {
+            return format!(
+                "SMTP authentication rejected for {}: {}",
+                config.username, raw
+            );
+        }
+        if sending
+            && (lower.contains("550")
+                || lower.contains("551")
+                || lower.contains("552")
+                || lower.contains("553")
+                || lower.contains("554")
+                || lower.contains("relay")
+                || lower.contains("sender")
+                || lower.contains("recipient"))
+        {
+            return format!("SMTP sending failure via {}: {}", config.host, raw);
+        }
+        if sending {
+            format!(
+                "Failed to send email via SMTP ({}:{}): {}",
+                config.host, config.port, raw
+            )
+        } else {
+            format!(
+                "SMTP connection test failed ({}:{}): {}",
+                config.host, config.port, raw
+            )
         }
     }
 
@@ -110,10 +189,13 @@ impl CelestialSmtpClient {
         let ok = transport
             .test_connection()
             .await
-            .map_err(|e| format!("SMTP connection test failed: {}", e))?;
+            .map_err(|e| Self::format_smtp_error(&e, config, false))?;
 
         if !ok {
-            return Err("SMTP server rejected connection test".to_string());
+            return Err(format!(
+                "SMTP server {}:{} rejected connection test",
+                config.host, config.port
+            ));
         }
 
         Ok(())
@@ -123,6 +205,15 @@ impl CelestialSmtpClient {
     pub async fn send_email(
         config: &SmtpSessionConfig,
         req: &SendEmailRequest,
+    ) -> Result<String, String> {
+        Self::send_email_with_reply_to(config, req, None).await
+    }
+
+    /// Sends an email message with an optional Reply-To mailbox over SMTP with TLS encryption
+    pub async fn send_email_with_reply_to(
+        config: &SmtpSessionConfig,
+        req: &SendEmailRequest,
+        reply_to: Option<&str>,
     ) -> Result<String, String> {
         let from_str = if req.from_name.trim().is_empty() {
             req.from_address.clone()
@@ -139,6 +230,13 @@ impl CelestialSmtpClient {
             .map_err(|e| format!("Invalid FROM address: {}", e))?;
 
         let mut builder = Message::builder().from(from_mailbox).subject(&req.subject);
+
+        if let Some(rt) = reply_to.map(str::trim).filter(|s| !s.is_empty()) {
+            let rt_mailbox = rt
+                .parse()
+                .map_err(|e| format!("Invalid Reply-To address {}: {}", rt, e))?;
+            builder = builder.reply_to(rt_mailbox);
+        }
 
         for recipient in &req.to {
             let m = recipient
@@ -202,7 +300,7 @@ impl CelestialSmtpClient {
         let response = transport
             .send(email_message)
             .await
-            .map_err(|e| format!("Failed to send email via SMTP: {}", e))?;
+            .map_err(|e| Self::format_smtp_error(&e, config, true))?;
 
         Ok(format!("Sent successfully: {:?}", response))
     }

@@ -172,6 +172,11 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
     return const ThemeSettings();
   }
 
+  Future<void> reloadPersistedSettings() async {
+    _hasLoadedPersistedSettings = false;
+    await loadPersistedSettings();
+  }
+
   Future<void> loadPersistedSettings() async {
     if (_hasLoadedPersistedSettings || _isLoadingPersistedSettings) return;
     _isLoadingPersistedSettings = true;

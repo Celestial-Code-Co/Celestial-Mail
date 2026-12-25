@@ -1,8 +1,13 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
+import '../../core/calendar/ics_helper.dart';
 import '../../core/models/calendar_event.dart';
+import '../../core/rust/native_mail_service.dart';
 import '../../core/theme/celestial_colors.dart';
 import 'calendar_provider.dart';
 
@@ -154,6 +159,59 @@ class _CalendarViewState extends ConsumerState<CalendarView> {
                 style: TextStyle(color: palette.muted, fontSize: 11.5),
               ),
 
+              OutlinedButton.icon(
+                onPressed: () async {
+                  final path = await NativeMailService.instance.pickLocalFile();
+                  if (path == null || !await File(path).exists()) return;
+                  final raw = await File(path).readAsString();
+                  final parsed = IcsHelper.parseIcs(raw);
+                  for (final ev in parsed) {
+                    await NativeMailService.instance.saveEvent(
+                      CalendarEvent(
+                        id: 'evt_${DateTime.now().microsecondsSinceEpoch}',
+                        calendarId: 'cal_default_work',
+                        title: ev.title,
+                        description: ev.description,
+                        location: ev.location,
+                        startTime: ev.startTime,
+                        endTime: ev.endTime,
+                        isAllDay: ev.isAllDay,
+                        color: const Color(0xFF38BDF8),
+                      ),
+                    );
+                  }
+                  await calNotifier.initialize();
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text('Imported ${parsed.length} event(s) from ICS.'),
+                      ),
+                    );
+                  }
+                },
+                icon: Icon(Icons.file_upload_outlined, size: 15, color: palette.accent),
+                label: Text('Import .ics', style: TextStyle(fontSize: 12, color: palette.text)),
+              ),
+              OutlinedButton.icon(
+                onPressed: () async {
+                  if (calState.events.isEmpty) return;
+                  final ics = calState.events
+                      .map(IcsHelper.exportEventToIcs)
+                      .join('\r\n');
+                  await Clipboard.setData(ClipboardData(text: ics));
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          'Copied ${calState.events.length} event(s) in .ics format.',
+                        ),
+                      ),
+                    );
+                  }
+                },
+                icon: Icon(Icons.download_outlined, size: 15, color: palette.accent),
+                label: Text('Export .ics', style: TextStyle(fontSize: 12, color: palette.text)),
+              ),
               OutlinedButton.icon(
                 onPressed: calState.isSyncing
                     ? null

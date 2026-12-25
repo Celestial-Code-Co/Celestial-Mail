@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -25,6 +27,98 @@ class _AdvancedSearchViewState extends ConsumerState<AdvancedSearchView> {
   String _selectedAttachment = 'Any attachments';
   String _selectedReadStatus = 'Any status';
   bool _isSearching = false;
+  List<Map<String, dynamic>> _savedSearches = [];
+  Map<String, dynamic>? _searchDiagnostics;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSavedAndDiagnostics();
+  }
+
+  Future<void> _loadSavedAndDiagnostics() async {
+    try {
+      final repo = ref.read(mailRepositoryProvider);
+      final saved = await repo.getSavedSearches();
+      final diag = await repo.getSearchDiagnostics();
+      if (!mounted) return;
+      setState(() {
+        _savedSearches = saved;
+        _searchDiagnostics = diag;
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _saveCurrentSearch() async {
+    final nameCtrl = TextEditingController(
+      text: _subjectCtrl.text.trim().isNotEmpty
+          ? _subjectCtrl.text.trim()
+          : _senderCtrl.text.trim().isNotEmpty
+          ? 'From ${_senderCtrl.text.trim()}'
+          : 'Saved Search',
+    );
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Save Search'),
+        content: TextField(
+          controller: nameCtrl,
+          autofocus: true,
+          decoration: const InputDecoration(
+            labelText: 'Search Name',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, nameCtrl.text.trim()),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    nameCtrl.dispose();
+    if (name == null || name.isEmpty) return;
+
+    await ref.read(mailRepositoryProvider).saveSavedSearch({
+      'id': '',
+      'name': name,
+      'query_json': jsonEncode({
+        'sender': _senderCtrl.text.trim(),
+        'recipient': _recipientCtrl.text.trim(),
+        'subject': _subjectCtrl.text.trim(),
+        'body': _bodyCtrl.text.trim(),
+        'account_id': _selectedAccountId,
+        'tag_id': _selectedTagId,
+        'attachment': _selectedAttachment,
+        'read': _selectedReadStatus,
+      }),
+      'created_at': 0,
+      'updated_at': 0,
+    });
+    await _loadSavedAndDiagnostics();
+  }
+
+  void _applySavedSearch(Map<String, dynamic> entry) {
+    try {
+      final q = jsonDecode(entry['query_json']?.toString() ?? '{}') as Map;
+      setState(() {
+        _senderCtrl.text = q['sender']?.toString() ?? '';
+        _recipientCtrl.text = q['recipient']?.toString() ?? '';
+        _subjectCtrl.text = q['subject']?.toString() ?? '';
+        _bodyCtrl.text = q['body']?.toString() ?? '';
+        _selectedAccountId = q['account_id']?.toString() ?? 'ALL';
+        _selectedTagId = q['tag_id']?.toString() ?? 'ALL';
+        _selectedAttachment = q['attachment']?.toString() ?? 'Any attachments';
+        _selectedReadStatus = q['read']?.toString() ?? 'Any status';
+      });
+      _handleSearch();
+    } catch (_) {}
+  }
 
   @override
   void dispose() {
@@ -368,6 +462,12 @@ class _AdvancedSearchViewState extends ConsumerState<AdvancedSearchView> {
                                 ),
                               ),
                               const SizedBox(width: 12),
+                              OutlinedButton.icon(
+                                onPressed: _saveCurrentSearch,
+                                icon: const Icon(Icons.bookmark_add_outlined, size: 15),
+                                label: const Text('Save search'),
+                              ),
+                              const SizedBox(width: 12),
                               MouseRegion(
                                 cursor: SystemMouseCursors.click,
                                 child: GestureDetector(
@@ -424,6 +524,61 @@ class _AdvancedSearchViewState extends ConsumerState<AdvancedSearchView> {
                         },
                         palette: palette,
                       ),
+                      const SizedBox(height: 12),
+                      if (_savedSearches.isNotEmpty)
+                        _SidePanelCard(
+                          title: 'Saved searches (${_savedSearches.length})',
+                          items: _savedSearches
+                              .map((s) => s['name']?.toString() ?? 'Search')
+                              .toList(),
+                          onSelect: (name) {
+                            final match = _savedSearches
+                                .where((s) => s['name'] == name)
+                                .firstOrNull;
+                            if (match != null) _applySavedSearch(match);
+                          },
+                          palette: palette,
+                        ),
+                      if (_searchDiagnostics != null) ...[
+                        const SizedBox(height: 12),
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: palette.content,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: palette.border),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Search Index (FTS5)',
+                                style: TextStyle(
+                                  color: palette.text,
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: 12.5,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                'Indexed: ${_searchDiagnostics!['fts_indexed_messages'] ?? 0} / ${_searchDiagnostics!['total_messages'] ?? 0} msgs',
+                                style: TextStyle(color: palette.muted, fontSize: 11.5),
+                              ),
+                              const SizedBox(height: 6),
+                              TextButton(
+                                onPressed: () async {
+                                  await ref
+                                      .read(mailRepositoryProvider)
+                                      .rebuildSearchIndex();
+                                  await _loadSavedAndDiagnostics();
+                                },
+                                child: const Text('Rebuild Index'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
 
                       const Spacer(),
 

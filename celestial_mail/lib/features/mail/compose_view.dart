@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:desktop_drop/desktop_drop.dart';
@@ -7,10 +8,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
 import '../../core/attachments/attachment_archive_builder.dart';
+import '../../core/models/contact.dart';
 import '../../core/models/email_message.dart';
 import '../../core/rust/native_mail_service.dart';
 import '../../core/theme/celestial_colors.dart';
-import '../accounts/add_account_dialog.dart';
+import '../accounts/account_setup_dialog.dart';
 import 'mail_provider.dart';
 
 /// Full-workspace Compose View preserving the approved layout:
@@ -31,15 +33,26 @@ class _ComposeViewState extends ConsumerState<ComposeView> {
   final TextEditingController _toController = TextEditingController();
   final TextEditingController _ccController = TextEditingController();
   final TextEditingController _bccController = TextEditingController();
+  final TextEditingController _replyToController = TextEditingController();
   final TextEditingController _subjectController = TextEditingController();
   final TextEditingController _bodyController = TextEditingController();
 
   bool _showCc = false;
   bool _showBcc = false;
+  bool _showReplyTo = false;
+  bool _isHtmlMode = true;
   String? _selectedAccountId;
+  String? _selectedIdentityName;
+  String? _selectedIdentityEmail;
   String? _draftId;
   String _draftStatusText = 'Draft not saved';
   final List<EmailAttachment> _attachments = [];
+  List<Map<String, dynamic>> _templates = [];
+  List<Map<String, dynamic>> _signatures = [];
+  List<Map<String, dynamic>> _identities = [];
+  List<ContactRecord> _contacts = [];
+  DateTime? _scheduledAt;
+  Timer? _autosaveTimer;
   bool _isSending = false;
   bool _isCompressingAttachments = false;
   bool _isSavingDraft = false;
@@ -87,6 +100,37 @@ class _ComposeViewState extends ConsumerState<ComposeView> {
       _selectedAccountId = mailState.activeAccount.id;
     }
     _loadSignatureIfNew(prefill == null);
+    _loadComposerResources();
+    _autosaveTimer = Timer.periodic(const Duration(seconds: 25), (_) {
+      if (mounted &&
+          !_isSending &&
+          (_subjectController.text.trim().isNotEmpty ||
+              _bodyController.text.trim().isNotEmpty)) {
+        _handleSaveDraft(silent: true);
+      }
+    });
+  }
+
+  Future<void> _loadComposerResources() async {
+    try {
+      final repo = ref.read(mailRepositoryProvider);
+      final tpls = await repo.getEmailTemplates();
+      final sigs = await repo.getEmailSignatures();
+      final contacts = NativeMailService.instance.isReady
+          ? await NativeMailService.instance.getContacts()
+          : <ContactRecord>[];
+      final accId = _selectedAccountId ?? ref.read(mailProvider).activeAccount.id;
+      final idns = accId.isNotEmpty
+          ? await repo.getAccountIdentities(accId)
+          : <Map<String, dynamic>>[];
+      if (!mounted) return;
+      setState(() {
+        _templates = tpls;
+        _signatures = sigs;
+        _identities = idns;
+        _contacts = contacts;
+      });
+    } catch (_) {}
   }
 
   Future<void> _loadSignatureIfNew(bool isBlankCompose) async {
@@ -102,12 +146,61 @@ class _ComposeViewState extends ConsumerState<ComposeView> {
 
   @override
   void dispose() {
+    _autosaveTimer?.cancel();
     _toController.dispose();
     _ccController.dispose();
     _bccController.dispose();
+    _replyToController.dispose();
     _subjectController.dispose();
     _bodyController.dispose();
     super.dispose();
+  }
+
+  void _wrapSelection(String prefix, String suffix) {
+    final text = _bodyController.text;
+    final sel = _bodyController.selection;
+    final start = sel.isValid ? sel.start : text.length;
+    final end = sel.isValid ? sel.end : text.length;
+    final selected = text.substring(start, end);
+    final updated =
+        '${text.substring(0, start)}$prefix$selected$suffix${text.substring(end)}';
+    _bodyController.value = TextEditingValue(
+      text: updated,
+      selection: TextSelection.collapsed(
+        offset: start + prefix.length + selected.length + suffix.length,
+      ),
+    );
+  }
+
+  String _renderBodyHtml(String raw) {
+    if (!_isHtmlMode) return '';
+    final escaped = raw
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;');
+    return escaped
+        .replaceAllMapped(RegExp(r'\*\*(.+?)\*\*'), (m) => '<b>${m.group(1)}</b>')
+        .replaceAllMapped(RegExp(r'_(.+?)_'), (m) => '<i>${m.group(1)}</i>')
+        .replaceAll('\n', '<br/>');
+  }
+
+  Future<void> _pickScheduledTime() async {
+    final now = DateTime.now();
+    final date = await showDatePicker(
+      context: context,
+      initialDate: now.add(const Duration(days: 1)),
+      firstDate: now,
+      lastDate: now.add(const Duration(days: 365)),
+    );
+    if (date == null || !mounted) return;
+    final time = await showTimePicker(
+      context: context,
+      initialTime: const TimeOfDay(hour: 9, minute: 0),
+    );
+    if (time == null || !mounted) return;
+    setState(() {
+      _scheduledAt = DateTime(date.year, date.month, date.day, time.hour, time.minute);
+    });
   }
 
   String _guessMimeType(String filename) {
@@ -214,16 +307,18 @@ class _ComposeViewState extends ConsumerState<ComposeView> {
     return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
   }
 
-  Future<void> _handleSaveDraft() async {
+  Future<void> _handleSaveDraft({bool silent = false}) async {
     if (_isSavingDraft) return;
     final mailState = ref.read(mailProvider);
     final accountId = _selectedAccountId ?? mailState.activeAccount.id;
     if (accountId.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Connect an account before saving a draft.'),
-        ),
-      );
+      if (!silent) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Connect an account before saving a draft.'),
+          ),
+        );
+      }
       return;
     }
 
@@ -317,6 +412,60 @@ class _ComposeViewState extends ConsumerState<ComposeView> {
         .where((e) => e.isNotEmpty)
         .toList();
 
+    final allRecipients = [...toList, ...ccList, ...bccList]
+        .map((e) => e.toLowerCase())
+        .toList();
+    if (allRecipients.toSet().length < allRecipients.length) {
+      final proceedDup = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Duplicate recipients detected'),
+          content: const Text(
+            'One or more addresses appear multiple times across To, Cc, or Bcc. Send anyway?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Review'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Send Anyway'),
+            ),
+          ],
+        ),
+      );
+      if (proceedDup != true || !mounted) return;
+    }
+
+    final lowerBody = '${subject.toLowerCase()} ${body.toLowerCase()}';
+    if (_attachments.isEmpty &&
+        (lowerBody.contains('attached') ||
+            lowerBody.contains('attachment') ||
+            lowerBody.contains('enclosed') ||
+            lowerBody.contains('see the file'))) {
+      final proceedNoAtt = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Missing attachment?'),
+          content: const Text(
+            'Your message mentions an attachment, but no files are attached. Send anyway?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Go Back'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Send Without Attachment'),
+            ),
+          ],
+        ),
+      );
+      if (proceedNoAtt != true || !mounted) return;
+    }
+
     final mailState = ref.read(mailProvider);
     final accountId =
         (_selectedAccountId != null &&
@@ -363,8 +512,15 @@ class _ComposeViewState extends ConsumerState<ComposeView> {
             bcc: bccList,
             subject: subject.isEmpty ? '(No subject)' : subject,
             bodyText: body,
+            bodyHtml: _isHtmlMode ? _renderBodyHtml(body) : null,
             attachments: _attachments,
-            honorUndoSendDelay: true,
+            honorUndoSendDelay: _scheduledAt == null,
+            replyTo: _replyToController.text.trim().isNotEmpty
+                ? _replyToController.text.trim()
+                : null,
+            scheduledAt: _scheduledAt,
+            identityName: _selectedIdentityName,
+            identityEmail: _selectedIdentityEmail,
           );
 
       if (mounted) {
@@ -554,7 +710,7 @@ class _ComposeViewState extends ConsumerState<ComposeView> {
                                   barrierColor: Colors.black.withValues(
                                     alpha: 0.65,
                                   ),
-                                  builder: (ctx) => const AddAccountDialog(),
+                                  builder: (ctx) => const AccountSetupDialog(),
                                 );
                               },
                               child: Text(
@@ -565,7 +721,7 @@ class _ComposeViewState extends ConsumerState<ComposeView> {
                                 ),
                               ),
                             ),
-                          ] else
+                          ] else ...[
                             DropdownButtonHideUnderline(
                               child: DropdownButton<String>(
                                 value: currentAccount!.id,
@@ -581,8 +737,14 @@ class _ComposeViewState extends ConsumerState<ComposeView> {
                                   color: palette.muted,
                                 ),
                                 onChanged: (val) {
-                                  if (val != null)
-                                    setState(() => _selectedAccountId = val);
+                                  if (val != null) {
+                                    setState(() {
+                                      _selectedAccountId = val;
+                                      _selectedIdentityName = null;
+                                      _selectedIdentityEmail = null;
+                                    });
+                                    _loadComposerResources();
+                                  }
                                 },
                                 items: mailState.accounts.map((acc) {
                                   return DropdownMenuItem<String>(
@@ -594,6 +756,40 @@ class _ComposeViewState extends ConsumerState<ComposeView> {
                                 }).toList(),
                               ),
                             ),
+                            if (_identities.isNotEmpty) ...[
+                              const SizedBox(width: 10),
+                              PopupMenuButton<Map<String, dynamic>>(
+                                tooltip: 'Select sending identity',
+                                onSelected: (idn) {
+                                  setState(() {
+                                    _selectedIdentityName =
+                                        idn['display_name']?.toString();
+                                    _selectedIdentityEmail =
+                                        idn['email']?.toString();
+                                    final rt = idn['reply_to']?.toString();
+                                    if (rt != null && rt.isNotEmpty) {
+                                      _replyToController.text = rt;
+                                      _showReplyTo = true;
+                                    }
+                                  });
+                                },
+                                itemBuilder: (_) => _identities.map((idn) {
+                                  return PopupMenuItem<Map<String, dynamic>>(
+                                    value: idn,
+                                    child: Text(
+                                      '${idn['display_name']} <${idn['email']}>',
+                                    ),
+                                  );
+                                }).toList(),
+                                child: Chip(
+                                  label: Text(
+                                    _selectedIdentityEmail ?? 'Identity',
+                                    style: const TextStyle(fontSize: 11),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
                         ],
                       ),
 
@@ -643,8 +839,75 @@ class _ComposeViewState extends ConsumerState<ComposeView> {
                             isActive: _showBcc,
                             onTap: () => setState(() => _showBcc = !_showBcc),
                           ),
+                          const SizedBox(width: 8),
+                          _SmallTagBtn(
+                            label: 'Reply-To',
+                            isActive: _showReplyTo,
+                            onTap: () =>
+                                setState(() => _showReplyTo = !_showReplyTo),
+                          ),
+                          if (_contacts.isNotEmpty) ...[
+                            const SizedBox(width: 8),
+                            PopupMenuButton<String>(
+                              tooltip: 'Insert contact',
+                              onSelected: (email) {
+                                final cur = _toController.text.trim();
+                                _toController.text = cur.isEmpty
+                                    ? email
+                                    : '$cur, $email';
+                              },
+                              itemBuilder: (_) => _contacts.take(25).map((c) {
+                                return PopupMenuItem<String>(
+                                  value: c.email,
+                                  child: Text('${c.displayName} <${c.email}>'),
+                                );
+                              }).toList(),
+                              child: Icon(
+                                Icons.contacts_outlined,
+                                size: 17,
+                                color: palette.accent,
+                              ),
+                            ),
+                          ],
                         ],
                       ),
+
+                      if (_showReplyTo) ...[
+                        const Divider(height: 20, thickness: 0.8),
+                        Row(
+                          children: [
+                            SizedBox(
+                              width: 60,
+                              child: Text(
+                                'Reply-To',
+                                style: TextStyle(
+                                  color: palette.muted,
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ),
+                            Expanded(
+                              child: TextField(
+                                controller: _replyToController,
+                                style: TextStyle(
+                                  color: palette.text,
+                                  fontSize: 13,
+                                ),
+                                decoration: InputDecoration(
+                                  hintText: 'custom-reply-to@domain.com',
+                                  hintStyle: TextStyle(
+                                    color: palette.muted.withValues(alpha: 0.6),
+                                    fontSize: 13,
+                                  ),
+                                  border: InputBorder.none,
+                                  isDense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
 
                       if (_showCc) ...[
                         const Divider(height: 20, thickness: 0.8),
@@ -939,67 +1202,147 @@ class _ComposeViewState extends ConsumerState<ComposeView> {
                         color: palette.muted,
                       ),
                       const SizedBox(width: 16),
-                      _FormatTextBtn(
-                        label: 'B',
-                        isBold: true,
-                        palette: palette,
+                      InkWell(
+                        onTap: () => _wrapSelection('**', '**'),
+                        child: _FormatTextBtn(
+                          label: 'B',
+                          isBold: true,
+                          palette: palette,
+                        ),
                       ),
                       const SizedBox(width: 8),
-                      _FormatTextBtn(
-                        label: 'I',
-                        isItalic: true,
-                        palette: palette,
+                      InkWell(
+                        onTap: () => _wrapSelection('_', '_'),
+                        child: _FormatTextBtn(
+                          label: 'I',
+                          isItalic: true,
+                          palette: palette,
+                        ),
                       ),
                       const SizedBox(width: 8),
-                      _FormatTextBtn(
-                        label: 'U',
-                        isUnderline: true,
-                        palette: palette,
+                      InkWell(
+                        onTap: () => _wrapSelection('<u>', '</u>'),
+                        child: _FormatTextBtn(
+                          label: 'U',
+                          isUnderline: true,
+                          palette: palette,
+                        ),
                       ),
                       const SizedBox(width: 14),
-                      Icon(
-                        Icons.format_align_left_rounded,
-                        size: 16,
-                        color: palette.muted,
+                      InkWell(
+                        onTap: () => _wrapSelection('\n• ', ''),
+                        child: Text(
+                          '• List',
+                          style: TextStyle(color: palette.muted, fontSize: 12),
+                        ),
                       ),
                       const SizedBox(width: 14),
-                      Text(
-                        '• List',
-                        style: TextStyle(color: palette.muted, fontSize: 12),
+                      InkWell(
+                        onTap: () => _wrapSelection('\n1. ', ''),
+                        child: Text(
+                          '1. List',
+                          style: TextStyle(color: palette.muted, fontSize: 12),
+                        ),
                       ),
                       const SizedBox(width: 14),
-                      Text(
-                        '1. List',
-                        style: TextStyle(color: palette.muted, fontSize: 12),
+                      InkWell(
+                        onTap: () => _wrapSelection('[Link](https://', ')'),
+                        child: Text(
+                          'Link',
+                          style: TextStyle(color: palette.muted, fontSize: 12),
+                        ),
                       ),
                       const SizedBox(width: 14),
-                      Text(
-                        'Link',
-                        style: TextStyle(color: palette.muted, fontSize: 12),
+                      InkWell(
+                        onTap: _handleAttachFile,
+                        child: Text(
+                          'Image',
+                          style: TextStyle(color: palette.muted, fontSize: 12),
+                        ),
                       ),
-                      const SizedBox(width: 14),
-                      Text(
-                        'Image',
-                        style: TextStyle(color: palette.muted, fontSize: 12),
-                      ),
-                      const SizedBox(width: 14),
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            'Signature',
-                            style: TextStyle(
-                              color: palette.muted,
-                              fontSize: 12,
+                      const SizedBox(width: 12),
+                      PopupMenuButton<String>(
+                        tooltip: 'Mode, Signature, Templates & AI',
+                        onSelected: (val) async {
+                          if (val == 'toggle_mode') {
+                            setState(() => _isHtmlMode = !_isHtmlMode);
+                          } else if (val.startsWith('sig:')) {
+                            final sigText = val.substring(4);
+                            _bodyController.text =
+                                '${_bodyController.text}\n\n--\n$sigText';
+                          } else if (val.startsWith('tpl:')) {
+                            final id = val.substring(4);
+                            final tpl = _templates
+                                .where((t) => t['id'] == id)
+                                .firstOrNull;
+                            if (tpl != null) {
+                              setState(() {
+                                if (_subjectController.text.isEmpty) {
+                                  _subjectController.text =
+                                      tpl['subject']?.toString() ?? '';
+                                }
+                                _bodyController.text =
+                                    tpl['body_text']?.toString() ?? '';
+                              });
+                            }
+                          } else if (val == 'save_tpl') {
+                            await ref
+                                .read(mailRepositoryProvider)
+                                .saveEmailTemplate({
+                                  'name': _subjectController.text.trim().isEmpty
+                                      ? 'Template'
+                                      : _subjectController.text.trim(),
+                                  'subject': _subjectController.text.trim(),
+                                  'body_text': _bodyController.text,
+                                });
+                            await _loadComposerResources();
+                          }
+                        },
+                        itemBuilder: (_) => [
+                          PopupMenuItem(
+                            value: 'toggle_mode',
+                            child: Text(
+                              _isHtmlMode
+                                  ? 'Switch to Plain Text'
+                                  : 'Switch to HTML Rich Text',
                             ),
                           ),
-                          const SizedBox(width: 2),
-                          Icon(
-                            Icons.keyboard_arrow_down_rounded,
-                            size: 14,
-                            color: palette.muted,
+                          const PopupMenuDivider(),
+                          ..._signatures.map(
+                            (s) => PopupMenuItem(
+                              value: 'sig:${s['content_text'] ?? ''}',
+                              child: Text('Insert Signature: ${s['name']}'),
+                            ),
+                          ),
+                          ..._templates.map(
+                            (t) => PopupMenuItem(
+                              value: 'tpl:${t['id']}',
+                              child: Text('Use Template: ${t['name']}'),
+                            ),
+                          ),
+                          const PopupMenuItem(
+                            value: 'save_tpl',
+                            child: Text('Save current as Template'),
                           ),
                         ],
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              _isHtmlMode ? 'HTML · More' : 'Plain · More',
+                              style: TextStyle(
+                                color: palette.accent,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                            Icon(
+                              Icons.keyboard_arrow_down_rounded,
+                              size: 14,
+                              color: palette.accent,
+                            ),
+                          ],
+                        ),
                       ),
                     ],
                   ),
@@ -1075,7 +1418,11 @@ class _ComposeViewState extends ConsumerState<ComposeView> {
                                 const SizedBox(width: 8),
                               ],
                               Text(
-                                _isSending ? 'Sending…' : 'Send',
+                                _isSending
+                                    ? 'Sending…'
+                                    : _scheduledAt != null
+                                    ? 'Schedule (${DateFormat('MMM d h:mm a').format(_scheduledAt!)})'
+                                    : 'Send',
                                 style: TextStyle(
                                   color: palette.actionText,
                                   fontSize: 13,
@@ -1089,6 +1436,13 @@ class _ComposeViewState extends ConsumerState<ComposeView> {
                     ),
 
                     const SizedBox(width: 10),
+                    OutlinedButton.icon(
+                      onPressed: _isSending ? null : _pickScheduledTime,
+                      icon: const Icon(Icons.schedule_send_outlined, size: 15),
+                      label: Text(
+                        _scheduledAt == null ? 'Schedule' : 'Change time',
+                      ),
+                    ),
 
                     const SizedBox(width: 16),
 

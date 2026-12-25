@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:window_manager/window_manager.dart';
 
@@ -19,10 +21,13 @@ import 'features/navigation/navigation_provider.dart';
 import 'features/mail/message_list_view.dart';
 import 'features/mail/reading_pane_view.dart';
 import 'features/mail/compose_view.dart';
+import 'features/mail/execution_history_view.dart';
 import 'features/mail/advanced_search_view.dart';
+import 'features/mail/command_palette_dialog.dart';
 import 'features/mail/mail_provider.dart';
+import 'features/mail/rules_dialog.dart';
 import 'features/mail/sync_monitor_panel.dart';
-import 'features/accounts/add_account_dialog.dart';
+import 'features/accounts/account_setup_dialog.dart';
 import 'features/calendar/calendar_view.dart';
 import 'features/contacts/contacts_view.dart';
 import 'features/tasks/tasks_view.dart';
@@ -48,6 +53,38 @@ class CelestialMailApp extends ConsumerWidget {
         colorScheme: ColorScheme.fromSeed(
           seedColor: CelestialColors.lightAccent,
           brightness: Brightness.light,
+        ).copyWith(surface: CelestialColors.lightContent),
+        cardColor: CelestialColors.lightContent,
+        dividerColor: CelestialColors.lightBorder,
+        dialogTheme: DialogThemeData(
+          backgroundColor: CelestialColors.lightContent,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: const BorderSide(color: CelestialColors.lightBorder),
+          ),
+        ),
+        inputDecorationTheme: InputDecorationTheme(
+          filled: true,
+          fillColor: CelestialColors.lightSearch,
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(10),
+            borderSide: const BorderSide(
+              color: CelestialColors.lightSearchBorder,
+            ),
+          ),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(10),
+            borderSide: const BorderSide(
+              color: CelestialColors.lightSearchBorder,
+            ),
+          ),
+          focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(10),
+            borderSide: const BorderSide(
+              color: CelestialColors.lightAccent,
+              width: 1.4,
+            ),
+          ),
         ),
         extensions: const [CelestialThemeVariant(isAmoled: false)],
       ),
@@ -72,16 +109,31 @@ class CelestialMailApp extends ConsumerWidget {
             : CelestialColors.darkSurface,
         dialogTheme: DialogThemeData(
           backgroundColor: themeSettings.isAmoledBlack
-              ? const Color(0xFF080808)
-              : CelestialColors.darkSurface,
+              ? const Color(0xFF0A0A0C)
+              : CelestialColors.darkContent,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+          ),
         ),
         inputDecorationTheme: InputDecorationTheme(
           filled: true,
           fillColor: themeSettings.isAmoledBlack
-              ? const Color(0xFF080808)
+              ? const Color(0xFF0E0E11)
               : CelestialColors.darkSearch,
-          enabledBorder: const OutlineInputBorder(
-            borderSide: BorderSide(color: Color(0xFF202020)),
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(10),
+            borderSide: const BorderSide(color: CelestialColors.darkBorder),
+          ),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(10),
+            borderSide: const BorderSide(color: CelestialColors.darkBorder),
+          ),
+          focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(10),
+            borderSide: const BorderSide(
+              color: CelestialColors.darkAccent,
+              width: 1.4,
+            ),
           ),
         ),
         extensions: [
@@ -112,7 +164,7 @@ class _CelestialMainScaffoldState extends ConsumerState<CelestialMainScaffold> {
       context: context,
       barrierDismissible: true,
       barrierColor: Colors.black.withValues(alpha: 0.65),
-      builder: (context) => const AddAccountDialog(),
+      builder: (context) => const AccountSetupDialog(),
     );
     if (!mounted) return;
     if (ref.read(mailProvider).startupError != null) {
@@ -135,9 +187,17 @@ class _CelestialMainScaffoldState extends ConsumerState<CelestialMainScaffold> {
         case StartupWindowMode.splash:
           unawaited(controller.applySplashMode());
         case StartupWindowMode.error:
-          unawaited(controller.applyErrorMode());
+          unawaited(
+            controller.applyErrorMode().whenComplete(() {
+              if (mounted) setState(() {});
+            }),
+          );
         case StartupWindowMode.main:
-          unawaited(controller.applyMainWindowMode());
+          unawaited(
+            controller.applyMainWindowMode().whenComplete(() {
+              if (mounted) setState(() {});
+            }),
+          );
       }
     });
   }
@@ -225,7 +285,7 @@ class _CelestialMainScaffoldState extends ConsumerState<CelestialMainScaffold> {
           context: context,
           barrierDismissible: true,
           barrierColor: Colors.black.withValues(alpha: 0.6),
-          builder: (ctx) => const AddAccountDialog(),
+          builder: (ctx) => const AccountSetupDialog(),
         );
       });
     } else if (widget.initialArgs.contains('--settings')) {
@@ -251,6 +311,16 @@ class _CelestialMainScaffoldState extends ConsumerState<CelestialMainScaffold> {
         : StartupWindowMode.splash;
     _scheduleWindowMode(targetWindowMode);
 
+    final controller = StartupWindowController.instance;
+    final viewportSize = MediaQuery.sizeOf(context);
+    final isWaitingForMainResize =
+        isReady &&
+        (controller.currentMode == StartupWindowMode.splash ||
+            controller.currentMode == StartupWindowMode.error ||
+            viewportSize.width < 640 ||
+            viewportSize.height < 420);
+    final showWorkspace = isReady && !isWaitingForMainResize;
+
     final Widget page = mailState.startupError != null
         ? StartupErrorScreen(
             error: mailState.startupError!,
@@ -273,7 +343,7 @@ class _CelestialMainScaffoldState extends ConsumerState<CelestialMainScaffold> {
             onCreateLocalProfile: _createNewLocalProfile,
             onCreateAccount: _openRecoveryAccountSetup,
           )
-        : isReady
+        : showWorkspace
         ? _buildWorkspace(context, ref, mailState)
         : StartupLoadingScreen(stage: mailState.startupStage);
 
@@ -285,7 +355,7 @@ class _CelestialMainScaffoldState extends ConsumerState<CelestialMainScaffold> {
         key: ValueKey(
           mailState.startupError != null
               ? 'startup-error'
-              : isReady
+              : showWorkspace
               ? 'workspace'
               : 'startup-loading',
         ),
@@ -312,7 +382,7 @@ class _CelestialMainScaffoldState extends ConsumerState<CelestialMainScaffold> {
           context: context,
           barrierDismissible: true,
           barrierColor: Colors.black.withValues(alpha: 0.65),
-          builder: (ctx) => const AddAccountDialog(),
+          builder: (ctx) => const AccountSetupDialog(),
         );
       });
     }
@@ -339,6 +409,14 @@ class _CelestialMainScaffoldState extends ConsumerState<CelestialMainScaffold> {
 
       case NavSection.tasks:
         contentBody = const TasksView();
+        break;
+
+      case NavSection.rules:
+        contentBody = const RulesWorkspaceView();
+        break;
+
+      case NavSection.executionHistory:
+        contentBody = const ExecutionHistoryView();
         break;
 
       case NavSection.settings:
@@ -515,38 +593,50 @@ class _CelestialMainScaffoldState extends ConsumerState<CelestialMainScaffold> {
             },
           ),
         },
-        child: Focus(
-          autofocus: true,
-          child: Scaffold(
+        child: CallbackShortcuts(
+          bindings: {
+            const SingleActivator(
+              LogicalKeyboardKey.keyP,
+              control: true,
+              shift: true,
+            ): () {
+              showDialog(
+                context: context,
+                barrierColor: Colors.black.withValues(alpha: 0.6),
+                builder: (_) => const CommandPaletteDialog(),
+              );
+            },
+          },
+          child: Focus(
+            autofocus: true,
+            child: Scaffold(
             backgroundColor: Colors.transparent,
             body: WallpaperScrim(
               child: Column(
                 children: [
-                  // 1. Frameless Windows 11 Title Bar (Top 36px)
-                  const WindowTitleBar(),
-
-                  // 2. Action Header Bar (52px: 'New message' + Search box + Utilities)
+                  // 1. Unified Compact Header (Brand icon, Search, Sync, Layout, Filter, Notifications & Window Controls)
                   const ActionHeaderBar(),
 
-                  // 3. Main Workspace Row (Sidebar + Active Workspace)
+                  // 2. Main Three-Pane Workspace (Left Sidebar + Right Workspace Column)
                   Expanded(
                     child: Row(
                       children: [
-                        // Left Workspace Sidebar (Width: 220px)
+                        // Left Workspace Sidebar
                         const SidebarNavigation(),
 
-                        // Active Workspace Area
+                        // Right Workspace Column
                         Expanded(child: contentBody),
                       ],
                     ),
                   ),
 
-                  // 4. Bottom Status Bar & Expandable Sync / Speed Monitor
+                  // 3. Bottom Status Bar & Expandable Sync / Speed Monitor
                   const SyncStatusBarArea(),
                 ],
               ),
             ),
           ),
+        ),
         ),
       ),
     );
@@ -582,36 +672,190 @@ class _CelestialMainScaffoldState extends ConsumerState<CelestialMainScaffold> {
   }
 }
 
-class _MailPanelsLayout extends ConsumerWidget {
+class _MailPanelsLayout extends ConsumerStatefulWidget {
   const _MailPanelsLayout();
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_MailPanelsLayout> createState() => _MailPanelsLayoutState();
+}
+
+class _MailPanelsLayoutState extends ConsumerState<_MailPanelsLayout> {
+  double? _customListWidth;
+  double? _customBottomListFraction;
+  bool _isResizing = false;
+
+  double _defaultListWidth(double availableWidth) {
+    if (availableWidth >= 1400) {
+      return (availableWidth * 0.26).clamp(340.0, 440.0);
+    }
+    if (availableWidth >= 1100) {
+      return (availableWidth * 0.31).clamp(320.0, 410.0);
+    }
+    return (availableWidth * 0.34).clamp(296.0, 370.0);
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final mailState = ref.watch(mailProvider);
+    final palette = CelestialThemePalette.of(context);
+
+    if (mailState.isFocusedReadingOpen) {
+      return const ReadingPaneView();
+    }
 
     if (!mailState.isReadingPaneVisible ||
         mailState.readingPaneLayout == 'Hidden') {
-      // Reading pane hidden
       return const MessageListView();
     }
 
-    if (mailState.readingPaneLayout == 'Bottom') {
-      return Column(
-        children: const [
-          Expanded(flex: 5, child: MessageListView()),
-          Expanded(flex: 6, child: ReadingPaneView()),
-        ],
-      );
-    }
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final availW = constraints.maxWidth.isFinite
+            ? constraints.maxWidth
+            : 1000.0;
+        final availH = constraints.maxHeight.isFinite
+            ? constraints.maxHeight
+            : 700.0;
 
-    return Row(
-      children: const [
-        // Middle Email List (Width: 380px)
-        MessageListView(),
+        if (mailState.readingPaneLayout == 'Bottom') {
+          final double minListH = availH >= 520 ? 220.0 : math.min(220.0, availH * 0.38);
+          final double minPaneH = availH >= 520 ? 260.0 : math.min(260.0, availH * 0.42);
+          final maxListH = math.max(minListH, availH - minPaneH - 5);
+          final defaultListH = (availH * 0.43).clamp(minListH, maxListH);
+          final listH = _customBottomListFraction != null
+              ? (_customBottomListFraction! * availH).clamp(minListH, maxListH)
+              : defaultListH;
 
-        // Right Reading Pane (Expanded)
-        Expanded(child: ReadingPaneView()),
-      ],
+          return Column(
+            children: [
+              SizedBox(height: listH, child: const MessageListView()),
+              _PaneSplitter(
+                axis: Axis.horizontal,
+                palette: palette,
+                isActive: _isResizing,
+                onDragStart: () => setState(() => _isResizing = true),
+                onDragEnd: () => setState(() => _isResizing = false),
+                onDragDelta: (delta) {
+                  setState(() {
+                    final next = (listH + delta).clamp(minListH, maxListH);
+                    _customBottomListFraction = next / math.max(1.0, availH);
+                  });
+                },
+                onDoubleTap: () =>
+                    setState(() => _customBottomListFraction = null),
+              ),
+              const Expanded(child: ReadingPaneView()),
+            ],
+          );
+        }
+
+        // Right split (default desktop layout)
+        const double splitterWidth = 4.0;
+        final double minReadingWidth = availW >= 820
+            ? 440.0
+            : math.min(340.0, availW * 0.52);
+        final double minListWidth = availW >= 820
+            ? 296.0
+            : math.min(260.0, math.max(160.0, availW * 0.36));
+        final double maxListWidth = math.max(
+          minListWidth,
+          math.min(480.0, availW - minReadingWidth - splitterWidth),
+        );
+
+        final targetWidth = _customListWidth ?? _defaultListWidth(availW);
+        final listWidth = targetWidth.clamp(minListWidth, maxListWidth);
+
+        return Row(
+          children: [
+            SizedBox(width: listWidth, child: const MessageListView()),
+            _PaneSplitter(
+              axis: Axis.vertical,
+              palette: palette,
+              isActive: _isResizing,
+              onDragStart: () => setState(() => _isResizing = true),
+              onDragEnd: () => setState(() => _isResizing = false),
+              onDragDelta: (delta) {
+                setState(() {
+                  _customListWidth =
+                      (listWidth + delta).clamp(minListWidth, maxListWidth);
+                });
+              },
+              onDoubleTap: () => setState(() => _customListWidth = null),
+            ),
+            const Expanded(child: ReadingPaneView()),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _PaneSplitter extends StatefulWidget {
+  final Axis axis;
+  final CelestialThemePalette palette;
+  final bool isActive;
+  final VoidCallback onDragStart;
+  final VoidCallback onDragEnd;
+  final ValueChanged<double> onDragDelta;
+  final VoidCallback onDoubleTap;
+
+  const _PaneSplitter({
+    required this.axis,
+    required this.palette,
+    required this.isActive,
+    required this.onDragStart,
+    required this.onDragEnd,
+    required this.onDragDelta,
+    required this.onDoubleTap,
+  });
+
+  @override
+  State<_PaneSplitter> createState() => _PaneSplitterState();
+}
+
+class _PaneSplitterState extends State<_PaneSplitter> {
+  bool _isHovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final isVertical = widget.axis == Axis.vertical;
+    final highlighted = _isHovered || widget.isActive;
+    final lineColor = highlighted
+        ? widget.palette.accent.withValues(alpha: 0.7)
+        : widget.palette.border;
+
+    return MouseRegion(
+      cursor: isVertical
+          ? SystemMouseCursors.resizeColumn
+          : SystemMouseCursors.resizeRow,
+      onEnter: (_) => setState(() => _isHovered = true),
+      onExit: (_) => setState(() => _isHovered = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onDoubleTap: widget.onDoubleTap,
+        onHorizontalDragStart: isVertical ? (_) => widget.onDragStart() : null,
+        onHorizontalDragEnd: isVertical ? (_) => widget.onDragEnd() : null,
+        onHorizontalDragUpdate:
+            isVertical ? (d) => widget.onDragDelta(d.delta.dx) : null,
+        onVerticalDragStart: !isVertical ? (_) => widget.onDragStart() : null,
+        onVerticalDragEnd: !isVertical ? (_) => widget.onDragEnd() : null,
+        onVerticalDragUpdate:
+            !isVertical ? (d) => widget.onDragDelta(d.delta.dy) : null,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
+          width: isVertical ? 4 : double.infinity,
+          height: isVertical ? double.infinity : 4,
+          color: highlighted
+              ? widget.palette.accent.withValues(alpha: 0.12)
+              : Colors.transparent,
+          alignment: Alignment.center,
+          child: Container(
+            width: isVertical ? (highlighted ? 1.5 : 1.0) : double.infinity,
+            height: isVertical ? double.infinity : (highlighted ? 1.5 : 1.0),
+            color: lineColor,
+          ),
+        ),
+      ),
     );
   }
 }

@@ -1,5 +1,5 @@
 use crate::authentication::credentials::CredentialVault;
-use crate::providers::provider_config::{ProviderRegistry, GOOGLE_INTEGRATION_DISABLED_ERROR};
+use crate::providers::provider_config::ProviderRegistry;
 use crate::storage::db::MailDatabase;
 use crate::storage::models::*;
 use crate::synchronization::engine::SyncEngine;
@@ -46,9 +46,6 @@ pub fn add_account(
     smtp_port: Option<u16>,
 ) -> Result<AccountRecord, String> {
     let provider_type = provider_type.unwrap_or_default();
-    if ProviderRegistry::is_google_mail_auth_disabled(&email, &provider_type, "password") {
-        return Err(GOOGLE_INTEGRATION_DISABLED_ERROR.to_string());
-    }
 
     let ctx = get_engine()?;
     let id = format!("acc_{}", Uuid::new_v4().simple());
@@ -94,6 +91,13 @@ pub fn add_account(
         smtp_ssl: s_ssl,
         is_active: true,
         created_at: chrono::Utc::now().timestamp_millis(),
+        incoming_username: Some(email.clone()),
+        incoming_security: if i_ssl { "ssl_tls" } else { "starttls" }.to_string(),
+        smtp_username: Some(email.clone()),
+        smtp_security: if s_ssl { "ssl_tls" } else { "starttls" }.to_string(),
+        smtp_auth_mode: "password".to_string(),
+        leave_on_server: true,
+        oauth_config_json: None,
     };
 
     ctx.db.insert_account(&record).map_err(|e| e.to_string())?;

@@ -39,47 +39,25 @@ class CelestialGlassPanel extends StatelessWidget {
     Widget content = ClipRRect(
       borderRadius: BorderRadius.circular(borderRadius),
       child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: blurRadius, sigmaY: blurRadius),
+        filter: ImageFilter.blur(
+          sigmaX: blurRadius.clamp(0.0, 12.0),
+          sigmaY: blurRadius.clamp(0.0, 12.0),
+        ),
         child: Container(
           padding: padding,
           decoration: BoxDecoration(
-            color: palette.glassTint.withOpacity(palette.glassTint.opacity * opacity),
+            color: palette.content.withValues(alpha: (0.94 * opacity).clamp(0.0, 1.0)),
             borderRadius: BorderRadius.circular(borderRadius),
-            border: customBorder ??
-                Border.all(
-                  color: palette.border,
-                  width: 1.0,
-                ),
+            border: customBorder ?? Border.all(color: palette.border, width: 1.0),
             boxShadow: [
               BoxShadow(
-                color: Colors.black.withOpacity(palette.isDark ? 0.35 : 0.12),
-                blurRadius: 24,
-                offset: const Offset(0, 8),
+                color: Colors.black.withValues(alpha: palette.isDark ? 0.16 : 0.04),
+                blurRadius: 10,
+                offset: const Offset(0, 2),
               ),
             ],
           ),
-          child: Stack(
-            children: [
-              if (enableSheen)
-                Positioned(
-                  top: 0,
-                  left: 0,
-                  right: 0,
-                  height: 1,
-                  child: Container(
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        colors: [
-                          palette.topEdge.withOpacity(palette.isDark ? 0.2 : 0.6),
-                          palette.topEdge.withOpacity(palette.isDark ? 0.05 : 0.1),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              child,
-            ],
-          ),
+          child: child,
         ),
       ),
     );

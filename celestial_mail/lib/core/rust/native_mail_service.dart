@@ -206,22 +206,6 @@ typedef _CelestialSaveEventDart = Pointer<Utf8> Function(Pointer<Utf8> payload);
 typedef _CelestialDeleteEventC = Pointer<Utf8> Function(Pointer<Utf8> id);
 typedef _CelestialDeleteEventDart = Pointer<Utf8> Function(Pointer<Utf8> id);
 
-typedef _CelestialSetOAuthClientSecretC = Pointer<Utf8> Function(
-  Pointer<Utf8> key,
-  Pointer<Utf8> secret,
-);
-typedef _CelestialSetOAuthClientSecretDart = Pointer<Utf8> Function(
-  Pointer<Utf8> key,
-  Pointer<Utf8> secret,
-);
-
-typedef _CelestialGetOAuthClientSecretC = Pointer<Utf8> Function(
-  Pointer<Utf8> key,
-);
-typedef _CelestialGetOAuthClientSecretDart = Pointer<Utf8> Function(
-  Pointer<Utf8> key,
-);
-
 typedef _CelestialFreeStringC = Void Function(Pointer<Utf8> ptr);
 typedef _CelestialFreeStringDart = void Function(Pointer<Utf8> ptr);
 typedef _CelestialAbiVersionC = Uint32 Function();
@@ -366,8 +350,33 @@ Map<String, dynamic> _invokeNativeInIsolate(
   }
 }
 
+Map<String, dynamic> _invokeZeroArgInIsolate(
+  String dllPath,
+  String symbolName,
+) {
+  final lib = DynamicLibrary.open(dllPath);
+  final fn = lib
+      .lookupFunction<_CelestialGetAccountsC, _CelestialGetAccountsDart>(
+        symbolName,
+      );
+  final freeFn = lib
+      .lookupFunction<_CelestialFreeStringC, _CelestialFreeStringDart>(
+        'celestial_free_string',
+      );
+  final resPtr = fn();
+  if (resPtr == nullptr) {
+    return {'success': false, 'error': 'Null native pointer returned'};
+  }
+  try {
+    return jsonDecode(resPtr.toDartString()) as Map<String, dynamic>;
+  } finally {
+    freeFn(resPtr);
+  }
+}
+
 Map<String, dynamic> _invokeGetMessagesInIsolate(
   String dllPath,
+  String symbolName,
   String folderId,
   int limit,
   int offset,
@@ -375,7 +384,7 @@ Map<String, dynamic> _invokeGetMessagesInIsolate(
   final lib = DynamicLibrary.open(dllPath);
   final fn = lib
       .lookupFunction<_CelestialGetMessagesC, _CelestialGetMessagesDart>(
-        'celestial_get_messages',
+        symbolName,
       );
   final freeFn = lib
       .lookupFunction<_CelestialFreeStringC, _CelestialFreeStringDart>(
@@ -395,6 +404,13 @@ Map<String, dynamic> _invokeGetMessagesInIsolate(
   } finally {
     malloc.free(fldPtr);
   }
+}
+
+Future<Map<String, dynamic>> _runZeroArgOffThread(
+  String dllPath,
+  String symbolName,
+) {
+  return Isolate.run(() => _invokeZeroArgInIsolate(dllPath, symbolName));
 }
 
 Future<Map<String, dynamic>> _runNativeOffThread(
@@ -437,10 +453,17 @@ Future<Map<String, dynamic>> _runGetMessagesOffThread(
   String dllPath,
   String folderId,
   int limit,
-  int offset,
-) {
+  int offset, {
+  String symbolName = 'celestial_get_messages',
+}) {
   return Isolate.run(
-    () => _invokeGetMessagesInIsolate(dllPath, folderId, limit, offset),
+    () => _invokeGetMessagesInIsolate(
+      dllPath,
+      symbolName,
+      folderId,
+      limit,
+      offset,
+    ),
   );
 }
 
@@ -491,8 +514,6 @@ class NativeMailService {
   late _CelestialGetEventsDart _getEventsFn;
   late _CelestialSaveEventDart _saveEventFn;
   late _CelestialDeleteEventDart _deleteEventFn;
-  late _CelestialSetOAuthClientSecretDart _setOAuthClientSecretFn;
-  late _CelestialGetOAuthClientSecretDart _getOAuthClientSecretFn;
   late _CelestialGetAccountsDart _getSyncProgressFn;
   _CelestialGetSyncDiagnosticsDart? _getSyncDiagnosticsFn;
   late _CelestialSyncAccountDart _cancelSyncFn;
@@ -522,6 +543,72 @@ class NativeMailService {
   bool get isReady => _isInitialized && _lib != null;
   bool get isEngineLoaded => _lib != null;
   String? get storageRoot => _storageRoot;
+  String? _defaultDocumentsStoragePath({required bool checkLegacyExisting}) {
+    if (!Platform.isWindows) return null;
+    final realDocs = resolveWindowsDocumentsDirectory();
+    final visiblePath = (realDocs != null && realDocs.isNotEmpty)
+        ? '$realDocs\\CELESTIAL Mail'
+        : null;
+    final userProfile = Platform.environment['USERPROFILE'];
+    final legacyPath = (userProfile != null && userProfile.isNotEmpty)
+        ? '$userProfile\\Documents\\CELESTIAL Mail'
+        : null;
+
+    if (visiblePath != null && Directory(visiblePath).existsSync()) {
+      return visiblePath;
+    }
+    if (checkLegacyExisting &&
+        legacyPath != null &&
+        Directory(legacyPath).existsSync()) {
+      return legacyPath;
+    }
+    return visiblePath ?? legacyPath;
+  }
+
+  String? get visibleDocumentsStoragePath {
+    if (!Platform.isWindows) return null;
+    final realDocs = resolveWindowsDocumentsDirectory();
+    if (realDocs == null || realDocs.isEmpty) return null;
+    return '$realDocs\\CELESTIAL Mail';
+  }
+
+  static String? resolveWindowsDocumentsDirectory() {
+    if (!Platform.isWindows) return null;
+    try {
+      final shell32 = DynamicLibrary.open('shell32.dll');
+      final shGetFolderPath = shell32.lookupFunction<
+          Int32 Function(
+            IntPtr hwnd,
+            Int32 csidl,
+            IntPtr hToken,
+            Uint32 dwFlags,
+            Pointer<Utf16> pszPath,
+          ),
+          int Function(
+            int hwnd,
+            int csidl,
+            int hToken,
+            int dwFlags,
+            Pointer<Utf16> pszPath,
+          )>('SHGetFolderPathW');
+      final buf = calloc<Uint16>(260);
+      try {
+        final hr = shGetFolderPath(0, 0x0005, 0, 0, buf.cast<Utf16>());
+        if (hr == 0) {
+          final resolved = buf.cast<Utf16>().toDartString().trim();
+          if (resolved.isNotEmpty) return resolved;
+        }
+      } finally {
+        calloc.free(buf);
+      }
+    } catch (_) {}
+    final userProfile = Platform.environment['USERPROFILE'];
+    if (userProfile != null && userProfile.isNotEmpty) {
+      return '$userProfile\\Documents';
+    }
+    return null;
+  }
+
   String? get expectedStoragePath {
     if (_storageRoot != null) return _storageRoot;
     if (!Platform.isWindows) return null;
@@ -533,9 +620,7 @@ class NativeMailService {
       final value = pointer.readAsStringSync().trim();
       if (value.isNotEmpty) return value;
     }
-    final userProfile = Platform.environment['USERPROFILE'];
-    if (userProfile == null || userProfile.isEmpty) return null;
-    return '$userProfile\\Documents\\CELESTIAL Mail';
+    return _defaultDocumentsStoragePath(checkLegacyExisting: true);
   }
 
   String? get nativeEnginePath =>
@@ -613,10 +698,9 @@ class NativeMailService {
       final legacyPath = '$appData\\CelestialMail';
       if (Directory(legacyPath).existsSync()) return legacyPath;
     }
-    final userProfile = Platform.environment['USERPROFILE'];
-    if (userProfile != null && userProfile.isNotEmpty) {
-      final documentsPath = '$userProfile\\Documents\\CELESTIAL Mail';
-      if (Directory(documentsPath).existsSync()) return documentsPath;
+    final docsCandidate = _defaultDocumentsStoragePath(checkLegacyExisting: true);
+    if (docsCandidate != null && Directory(docsCandidate).existsSync()) {
+      return docsCandidate;
     }
     return null;
   }
@@ -878,16 +962,6 @@ class NativeMailService {
           .lookupFunction<_CelestialDeleteEventC, _CelestialDeleteEventDart>(
             'celestial_delete_event',
           );
-      _setOAuthClientSecretFn = _lib!
-          .lookupFunction<
-            _CelestialSetOAuthClientSecretC,
-            _CelestialSetOAuthClientSecretDart
-          >('celestial_set_oauth_client_secret');
-      _getOAuthClientSecretFn = _lib!
-          .lookupFunction<
-            _CelestialGetOAuthClientSecretC,
-            _CelestialGetOAuthClientSecretDart
-          >('celestial_get_oauth_client_secret');
       _getSyncProgressFn = _lib!
           .lookupFunction<_CelestialGetAccountsC, _CelestialGetAccountsDart>(
             'celestial_get_sync_progress',
@@ -1370,7 +1444,15 @@ class NativeMailService {
         }
         storagePath = configuredPath;
       } else {
-        storagePath = '$userProfile\\Documents\\CELESTIAL Mail';
+        final resolvedDefault = _defaultDocumentsStoragePath(
+          checkLegacyExisting: true,
+        );
+        if (resolvedDefault == null || resolvedDefault.isEmpty) {
+          throw StateError(
+            'Unable to resolve a Windows Documents folder for local storage.',
+          );
+        }
+        storagePath = resolvedDefault;
       }
     } else {
       storagePath = Directory.current.path;
@@ -1463,12 +1545,29 @@ class NativeMailService {
     if (root == null) {
       throw StateError('The mail engine storage location is not initialized.');
     }
-    final dbPath =
-        '$root${Platform.pathSeparator}Data${Platform.pathSeparator}celestial_mail.db';
     var databaseBytes = 0;
-    for (final suffix in ['', '-wal', '-shm']) {
-      final file = File('$dbPath$suffix');
+    final pointerFile = File(
+      '$root${Platform.pathSeparator}Data${Platform.pathSeparator}.cst_active_path',
+    );
+    var cstPath =
+        '$root${Platform.pathSeparator}Data${Platform.pathSeparator}celestial_mail.cst';
+    if (await pointerFile.exists()) {
+      final pointed = (await pointerFile.readAsString()).trim();
+      if (pointed.isNotEmpty && pointed.toLowerCase().endsWith('.cst')) {
+        cstPath = pointed;
+      }
+    }
+    for (final path in [cstPath, '$cstPath.bak']) {
+      final file = File(path);
       if (await file.exists()) databaseBytes += await file.length();
+    }
+    if (databaseBytes == 0) {
+      final dbPath =
+          '$root${Platform.pathSeparator}Data${Platform.pathSeparator}celestial_mail.db';
+      for (final suffix in ['', '-wal', '-shm']) {
+        final file = File('$dbPath$suffix');
+        if (await file.exists()) databaseBytes += await file.length();
+      }
     }
     final attachmentsDirectory = Directory(
       '$root${Platform.pathSeparator}Attachments',
@@ -1561,71 +1660,6 @@ class NativeMailService {
     return result['data']?.toString() ?? path;
   }
 
-  Future<Map<String, dynamic>> exportCmaArchive() async {
-    final root = _storageRoot;
-    final dllPath = _resolvedDllPath;
-    if (root == null || dllPath == null) {
-      throw StateError('The mail engine storage location is not initialized.');
-    }
-    final stamp = DateTime.now().toIso8601String().replaceAll(':', '-');
-    final archivePath =
-        '$root${Platform.pathSeparator}Exports${Platform.pathSeparator}celestial_mail_$stamp.cma';
-    final result = await _runNativeOffThread(
-      dllPath,
-      'celestial_export_cma_archive',
-      archivePath,
-    );
-    if (result['success'] != true) {
-      throw StateError(
-        result['error']?.toString() ?? 'Native archive export failed.',
-      );
-    }
-    final summary = Map<String, dynamic>.from(
-      result['data'] as Map? ?? const <String, dynamic>{},
-    );
-    return {'path': archivePath, ...summary};
-  }
-
-  Future<Map<String, dynamic>> validateCmaArchive(String archivePath) async {
-    final dllPath = _resolvedDllPath;
-    if (dllPath == null) {
-      throw StateError('The mail engine is not initialized.');
-    }
-    final result = await _runNativeOffThread(
-      dllPath,
-      'celestial_validate_cma_archive',
-      archivePath,
-    );
-    if (result['success'] != true) {
-      throw StateError(
-        result['error']?.toString() ?? 'Native archive validation failed.',
-      );
-    }
-    return Map<String, dynamic>.from(
-      result['data'] as Map? ?? const <String, dynamic>{},
-    );
-  }
-
-  Future<Map<String, dynamic>> importCmaArchive(String archivePath) async {
-    final dllPath = _resolvedDllPath;
-    if (dllPath == null) {
-      throw StateError('The mail engine is not initialized.');
-    }
-    final result = await _runNativeOffThread(
-      dllPath,
-      'celestial_import_cma_archive',
-      archivePath,
-    );
-    if (result['success'] != true) {
-      throw StateError(
-        result['error']?.toString() ?? 'Native archive import failed.',
-      );
-    }
-    return Map<String, dynamic>.from(
-      result['data'] as Map? ?? const <String, dynamic>{},
-    );
-  }
-
   Future<String> restoreDatabase(String sourcePath) async {
     if (!_isInitialized || _resolvedDllPath == null) {
       throw StateError(
@@ -1652,7 +1686,11 @@ class NativeMailService {
         'Opening the storage folder is only supported on Windows.',
       );
     }
-    await Process.start('explorer.exe', [root], runInShell: false);
+    final dir = Directory(root);
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    await Process.start('explorer.exe', [dir.absolute.path], runInShell: false);
   }
 
   /// Removes all connected accounts and their stored credentials, closes the
@@ -1773,6 +1811,302 @@ class NativeMailService {
     }
   }
 
+  Future<Map<String, dynamic>> discoverAccountConfig({
+    required String email,
+    String preferredProtocol = 'imap',
+  }) async {
+    if (!_isInitialized) await init();
+    final dllPath = _resolvedDllPath!;
+    final response = await _runNativeOffThread(
+      dllPath,
+      'celestial_discover_account_config',
+      jsonEncode({
+        'email': email.trim(),
+        'preferred_protocol': preferredProtocol,
+      }),
+    );
+    if (response['success'] != true) {
+      throw Exception(response['error'] ?? 'Server discovery failed');
+    }
+    return Map<String, dynamic>.from(response['data'] as Map);
+  }
+
+  Future<Map<String, dynamic>> validateAccountConfig(
+    Map<String, dynamic> payload,
+  ) async {
+    if (!_isInitialized) await init();
+    final dllPath = _resolvedDllPath!;
+    final response = await _runNativeOffThread(
+      dllPath,
+      'celestial_validate_account_config',
+      jsonEncode(payload),
+    );
+    if (response['success'] != true) {
+      throw Exception(response['error'] ?? 'Connection validation failed');
+    }
+    return Map<String, dynamic>.from(response['data'] as Map);
+  }
+
+  Future<EmailAccount> createAccountV2(Map<String, dynamic> payload) async {
+    if (!_isInitialized) await init();
+    final dllPath = _resolvedDllPath!;
+    final response = await _runNativeOffThread(
+      dllPath,
+      'celestial_create_account_v2',
+      jsonEncode(payload),
+    );
+    if (response['success'] != true) {
+      throw Exception(response['error'] ?? 'Failed to create account');
+    }
+    final map = Map<String, dynamic>.from(response['data'] as Map);
+    final account = _mapAccountRecord(map);
+    final folders = await getFolders(account.id);
+    return account.copyWith(folders: folders);
+  }
+
+  Future<EmailAccount> updateAccountV2(Map<String, dynamic> payload) async {
+    if (!_isInitialized) await init();
+    final dllPath = _resolvedDllPath!;
+    final response = await _runNativeOffThread(
+      dllPath,
+      'celestial_update_account_v2',
+      jsonEncode(payload),
+    );
+    if (response['success'] != true) {
+      throw Exception(response['error'] ?? 'Failed to update account');
+    }
+    return _mapAccountRecord(
+      Map<String, dynamic>.from(response['data'] as Map),
+    );
+  }
+
+  Future<Map<String, dynamic>> recoverCstStore([String path = '']) async {
+    final res = await _callOneStringArg(
+      'celestial_recover_cst_store',
+      path,
+      'Failed to recover .cst store from backup',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<List<String>> listCstBackups() async {
+    final res = await _callZeroArg(
+      'celestial_list_cst_backups',
+      'Failed to list .cst backups',
+    );
+    return (res as List<dynamic>).map((e) => e.toString()).toList();
+  }
+
+  Future<Map<String, dynamic>> inspectStorageLayout() async {
+    if (!_isInitialized) await init();
+    final dllPath = _resolvedDllPath!;
+    final response = await _runZeroArgOffThread(
+      dllPath,
+      'celestial_inspect_storage_layout',
+    );
+    if (response['success'] != true) {
+      throw Exception(response['error'] ?? 'Failed to inspect storage layout');
+    }
+    return Map<String, dynamic>.from(response['data'] as Map);
+  }
+
+  Future<void> flushCst() async {
+    if (!_isInitialized) return;
+    try {
+      await _callZeroArg('celestial_flush_cst', 'Failed to flush .cst store');
+    } catch (_) {}
+  }
+
+  Future<int> cleanupTempFiles() async {
+    if (!_isInitialized) await init();
+    final res = await _callZeroArg(
+      'celestial_cleanup_temp_files',
+      'Failed to clean temporary files',
+    );
+    return ((res as Map?)?['removed_files'] as num?)?.toInt() ?? 0;
+  }
+
+  Future<Map<String, dynamic>> migrateStorageLayout({
+    bool dryRun = true,
+  }) async {
+    if (!_isInitialized) await init();
+    final dllPath = _resolvedDllPath!;
+    final response = await _runNativeOffThread(
+      dllPath,
+      'celestial_migrate_storage_layout',
+      jsonEncode({'dry_run': dryRun}),
+    );
+    if (response['success'] != true) {
+      throw Exception(response['error'] ?? 'Storage layout migration failed');
+    }
+    return Map<String, dynamic>.from(response['data'] as Map);
+  }
+
+  Future<Map<String, dynamic>> getSyncPerformanceConfig([
+    String accountId = '',
+  ]) async {
+    final res = await _callOneStringArg(
+      'celestial_get_sync_performance_config',
+      accountId,
+      'Failed to load sync performance settings',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<Map<String, dynamic>> setSyncPerformanceConfig({
+    String? accountId,
+    Map<String, dynamic>? config,
+  }) async {
+    if (!_isInitialized) await init();
+    final dllPath = _resolvedDllPath!;
+    final response = await _runNativeOffThread(
+      dllPath,
+      'celestial_set_sync_performance_config',
+      jsonEncode({'account_id': accountId, 'config': config}),
+    );
+    if (response['success'] != true) {
+      throw Exception(
+        response['error'] ?? 'Failed to save sync performance settings',
+      );
+    }
+    return Map<String, dynamic>.from(response['data'] as Map);
+  }
+
+  Future<Map<String, dynamic>> getCleanupPolicy() async {
+    final res = await _callZeroArg(
+      'celestial_get_cleanup_policy',
+      'Failed to load cleanup policy',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<Map<String, dynamic>> setCleanupPolicy(
+    Map<String, dynamic> policy,
+  ) async {
+    if (!_isInitialized) await init();
+    final response = await _runNativeOffThread(
+      _resolvedDllPath!,
+      'celestial_set_cleanup_policy',
+      jsonEncode(policy),
+    );
+    if (response['success'] != true) {
+      throw Exception(response['error'] ?? 'Failed to save cleanup policy');
+    }
+    return Map<String, dynamic>.from(response['data'] as Map);
+  }
+
+  Future<Map<String, dynamic>> previewCleanupPolicy(
+    Map<String, dynamic> policy,
+  ) async {
+    if (!_isInitialized) await init();
+    final response = await _runNativeOffThread(
+      _resolvedDllPath!,
+      'celestial_preview_cleanup_policy',
+      jsonEncode(policy),
+    );
+    if (response['success'] != true) {
+      throw Exception(response['error'] ?? 'Failed to preview cleanup policy');
+    }
+    return Map<String, dynamic>.from(response['data'] as Map);
+  }
+
+  Future<Map<String, dynamic>> runCleanupPolicy(
+    Map<String, dynamic> policy,
+  ) async {
+    if (!_isInitialized) await init();
+    final response = await _runNativeOffThread(
+      _resolvedDllPath!,
+      'celestial_run_cleanup_policy',
+      jsonEncode(policy),
+    );
+    if (response['success'] != true) {
+      throw Exception(response['error'] ?? 'Email cleanup failed');
+    }
+    return Map<String, dynamic>.from(response['data'] as Map);
+  }
+
+  Future<DetailedConnectionTestResult> testConnectionDetailed({
+    required String email,
+    required String password,
+    String incomingProtocol = 'imap',
+    String authMode = 'password',
+    required String imapHost,
+    required int imapPort,
+    bool imapSsl = true,
+    required String smtpHost,
+    required int smtpPort,
+    bool smtpSsl = true,
+  }) async {
+    if (!_isInitialized) await init();
+
+    final payload = jsonEncode({
+      'email': email.trim(),
+      'password': password,
+      'incoming_protocol': incomingProtocol,
+      'auth_mode': authMode,
+      'imap_host': imapHost.trim(),
+      'imap_port': imapPort,
+      'imap_ssl': imapSsl,
+      'smtp_host': smtpHost.trim(),
+      'smtp_port': smtpPort,
+      'smtp_ssl': smtpSsl,
+    });
+
+    final dllPath = _resolvedDllPath!;
+    final response = await _runNativeOffThread(
+      dllPath,
+      'celestial_test_connection_detailed',
+      payload,
+    );
+
+    if (response['success'] != true) {
+      throw Exception(response['error'] ?? 'Connection test failed');
+    }
+    return DetailedConnectionTestResult.fromJson(
+      Map<String, dynamic>.from(response['data'] as Map),
+    );
+  }
+
+  Future<DetailedConnectionTestResult> testSavedAccountDetailed({
+    required String accountId,
+    String? imapHost,
+    int? imapPort,
+    bool? imapSsl,
+    String? smtpHost,
+    int? smtpPort,
+    bool? smtpSsl,
+  }) async {
+    if (!_isInitialized) await init();
+
+    final payload = jsonEncode({
+      'account_id': accountId,
+      if (imapHost != null && imapHost.trim().isNotEmpty)
+        'imap_host': imapHost.trim(),
+      'imap_port': ?imapPort,
+      'imap_ssl': ?imapSsl,
+      if (smtpHost != null && smtpHost.trim().isNotEmpty)
+        'smtp_host': smtpHost.trim(),
+      'smtp_port': ?smtpPort,
+      'smtp_ssl': ?smtpSsl,
+    });
+
+    final dllPath = _resolvedDllPath!;
+    final response = await _runNativeOffThread(
+      dllPath,
+      'celestial_test_saved_account_detailed',
+      payload,
+    );
+
+    if (response['success'] != true) {
+      throw Exception(
+        response['error'] ?? 'Saved credential connection test failed',
+      );
+    }
+    return DetailedConnectionTestResult.fromJson(
+      Map<String, dynamic>.from(response['data'] as Map),
+    );
+  }
+
   Future<String> testConnection({
     required String email,
     required String password,
@@ -1850,34 +2184,6 @@ class NativeMailService {
     }
     return response['data'] as String? ??
         'Saved credentials verified successfully!';
-  }
-
-  Future<void> setOAuthClientSecret(String key, String secret) async {
-    if (!_isInitialized) await init();
-    final kPtr = key.toNativeUtf8();
-    final sPtr = secret.toNativeUtf8();
-    try {
-      final resPtr = _setOAuthClientSecretFn(kPtr, sPtr);
-      _parseAndValidate(resPtr, 'Failed to store OAuth client secret');
-    } finally {
-      malloc.free(kPtr);
-      malloc.free(sPtr);
-    }
-  }
-
-  Future<String?> getOAuthClientSecret(String key) async {
-    if (!_isInitialized) await init();
-    final kPtr = key.toNativeUtf8();
-    try {
-      final resPtr = _getOAuthClientSecretFn(kPtr);
-      final response = _parseAndValidate(
-        resPtr,
-        'Failed to read OAuth client secret',
-      );
-      return response['data'] as String?;
-    } finally {
-      malloc.free(kPtr);
-    }
   }
 
   Future<AccountSyncResult> syncAccount(String accountId) async {
@@ -2010,6 +2316,10 @@ class NativeMailService {
     required String bodyText,
     String? bodyHtml,
     List<EmailAttachment> attachments = const [],
+    String? replyTo,
+    DateTime? scheduledAt,
+    String? identityName,
+    String? identityEmail,
   }) async {
     if (!_isInitialized) await init();
 
@@ -2033,6 +2343,12 @@ class NativeMailService {
       'body_text': bodyText,
       'body_html': bodyHtml,
       'attachments': attPayload,
+      if (replyTo != null && replyTo.trim().isNotEmpty) 'reply_to': replyTo.trim(),
+      if (scheduledAt != null) 'scheduled_at': scheduledAt.millisecondsSinceEpoch,
+      if (identityName != null && identityName.trim().isNotEmpty)
+        'identity_name': identityName.trim(),
+      if (identityEmail != null && identityEmail.trim().isNotEmpty)
+        'identity_email': identityEmail.trim(),
     });
 
     final dllPath = _resolvedDllPath!;
@@ -2137,6 +2453,42 @@ class NativeMailService {
     final response = _parseAndValidate(resPtr, 'Failed to load mailbox counts');
 
     return MailboxCounts.fromJson(response['data'] as Map<String, dynamic>);
+  }
+
+  Future<List<EmailMessage>> getMessagesSummary(
+    String folderId, {
+    int limit = 200,
+    int offset = 0,
+  }) async {
+    if (!_isInitialized) await init();
+
+    final dllPath = _resolvedDllPath!;
+    final response = await _runGetMessagesOffThread(
+      dllPath,
+      folderId,
+      limit,
+      offset,
+      symbolName: 'celestial_get_messages_summary',
+    );
+    if (response['success'] != true) {
+      throw Exception(response['error'] ?? 'Failed to load message summaries');
+    }
+
+    final list = response['data'] as List<dynamic>? ?? [];
+    return list
+        .map((item) => _mapMessageRecord(item as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<EmailMessage?> getMessageDetail(String messageId) async {
+    if (!_isInitialized) await init();
+    final res = await _callOneStringArg(
+      'celestial_get_message_detail',
+      messageId,
+      'Failed to load message details',
+    );
+    if (res == null) return null;
+    return _mapMessageRecord(Map<String, dynamic>.from(res as Map));
   }
 
   Future<List<EmailMessage>> getMessages(
@@ -2970,6 +3322,530 @@ class NativeMailService {
     return response['data'] as String;
   }
 
+  Future<dynamic> _callZeroArg(String symbolName, String fallbackError) async {
+    if (!_isInitialized) await init();
+    final lib = _lib;
+    if (lib == null) throw StateError('Native mail engine DLL is not loaded.');
+    final fn = lib.lookupFunction<_CelestialGetAccountsC, _CelestialGetAccountsDart>(
+      symbolName,
+    );
+    final resPtr = fn();
+    final response = _parseAndValidate(resPtr, fallbackError);
+    return response['data'];
+  }
+
+  Future<dynamic> _callOneStringArg(
+    String symbolName,
+    String arg,
+    String fallbackError,
+  ) async {
+    if (!_isInitialized) await init();
+    final lib = _lib;
+    if (lib == null) throw StateError('Native mail engine DLL is not loaded.');
+    final fn = lib.lookupFunction<_CelestialSyncAccountC, _CelestialSyncAccountDart>(
+      symbolName,
+    );
+    final ptr = arg.toNativeUtf8();
+    try {
+      final resPtr = fn(ptr);
+      final response = _parseAndValidate(resPtr, fallbackError);
+      return response['data'];
+    } finally {
+      malloc.free(ptr);
+    }
+  }
+
+  Future<dynamic> _callStringIntArg(
+    String symbolName,
+    String arg,
+    int flag,
+    String fallbackError,
+  ) async {
+    if (!_isInitialized) await init();
+    final lib = _lib;
+    if (lib == null) throw StateError('Native mail engine DLL is not loaded.');
+    final fn = lib.lookupFunction<_CelestialMarkReadC, _CelestialMarkReadDart>(
+      symbolName,
+    );
+    final ptr = arg.toNativeUtf8();
+    try {
+      final resPtr = fn(ptr, flag);
+      final response = _parseAndValidate(resPtr, fallbackError);
+      return response['data'];
+    } finally {
+      malloc.free(ptr);
+    }
+  }
+
+  Future<dynamic> _callTwoStringsArg(
+    String symbolName,
+    String arg1,
+    String arg2,
+    String fallbackError,
+  ) async {
+    if (!_isInitialized) await init();
+    final lib = _lib;
+    if (lib == null) throw StateError('Native mail engine DLL is not loaded.');
+    final fn = lib.lookupFunction<_CelestialMoveMessageC, _CelestialMoveMessageDart>(
+      symbolName,
+    );
+    final ptr1 = arg1.toNativeUtf8();
+    final ptr2 = arg2.toNativeUtf8();
+    try {
+      final resPtr = fn(ptr1, ptr2);
+      final response = _parseAndValidate(resPtr, fallbackError);
+      return response['data'];
+    } finally {
+      malloc.free(ptr1);
+      malloc.free(ptr2);
+    }
+  }
+
+  Future<Map<String, dynamic>> exportCstStore(String destinationPath) async {
+    final res = await _callOneStringArg(
+      'celestial_export_cst_store',
+      destinationPath,
+      'Failed to export .cst store',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<Map<String, dynamic>> validateCstStore(String path) async {
+    final res = await _callOneStringArg(
+      'celestial_validate_cst_store',
+      path,
+      'Failed to validate .cst store',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<Map<String, dynamic>> restoreCstStore(String path) async {
+    final res = await _callOneStringArg(
+      'celestial_restore_cst_store',
+      path,
+      'Failed to restore .cst store',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<Map<String, dynamic>> migrateToCst([String destinationPath = '']) async {
+    final res = await _callOneStringArg(
+      'celestial_migrate_to_cst',
+      destinationPath,
+      'Failed to migrate storage to .cst',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<Map<String, dynamic>> getStorageInfo() async {
+    final res = await _callZeroArg(
+      'celestial_get_storage_info',
+      'Failed to load CST storage information',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<Map<String, dynamic>> createCstStore(String path) async {
+    final res = await _callOneStringArg(
+      'celestial_create_cst_store',
+      path,
+      'Failed to create .cst storage container',
+    );
+    final info = Map<String, dynamic>.from(res as Map);
+    final dir = info['storage_dir']?.toString();
+    if (dir != null && dir.isNotEmpty) {
+      _storageRoot = dir;
+    }
+    return info;
+  }
+
+  Future<Map<String, dynamic>> openCstStore(String path) async {
+    final res = await _callOneStringArg(
+      'celestial_open_cst_store',
+      path,
+      'Failed to open .cst storage container',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<Map<String, dynamic>> backupCstStore([String destinationPath = '']) async {
+    final res = await _callOneStringArg(
+      'celestial_backup_cst_store',
+      destinationPath,
+      'Failed to create .cst backup',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<Map<String, dynamic>> readCstAttachment(String attachmentId) async {
+    final res = await _callOneStringArg(
+      'celestial_read_cst_attachment',
+      attachmentId,
+      'Failed to read attachment from .cst store',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<Map<String, dynamic>> getStorageDiagnostics() async {
+    final res = await _callZeroArg(
+      'celestial_get_storage_diagnostics',
+      'Failed to get storage diagnostics',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<Map<String, dynamic>> cleanupOrphanedFiles() async {
+    final res = await _callZeroArg(
+      'celestial_cleanup_orphaned_files',
+      'Failed to cleanup orphaned files',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<void> setMessagePinned(String messageId, bool isPinned) async {
+    await _callStringIntArg(
+      'celestial_set_pinned',
+      messageId,
+      isPinned ? 1 : 0,
+      'Failed to update pinned state',
+    );
+  }
+
+  Future<void> setMessageSnoozed(String messageId, DateTime? until) async {
+    if (!_isInitialized) await init();
+    final lib = _lib;
+    if (lib == null) throw StateError('Native mail engine DLL is not loaded.');
+    final fn = lib.lookupFunction<
+      Pointer<Utf8> Function(Pointer<Utf8>, Int64),
+      Pointer<Utf8> Function(Pointer<Utf8>, int)
+    >('celestial_set_snoozed');
+    final ptr = messageId.toNativeUtf8();
+    try {
+      final resPtr = fn(ptr, until?.millisecondsSinceEpoch ?? 0);
+      _parseAndValidate(resPtr, 'Failed to update snooze');
+    } finally {
+      malloc.free(ptr);
+    }
+  }
+
+  Future<void> setMessageCategory(String messageId, String category) async {
+    await _callTwoStringsArg(
+      'celestial_set_category',
+      messageId,
+      category,
+      'Failed to update category',
+    );
+  }
+
+  Future<Map<String, dynamic>> analyzeMessageSecurity(String messageId) async {
+    final res = await _callOneStringArg(
+      'celestial_analyze_message_security',
+      messageId,
+      'Failed to analyze message security',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<Map<String, dynamic>> getMessageHeaders(String messageId) async {
+    final res = await _callOneStringArg(
+      'celestial_get_message_headers',
+      messageId,
+      'Failed to fetch message headers',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<Map<String, dynamic>> getEncryptionStatus() async {
+    final res = await _callZeroArg(
+      'celestial_get_encryption_status',
+      'Failed to load encryption status',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<List<Map<String, dynamic>>> getAccountIdentities(String accountId) async {
+    final res = await _callOneStringArg(
+      'celestial_get_account_identities',
+      accountId,
+      'Failed to get sending identities',
+    );
+    return (res as List<dynamic>)
+        .map((e) => Map<String, dynamic>.from(e as Map))
+        .toList();
+  }
+
+  Future<Map<String, dynamic>> saveAccountIdentity(Map<String, dynamic> identity) async {
+    final res = await _callOneStringArg(
+      'celestial_save_account_identity',
+      jsonEncode(identity),
+      'Failed to save sending identity',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<void> deleteAccountIdentity(String id) async {
+    await _callOneStringArg(
+      'celestial_delete_account_identity',
+      id,
+      'Failed to delete sending identity',
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getSavedSearches() async {
+    final res = await _callZeroArg(
+      'celestial_get_saved_searches',
+      'Failed to load saved searches',
+    );
+    return (res as List<dynamic>)
+        .map((e) => Map<String, dynamic>.from(e as Map))
+        .toList();
+  }
+
+  Future<Map<String, dynamic>> saveSavedSearch(Map<String, dynamic> search) async {
+    final res = await _callOneStringArg(
+      'celestial_save_saved_search',
+      jsonEncode(search),
+      'Failed to save search',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<void> deleteSavedSearch(String id) async {
+    await _callOneStringArg(
+      'celestial_delete_saved_search',
+      id,
+      'Failed to delete saved search',
+    );
+  }
+
+  Future<Map<String, dynamic>> getSearchDiagnostics() async {
+    final res = await _callZeroArg(
+      'celestial_get_search_diagnostics',
+      'Failed to load search diagnostics',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<int> rebuildSearchIndex() async {
+    final res = await _callZeroArg(
+      'celestial_rebuild_search_index',
+      'Failed to rebuild search index',
+    );
+    return (res as num).toInt();
+  }
+
+  Future<Map<String, dynamic>> testRulePreview(Map<String, dynamic> ruleJson) async {
+    final res = await _callOneStringArg(
+      'celestial_test_rule_preview',
+      jsonEncode(ruleJson),
+      'Failed to preview rule',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<List<Map<String, dynamic>>> detectRuleConflicts() async {
+    final res = await _callZeroArg(
+      'celestial_detect_rule_conflicts',
+      'Failed to detect rule conflicts',
+    );
+    return (res as List<dynamic>)
+        .map((e) => Map<String, dynamic>.from(e as Map))
+        .toList();
+  }
+
+  Future<List<Map<String, dynamic>>> getRuleExecutionLogs({int limit = 100}) async {
+    if (!_isInitialized) await init();
+    final lib = _lib;
+    if (lib == null) throw StateError('Native mail engine DLL is not loaded.');
+    final fn = lib.lookupFunction<
+      Pointer<Utf8> Function(Uint32),
+      Pointer<Utf8> Function(int)
+    >('celestial_get_rule_execution_logs');
+    final resPtr = fn(limit);
+    final res = _parseAndValidate(resPtr, 'Failed to get rule logs')['data'];
+    return (res as List<dynamic>)
+        .map((e) => Map<String, dynamic>.from(e as Map))
+        .toList();
+  }
+
+  Future<String> exportRulesJson() async {
+    final res = await _callZeroArg(
+      'celestial_export_rules',
+      'Failed to export rules',
+    );
+    return const JsonEncoder.withIndent('  ').convert(res);
+  }
+
+  Future<int> importRulesJson(String jsonText) async {
+    final res = await _callOneStringArg(
+      'celestial_import_rules',
+      jsonText,
+      'Failed to import rules',
+    );
+    return (res as num).toInt();
+  }
+
+  Future<List<Map<String, dynamic>>> getWorkflows() async {
+    final res = await _callZeroArg('celestial_get_workflows', 'Failed to load workflows');
+    return (res as List<dynamic>)
+        .map((e) => Map<String, dynamic>.from(e as Map))
+        .toList();
+  }
+
+  Future<List<Map<String, dynamic>>> getWorkflowTemplates() async {
+    final res = await _callZeroArg(
+      'celestial_get_workflow_templates',
+      'Failed to load workflow templates',
+    );
+    return (res as List<dynamic>)
+        .map((e) => Map<String, dynamic>.from(e as Map))
+        .toList();
+  }
+
+  Future<Map<String, dynamic>> saveWorkflow(Map<String, dynamic> wf) async {
+    final res = await _callOneStringArg(
+      'celestial_save_workflow',
+      jsonEncode(wf),
+      'Failed to save workflow',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<void> deleteWorkflow(String id) async {
+    await _callOneStringArg('celestial_delete_workflow', id, 'Failed to delete workflow');
+  }
+
+  Future<Map<String, dynamic>> runWorkflow(String workflowId, String messageId) async {
+    final res = await _callOneStringArg(
+      'celestial_run_workflow',
+      jsonEncode({'workflow_id': workflowId, 'message_id': messageId}),
+      'Failed to run workflow',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<List<Map<String, dynamic>>> getWorkflowExecutions({int limit = 50}) async {
+    if (!_isInitialized) await init();
+    final lib = _lib;
+    if (lib == null) throw StateError('Native mail engine DLL is not loaded.');
+    final fn = lib.lookupFunction<
+      Pointer<Utf8> Function(Uint32),
+      Pointer<Utf8> Function(int)
+    >('celestial_get_workflow_executions');
+    final resPtr = fn(limit);
+    final res = _parseAndValidate(resPtr, 'Failed to get workflow executions')['data'];
+    return (res as List<dynamic>)
+        .map((e) => Map<String, dynamic>.from(e as Map))
+        .toList();
+  }
+
+  Future<Map<String, dynamic>> approveWorkflowExecution(String execId) async {
+    final res = await _callOneStringArg(
+      'celestial_approve_workflow_execution',
+      execId,
+      'Failed to approve workflow step',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<List<Map<String, dynamic>>> getEmailTemplates() async {
+    final res = await _callZeroArg(
+      'celestial_get_email_templates',
+      'Failed to load templates',
+    );
+    return (res as List<dynamic>)
+        .map((e) => Map<String, dynamic>.from(e as Map))
+        .toList();
+  }
+
+  Future<Map<String, dynamic>> saveEmailTemplate(Map<String, dynamic> tpl) async {
+    final res = await _callOneStringArg(
+      'celestial_save_email_template',
+      jsonEncode(tpl),
+      'Failed to save template',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<void> deleteEmailTemplate(String id) async {
+    await _callOneStringArg(
+      'celestial_delete_email_template',
+      id,
+      'Failed to delete template',
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getEmailSignatures() async {
+    final res = await _callZeroArg(
+      'celestial_get_email_signatures',
+      'Failed to load signatures',
+    );
+    return (res as List<dynamic>)
+        .map((e) => Map<String, dynamic>.from(e as Map))
+        .toList();
+  }
+
+  Future<Map<String, dynamic>> saveEmailSignature(Map<String, dynamic> sig) async {
+    final res = await _callOneStringArg(
+      'celestial_save_email_signature',
+      jsonEncode(sig),
+      'Failed to save signature',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<void> deleteEmailSignature(String id) async {
+    await _callOneStringArg(
+      'celestial_delete_email_signature',
+      id,
+      'Failed to delete signature',
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getContactGroups() async {
+    final res = await _callZeroArg(
+      'celestial_get_contact_groups',
+      'Failed to load contact groups',
+    );
+    return (res as List<dynamic>)
+        .map((e) => Map<String, dynamic>.from(e as Map))
+        .toList();
+  }
+
+  Future<Map<String, dynamic>> saveContactGroup(Map<String, dynamic> grp) async {
+    final res = await _callOneStringArg(
+      'celestial_save_contact_group',
+      jsonEncode(grp),
+      'Failed to save contact group',
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  Future<void> deleteContactGroup(String id) async {
+    await _callOneStringArg(
+      'celestial_delete_contact_group',
+      id,
+      'Failed to delete contact group',
+    );
+  }
+
+  Future<int> extractContactsFromMail() async {
+    final res = await _callZeroArg(
+      'celestial_extract_contacts_from_mail',
+      'Failed to extract contacts',
+    );
+    return (res as num).toInt();
+  }
+
+  Future<String> redactDiagnosticText(String text) async {
+    final res = await _callOneStringArg(
+      'celestial_redact_diagnostic_text',
+      text,
+      'Failed to redact diagnostics',
+    );
+    return res as String;
+  }
+
   Map<String, dynamic> _parseAndValidate(
     Pointer<Utf8> resPtr,
     String fallbackError,
@@ -3013,19 +3889,40 @@ class NativeMailService {
         (map['tag_ids'] as List<dynamic>?)?.map((e) => e.toString()).toList() ??
         [];
     final rawAtts = map['attachments'] as List<dynamic>? ?? [];
+    final inlineCidEntries = map['inline_cids'] as List<dynamic>? ?? [];
+    final Map<String, String> inlineCidsMap = {};
+    for (final entry in inlineCidEntries) {
+      if (entry is Map) {
+        final cid = entry['content_id']?.toString() ?? '';
+        final lp = entry['local_path']?.toString() ?? '';
+        if (cid.isNotEmpty && lp.isNotEmpty) {
+          inlineCidsMap[cid] = lp;
+        }
+      }
+    }
+
     final attachments = rawAtts.map((item) {
       final a = item as Map<String, dynamic>;
+      final fname = a['filename'] as String? ?? 'attachment';
+      final lp = a['local_path'] as String?;
+      final isCid = fname.startsWith('cid_');
+      if (isCid && lp != null && lp.isNotEmpty) {
+        inlineCidsMap.putIfAbsent(fname.substring(4), () => lp);
+      }
       return EmailAttachment(
         id: a['id'] as String? ?? '',
-        fileName: a['filename'] as String? ?? 'attachment',
+        fileName: fname,
         fileSizeBytes: a['size_bytes'] as int? ?? 0,
         mimeType: a['content_type'] as String? ?? 'application/octet-stream',
-        localPath: a['local_path'] as String?,
+        localPath: lp,
+        isInline: isCid,
+        isDownloaded: a['is_downloaded'] as bool? ?? (lp != null && lp.isNotEmpty),
       );
     }).toList();
 
     final timestampMillis =
         map['timestamp'] as int? ?? DateTime.now().millisecondsSinceEpoch;
+    final snoozedMs = map['snoozed_until'] as int?;
 
     return EmailMessage(
       id: map['id'] as String,
@@ -3049,6 +3946,16 @@ class NativeMailService {
           (map['body_html'] as String?)?.contains('http') ?? false,
       tagIds: tagIds,
       attachments: attachments,
+      category: map['category'] as String? ?? 'primary',
+      categoryOverridden: map['category_overridden'] as bool? ?? false,
+      isPinned: map['is_pinned'] as bool? ?? false,
+      snoozedUntil: snoozedMs != null && snoozedMs > 0
+          ? DateTime.fromMillisecondsSinceEpoch(snoozedMs)
+          : null,
+      threadId: map['thread_id'] as String?,
+      listId: map['list_id'] as String?,
+      spamStatus: map['spam_status'] as String? ?? 'clean',
+      inlineCids: inlineCidsMap,
     );
   }
 
@@ -3094,12 +4001,18 @@ class NativeMailService {
       providerType: provType,
       authMode: authMode,
       incomingProtocol: proto,
+      incomingUsername: map['incoming_username'] as String? ?? (map['email'] as String? ?? ''),
+      incomingSecurity: map['incoming_security'] as String? ?? ((map['imap_ssl'] as bool? ?? true) ? 'ssl_tls' : 'starttls'),
       imapHost: map['imap_host'] as String? ?? '',
       imapPort: map['imap_port'] as int? ?? (proto == 'pop3' ? 995 : 993),
       imapSsl: map['imap_ssl'] as bool? ?? true,
       smtpHost: map['smtp_host'] as String? ?? '',
       smtpPort: map['smtp_port'] as int? ?? 465,
       smtpSsl: map['smtp_ssl'] as bool? ?? true,
+      smtpUsername: map['smtp_username'] as String? ?? (map['incoming_username'] as String? ?? (map['email'] as String? ?? '')),
+      smtpSecurity: map['smtp_security'] as String? ?? ((map['smtp_ssl'] as bool? ?? true) ? 'ssl_tls' : 'starttls'),
+      smtpAuthMode: map['smtp_auth_mode'] as String? ?? authModeStr,
+      leaveOnServer: map['leave_on_server'] as bool? ?? true,
       isActive: map['is_active'] as bool? ?? true,
       autoSyncEnabled: map['auto_sync_enabled'] as bool? ?? true,
       isDefault: false,

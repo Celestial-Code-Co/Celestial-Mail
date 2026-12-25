@@ -400,6 +400,68 @@ class SyncDiagnosticRecord {
   }
 }
 
+class ConnectionTestSideStatus {
+  final bool ok;
+  final String protocol;
+  final String host;
+  final int port;
+  final String security;
+  final String? errorKind;
+  final String? error;
+  final String summary;
+
+  const ConnectionTestSideStatus({
+    required this.ok,
+    required this.protocol,
+    required this.host,
+    required this.port,
+    required this.security,
+    this.errorKind,
+    this.error,
+    required this.summary,
+  });
+
+  factory ConnectionTestSideStatus.fromJson(Map<String, dynamic> map) {
+    return ConnectionTestSideStatus(
+      ok: map['ok'] as bool? ?? false,
+      protocol: map['protocol'] as String? ?? '',
+      host: map['host'] as String? ?? '',
+      port: (map['port'] as num?)?.toInt() ?? 0,
+      security: map['security'] as String? ?? '',
+      errorKind: map['error_kind'] as String?,
+      error: map['error'] as String?,
+      summary: map['summary'] as String? ?? '',
+    );
+  }
+}
+
+class DetailedConnectionTestResult {
+  final bool overallOk;
+  final String summary;
+  final ConnectionTestSideStatus incoming;
+  final ConnectionTestSideStatus outgoing;
+
+  const DetailedConnectionTestResult({
+    required this.overallOk,
+    required this.summary,
+    required this.incoming,
+    required this.outgoing,
+  });
+
+  factory DetailedConnectionTestResult.fromJson(Map<String, dynamic> map) {
+    return DetailedConnectionTestResult(
+      overallOk: map['overall_ok'] as bool? ?? false,
+      summary: map['summary'] as String? ?? '',
+      incoming: ConnectionTestSideStatus.fromJson(
+        Map<String, dynamic>.from(map['incoming'] as Map? ?? const {}),
+      ),
+      outgoing: ConnectionTestSideStatus.fromJson(
+        Map<String, dynamic>.from(map['outgoing'] as Map? ?? const {}),
+      ),
+    );
+  }
+}
+
 class MailboxCounts {
   final int unifiedInboxTotal;
   final int unifiedInboxUnread;

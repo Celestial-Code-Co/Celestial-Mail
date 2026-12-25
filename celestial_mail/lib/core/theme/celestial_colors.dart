@@ -36,67 +36,63 @@ class CelestialColors {
     Color(0xFF07191C),
   ];
 
-  // --- Dark Theme Colors (Exact PDF Page 2 Sampling) ---
-  static const Color darkPage = Color(0xFF000000);
-  static const Color darkSurface = Color(0xFF000000);
-  static const Color darkContent = Color(0xFF000000);
-  static const Color darkSoft = Color(0xFF080808);
-  static const Color darkLine = Color(0xFF202020);
-  static const Color darkBorder = Color(0xFF202020);
-  static const Color darkText = Color(0xFFFFFFFF);
-  static const Color darkTextSecondary = Color(0xFFA1A1AA);
-  static const Color darkMuted = Color(0xFF666666);
-  static const Color darkAccent = Color(0xFFA8B8FF); // Periwinkle pill button
-  static const Color darkAccentHover = Color(0xFFBCC9FF);
-  static const Color darkActionText = Color(0xFF000000);
-  static const Color darkTopEdge = Color(0x18202020);
-  static const Color darkGlassTint = Color(0xFF080808);
-  static const Color darkGlassContent = Color(0xFF080808);
-  static const Color darkSearch = Color(0xE51A2233);
-  static const Color darkSearchBorder = Color(0xFF5A6889);
-  static const Color darkSelectedNav = Color(0xFF101010);
-  static const Color darkSelectedCard = Color(0xFF080808);
-  static const Color darkHover = Color(0xFF101010);
-  static const Color darkBanner = Color(0xFF080808);
-  static const Color darkBannerBorder = Color(0xFF202020);
-  static const Color darkAttachment = Color(0xFF080808);
-  static const Color darkAttachmentBorder = Color(0xFF202020);
-  static const Color darkDanger = Color(0xFFEF4444);
-  static const Color darkStatusOnline = Color(0xFF22C55E); // Green online dot
-  static const Color darkStatusUnread = Color(
-    0xFF38BDF8,
-  ); // Bright cyan-blue unread dot
+  // --- Dark Theme Colors (Apple-inspired Neutral Graphite) ---
+  static const Color darkPage = Color(0xFF121316);
+  static const Color darkSurface = Color(0xFF18191D);
+  static const Color darkContent = Color(0xFF1D1E24);
+  static const Color darkSoft = Color(0xFF252730);
+  static const Color darkLine = Color(0xFF2E303A);
+  static const Color darkBorder = Color(0xFF2E303A);
+  static const Color darkText = Color(0xFFF3F4F6);
+  static const Color darkTextSecondary = Color(0xFFB4B9C4);
+  static const Color darkMuted = Color(0xFF858B99);
+  static const Color darkAccent = Color(0xFF0A84FF); // Restrained System Blue
+  static const Color darkAccentHover = Color(0xFF409CFF);
+  static const Color darkActionText = Color(0xFFFFFFFF);
+  static const Color darkTopEdge = Color(0x14FFFFFF);
+  static const Color darkGlassTint = Color(0xF018191D);
+  static const Color darkGlassContent = Color(0xF51D1E24);
+  static const Color darkSearch = Color(0xFF22242C);
+  static const Color darkSearchBorder = Color(0xFF343744);
+  static const Color darkSelectedNav = Color(0x240A84FF);
+  static const Color darkSelectedCard = Color(0xFF1B2738);
+  static const Color darkHover = Color(0xFF24262E);
+  static const Color darkBanner = Color(0xFF20242E);
+  static const Color darkBannerBorder = Color(0xFF31394B);
+  static const Color darkAttachment = Color(0xFF22242B);
+  static const Color darkAttachmentBorder = Color(0xFF323540);
+  static const Color darkDanger = Color(0xFFFF453A);
+  static const Color darkStatusOnline = Color(0xFF30D158);
+  static const Color darkStatusUnread = Color(0xFF0A84FF);
 
-  // --- Light Theme Colors (Exact PDF Page 3 Sampling) ---
-  static const Color lightPage = Color(0xFFF2F0EB); // Warm light canvas
-  static const Color lightSurface = Color(0xFFE9E6DF); // Sidebar surface
-  static const Color lightContent = Color(
-    0xFFF7F5F1,
-  ); // Warm porcelain content surface
-  static const Color lightSoft = Color(0xFFECEAE4);
-  static const Color lightLine = Color(0xFFD8D4CC);
-  static const Color lightBorder = Color(0xFFD8D4CC);
-  static const Color lightText = Color(0xFF0F172A); // Slate 900
-  static const Color lightTextSecondary = Color(0xFF475569); // Slate 600
-  static const Color lightMuted = Color(0xFF8B98AD); // Slate 400
-  static const Color lightAccent = Color(0xFF3F57A8); // Deep royal blue button
-  static const Color lightAccentHover = Color(0xFF32478D);
+  // --- Light Theme Colors (Apple-inspired Soft Neutral) ---
+  static const Color lightPage = Color(0xFFF6F7F9);
+  static const Color lightSurface = Color(0xFFF2F4F7);
+  static const Color lightContent = Color(0xFFFFFFFF);
+  static const Color lightSoft = Color(0xFFECEFF4);
+  static const Color lightLine = Color(0xFFE5E7EB);
+  static const Color lightBorder = Color(0xFFE4E7EC);
+  static const Color lightText = Color(0xFF14171A);
+  static const Color lightTextSecondary = Color(0xFF475467);
+  static const Color lightMuted = Color(0xFF667085);
+  static const Color lightAccent = Color(0xFF007AFF); // Restrained System Blue
+  static const Color lightAccentHover = Color(0xFF0062CC);
   static const Color lightActionText = Color(0xFFFFFFFF);
-  static const Color lightTopEdge = Color(0xA6FFFFFF);
-  static const Color lightGlassTint = Color(0xFFE9EDF6);
-  static const Color lightGlassContent = Color(0xFFFAF8F4);
-  static const Color lightSearch = Color(0xEDF3F5FB);
-  static const Color lightSearchBorder = Color(0xFFADB8CD);
-  static const Color lightSelectedNav = Color(0xFFDAE2FF); // Light periwinkle
-  static const Color lightSelectedCard = Color(0xFFDFE6F9);
-  static const Color lightHover = Color(0xFFF0F4FC);
-  static const Color lightBanner = Color(0xFFE6F2F4);
-  static const Color lightBannerBorder = Color(0xFFBFDDE3);
-  static const Color lightAttachment = Color(0xFFF2F4FB);
-  static const Color lightAttachmentBorder = Color(0xFFDDE3F2);
-  static const Color lightDanger = Color(0xFFDC2626);
-  static const Color lightStatusOnline = Color(0xFF16A34A);
-  static const Color lightStatusUnread = Color(0xFF2563EB);
+  static const Color lightTopEdge = Color(0xB3FFFFFF);
+  static const Color lightGlassTint = Color(0xF2F2F4F7);
+  static const Color lightGlassContent = Color(0xFAFFFFFF);
+  static const Color lightSearch = Color(0xFFFFFFFF);
+  static const Color lightSearchBorder = Color(0xFFD0D5DD);
+  static const Color lightSelectedNav = Color(0x1A007AFF);
+  static const Color lightSelectedCard = Color(0xFFEEF4FF);
+  static const Color lightHover = Color(0xFFF1F4F9);
+  static const Color lightBanner = Color(0xFFF5F8FF);
+  static const Color lightBannerBorder = Color(0xFFD8E6FE);
+  static const Color lightAttachment = Color(0xFFF8FAFC);
+  static const Color lightAttachmentBorder = Color(0xFFE4E7EC);
+  static const Color lightDanger = Color(0xFFFF3B30);
+  static const Color lightStatusOnline = Color(0xFF34C759);
+  static const Color lightStatusUnread = Color(0xFF007AFF);
 
   // --- Tag Palette ---
   static const Color tagWork = Color(0xFF3B82F6); // Blue

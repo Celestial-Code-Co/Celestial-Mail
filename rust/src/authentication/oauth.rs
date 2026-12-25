@@ -335,6 +335,115 @@ impl OAuthTokenManager {
             expires_at: Some(expires_at),
         })
     }
+
+    /// Revokes an OAuth refresh/access token at a provider revocation endpoint (e.g. Google).
+    pub async fn revoke_token(revoke_endpoint: &str, token: &str) -> Result<(), String> {
+        let trimmed_token = token.trim();
+        if trimmed_token.is_empty() {
+            return Err("OAuth token to revoke is empty".to_string());
+        }
+        let parsed = parse_http_url(revoke_endpoint)?;
+        let form_body = format!("token={}", url_encode(trimmed_token));
+        let request = format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/x-www-form-urlencoded\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            parsed.path_and_query,
+            parsed.host_header,
+            form_body.len(),
+            form_body
+        );
+
+        let addr = format!("{}:{}", parsed.host, parsed.port);
+        let tcp_stream = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            TcpStream::connect(&addr),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "Timed out connecting to OAuth revocation endpoint {}",
+                parsed.host
+            )
+        })?
+        .map_err(|e| {
+            format!(
+                "Failed to connect to OAuth revocation endpoint {}: {}",
+                parsed.host, e
+            )
+        })?;
+
+        let raw_response = if parsed.use_tls {
+            let tls = TlsConnector::builder()
+                .build()
+                .map_err(|e| format!("TLS builder error for OAuth revocation: {}", e))?;
+            let tokio_tls = TokioTlsConnector::from(tls);
+            let mut tls_stream = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                tokio_tls.connect(&parsed.host, tcp_stream),
+            )
+            .await
+            .map_err(|_| format!("TLS handshake timed out for {}", parsed.host))?
+            .map_err(|e| format!("TLS handshake failed for {}: {}", parsed.host, e))?;
+            tls_stream
+                .write_all(request.as_bytes())
+                .await
+                .map_err(|e| format!("Failed sending OAuth revocation request: {}", e))?;
+            tls_stream
+                .flush()
+                .await
+                .map_err(|e| format!("Failed flushing OAuth revocation request: {}", e))?;
+            let mut buf = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                tls_stream.read_to_end(&mut buf),
+            )
+            .await
+            .map_err(|_| "Timed out reading OAuth revocation response".to_string())?
+            .map_err(|e| format!("Failed reading OAuth revocation response: {}", e))?;
+            buf
+        } else {
+            let mut stream = tcp_stream;
+            stream
+                .write_all(request.as_bytes())
+                .await
+                .map_err(|e| format!("Failed sending OAuth revocation request: {}", e))?;
+            stream
+                .flush()
+                .await
+                .map_err(|e| format!("Failed flushing OAuth revocation request: {}", e))?;
+            let mut buf = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                stream.read_to_end(&mut buf),
+            )
+            .await
+            .map_err(|_| "Timed out reading OAuth revocation response".to_string())?
+            .map_err(|e| format!("Failed reading OAuth revocation response: {}", e))?;
+            buf
+        };
+
+        let response_str = String::from_utf8_lossy(&raw_response);
+        let (headers_raw, _) = response_str
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| "Malformed HTTP response from OAuth revocation endpoint".to_string())?;
+        let status_code = headers_raw
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        if (200..300).contains(&status_code) {
+            Ok(())
+        } else {
+            Err(format!(
+                "OAuth token revocation rejected by provider (HTTP {})",
+                status_code
+            ))
+        }
+    }
+
+    pub fn revocation_endpoint_for_bundle(_bundle: &OAuthTokenBundle) -> Option<&'static str> {
+        None
+    }
 }
 
 struct ParsedHttpUrl {

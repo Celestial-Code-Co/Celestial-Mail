@@ -6,21 +6,23 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use native_tls::TlsConnector;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf, ReadHalf, WriteHalf,
 };
 use tokio::net::TcpStream;
-use tokio_native_tls::TlsConnector as TokioTlsConnector;
 use tokio_native_tls::TlsStream;
 
+use crate::account_engine::tls::build_tls_connector;
 use crate::protocols::parse_mime_bytes_with_dir;
+use crate::protocols::validate_endpoint;
 use crate::storage::db::MailDatabase;
 use crate::storage::models::MessageRecord;
 use crate::synchronization::telemetry::{MeteredStream, SyncPhase, SyncTelemetryTracker};
 
 const POP3_BUF_CAPACITY: usize = 128 * 1024;
-const POP3_DB_BATCH_COUNT: usize = 25;
+const POP3_DEFAULT_DB_BATCH_COUNT: usize = 100;
+const POP3_DEFAULT_QUEUE_DEPTH: usize = 8;
 const POP3_DB_BATCH_TEXT_BYTES: usize = 4 * 1024 * 1024;
 const POP3_LARGE_MSG_FLUSH_BYTES: usize = 2 * 1024 * 1024;
 
@@ -28,8 +30,10 @@ pub struct Pop3SessionConfig {
     pub host: String,
     pub port: u16,
     pub ssl: bool,
+    pub starttls: bool,
     pub username: String,
     pub password: String,
+    pub use_oauth2: bool,
     pub leave_on_server: bool,
 }
 
@@ -48,6 +52,10 @@ pub struct Pop3SyncOptions {
     pub max_messages: u32,
     pub delete_after_download: bool,
     pub retry_failed: bool,
+    pub db_batch_count: usize,
+    pub queue_depth: usize,
+    pub retry_delay_ms: u64,
+    pub exponential_backoff: bool,
 }
 
 impl Default for Pop3SyncOptions {
@@ -56,7 +64,42 @@ impl Default for Pop3SyncOptions {
             max_messages: 0,
             delete_after_download: false,
             retry_failed: true,
+            db_batch_count: POP3_DEFAULT_DB_BATCH_COUNT,
+            queue_depth: POP3_DEFAULT_QUEUE_DEPTH,
+            retry_delay_ms: 500,
+            exponential_backoff: true,
         }
+    }
+}
+
+impl Pop3SyncOptions {
+    pub fn effective_db_batch_count(&self) -> usize {
+        if self.db_batch_count == 0 {
+            POP3_DEFAULT_DB_BATCH_COUNT
+        } else {
+            self.db_batch_count.clamp(25, 250)
+        }
+    }
+
+    pub fn effective_queue_depth(&self) -> usize {
+        if self.queue_depth == 0 {
+            POP3_DEFAULT_QUEUE_DEPTH
+        } else {
+            self.queue_depth.clamp(2, 16)
+        }
+    }
+
+    pub fn retry_delay(&self, attempt: u32) -> std::time::Duration {
+        let base = if self.retry_delay_ms == 0 {
+            250
+        } else {
+            self.retry_delay_ms.clamp(100, 60_000)
+        };
+        if !self.exponential_backoff {
+            return std::time::Duration::from_millis(base);
+        }
+        let mult = 1u64.checked_shl(attempt.min(6)).unwrap_or(64);
+        std::time::Duration::from_millis(base.saturating_mul(mult).min(60_000))
     }
 }
 
@@ -121,11 +164,22 @@ impl CelestialPop3Client {
         Ok(())
     }
 
-    /// Establishes connection, records TCP connect latency, validates greeting, and authenticates using USER/PASS
+    /// Establishes connection, records TCP connect latency, validates greeting, upgrades via STLS when requested, and authenticates.
     async fn connect_and_login(
         config: &Pop3SessionConfig,
         telemetry: Option<&SyncTelemetryTracker>,
     ) -> Result<(Pop3Reader, Pop3Writer), String> {
+        validate_endpoint(&config.host, config.port, "POP3")?;
+        let username = config.username.trim();
+        if username.is_empty() {
+            return Err("POP3 username is required".to_string());
+        }
+        if username.contains('\r') || username.contains('\n') {
+            return Err("POP3 username contains invalid line-break characters".to_string());
+        }
+        if config.password.contains('\r') || config.password.contains('\n') {
+            return Err("POP3 password contains invalid line-break characters".to_string());
+        }
         if let Some(t) = telemetry {
             t.set_phase(
                 SyncPhase::Connecting,
@@ -149,12 +203,8 @@ impl CelestialPop3Client {
             t.set_mail_latency_ms(latency_ms);
         }
 
-        let stream = if config.ssl {
-            let tls = TlsConnector::builder()
-                .build()
-                .map_err(|e| format!("TLS builder error: {}", e))?;
-            let tokio_tls = TokioTlsConnector::from(tls);
-
+        let (stream, greeting_already_read) = if config.ssl {
+            let tokio_tls = build_tls_connector()?;
             let tls_stream = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
                 tokio_tls.connect(&config.host, tcp_stream),
@@ -163,26 +213,78 @@ impl CelestialPop3Client {
             .map_err(|_| format!("POP3 TLS handshake timed out for {}", config.host))?
             .map_err(|e| format!("POP3 TLS handshake failed for {}: {}", config.host, e))?;
 
-            Pop3Stream::Tls(tls_stream)
+            (Pop3Stream::Tls(tls_stream), false)
+        } else if config.starttls {
+            // RFC 2595 POP3 STLS negotiation before sending credentials.
+            let mut plain_reader = BufReader::new(tcp_stream);
+            let mut greeting = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                plain_reader.read_line(&mut greeting),
+            )
+            .await
+            .map_err(|_| "Timed out waiting for POP3 greeting".to_string())?
+            .map_err(|e| format!("Failed to read POP3 greeting: {}", e))?;
+            if !greeting.starts_with("+OK") {
+                return Err(format!(
+                    "POP3 server rejected connection: {}",
+                    greeting.trim()
+                ));
+            }
+            let inner = plain_reader.get_mut();
+            inner
+                .write_all(b"STLS\r\n")
+                .await
+                .map_err(|e| format!("Failed sending POP3 STLS: {}", e))?;
+            inner
+                .flush()
+                .await
+                .map_err(|e| format!("Failed flushing POP3 STLS: {}", e))?;
+            let mut stls_resp = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                plain_reader.read_line(&mut stls_resp),
+            )
+            .await
+            .map_err(|_| "Timed out waiting for POP3 STLS response".to_string())?
+            .map_err(|e| format!("Failed reading POP3 STLS response: {}", e))?;
+            if !stls_resp.starts_with("+OK") {
+                return Err(format!(
+                    "POP3 server does not support STARTTLS (STLS rejected: {})",
+                    stls_resp.trim()
+                ));
+            }
+            let raw_tcp = plain_reader.into_inner();
+            let tokio_tls = build_tls_connector()?;
+            let tls_stream = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                tokio_tls.connect(&config.host, raw_tcp),
+            )
+            .await
+            .map_err(|_| format!("POP3 STLS TLS handshake timed out for {}", config.host))?
+            .map_err(|e| format!("POP3 STLS TLS handshake failed for {}: {}", config.host, e))?;
+            (Pop3Stream::Tls(tls_stream), true)
         } else {
-            Pop3Stream::Plain(tcp_stream)
+            (Pop3Stream::Plain(tcp_stream), false)
         };
 
         let metered = MeteredStream::new(stream, telemetry.cloned());
         let (read_half, mut write_half) = tokio::io::split(metered);
         let mut reader = BufReader::with_capacity(POP3_BUF_CAPACITY, read_half);
 
-        let mut greeting = String::new();
-        reader
-            .read_line(&mut greeting)
-            .await
-            .map_err(|e| format!("Failed to read POP3 greeting: {}", e))?;
+        if !greeting_already_read {
+            let mut greeting = String::new();
+            reader
+                .read_line(&mut greeting)
+                .await
+                .map_err(|e| format!("Failed to read POP3 greeting: {}", e))?;
 
-        if !greeting.starts_with("+OK") {
-            return Err(format!(
-                "POP3 server rejected connection: {}",
-                greeting.trim()
-            ));
+            if !greeting.starts_with("+OK") {
+                return Err(format!(
+                    "POP3 server rejected connection: {}",
+                    greeting.trim()
+                ));
+            }
         }
 
         if let Some(t) = telemetry {
@@ -192,7 +294,115 @@ impl CelestialPop3Client {
             );
         }
 
-        let user_cmd = format!("USER {}\r\n", config.username);
+        if config.use_oauth2 {
+            if config.password.trim().is_empty() {
+                return Err(format!(
+                    "POP3 XOAUTH2 access token is empty for {}",
+                    config.username
+                ));
+            }
+
+            // Query CAPA when available to verify SASL XOAUTH2 support without downgrading to USER/PASS.
+            if write_half.write_all(b"CAPA\r\n").await.is_ok() && write_half.flush().await.is_ok() {
+                let mut capa_header = String::new();
+                if reader.read_line(&mut capa_header).await.is_ok()
+                    && capa_header.starts_with("+OK")
+                {
+                    let mut sasl_line: Option<String> = None;
+                    let mut cap_line = String::new();
+                    loop {
+                        cap_line.clear();
+                        if reader.read_line(&mut cap_line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let trimmed = cap_line.trim_end_matches(&['\r', '\n'][..]);
+                        if trimmed == "." {
+                            break;
+                        }
+                        if trimmed.to_ascii_uppercase().starts_with("SASL") {
+                            sasl_line = Some(trimmed.to_string());
+                        }
+                    }
+                    if let Some(sasl) = sasl_line {
+                        if !sasl.to_ascii_uppercase().contains("XOAUTH2") {
+                            return Err(format!(
+                                "POP3 unsupported authentication mechanism: {} does not advertise XOAUTH2 ({})",
+                                config.host, sasl
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let sasl_payload = format!(
+                "user={}\x01auth=Bearer {}\x01\x01",
+                username, config.password
+            );
+            let b64 = BASE64.encode(sasl_payload.as_bytes());
+            let auth_cmd = format!("AUTH XOAUTH2 {}\r\n", b64);
+            write_half
+                .write_all(auth_cmd.as_bytes())
+                .await
+                .map_err(|e| format!("POP3 XOAUTH2 write error: {}", e))?;
+            write_half
+                .flush()
+                .await
+                .map_err(|e| format!("POP3 XOAUTH2 flush error: {}", e))?;
+
+            let mut auth_resp = String::new();
+            reader
+                .read_line(&mut auth_resp)
+                .await
+                .map_err(|e| format!("Failed reading POP3 XOAUTH2 response: {}", e))?;
+            let trimmed_resp = auth_resp.trim();
+
+            if trimmed_resp.starts_with("+OK") {
+                return Ok((reader, write_half));
+            }
+
+            if trimmed_resp.starts_with('+') {
+                // Server sent a SASL challenge (either waiting for payload or base64 JSON error).
+                let _ = write_half.write_all(b"\r\n").await;
+                let _ = write_half.flush().await;
+                let mut final_resp = String::new();
+                let _ = reader.read_line(&mut final_resp).await;
+                let detail = crate::security::redact_secret_and_sensitive_text(
+                    if final_resp.trim().is_empty() {
+                        trimmed_resp
+                    } else {
+                        final_resp.trim()
+                    },
+                    &[&config.password],
+                );
+                return Err(format!(
+                    "POP3 XOAUTH2 authentication rejected for {}: {}",
+                    username, detail
+                ));
+            }
+
+            let safe_resp = crate::security::redact_secret_and_sensitive_text(
+                trimmed_resp,
+                &[&config.password],
+            );
+            let lower_resp = trimmed_resp.to_ascii_lowercase();
+            if lower_resp.contains("unsupported")
+                || lower_resp.contains("unknown")
+                || lower_resp.contains("unrecognized")
+                || lower_resp.contains("not implemented")
+                || lower_resp.contains("mechanism")
+            {
+                return Err(format!(
+                    "POP3 unsupported authentication mechanism for {}: {}",
+                    config.host, safe_resp
+                ));
+            }
+            return Err(format!(
+                "POP3 XOAUTH2 authentication failed for {}: {}",
+                username, safe_resp
+            ));
+        }
+
+        let user_cmd = format!("USER {}\r\n", username);
         write_half
             .write_all(user_cmd.as_bytes())
             .await
@@ -205,10 +415,13 @@ impl CelestialPop3Client {
             .await
             .map_err(|e| e.to_string())?;
         if !user_resp.starts_with("+OK") {
+            let safe_resp = crate::security::redact_secret_and_sensitive_text(
+                user_resp.trim(),
+                &[&config.password],
+            );
             return Err(format!(
                 "POP3 username rejected for {}: {}",
-                config.username,
-                user_resp.trim()
+                username, safe_resp
             ));
         }
 
@@ -225,10 +438,13 @@ impl CelestialPop3Client {
             .await
             .map_err(|e| e.to_string())?;
         if !pass_resp.starts_with("+OK") {
+            let safe_resp = crate::security::redact_secret_and_sensitive_text(
+                pass_resp.trim(),
+                &[&config.password],
+            );
             return Err(format!(
                 "POP3 password rejected for {}: {}",
-                config.username,
-                pass_resp.trim()
+                username, safe_resp
             ));
         }
 
@@ -559,8 +775,10 @@ impl CelestialPop3Client {
             );
         }
 
-        // Bounded channel keeps at most 4 raw message buffers in flight, bounding RAM even on huge mailboxes.
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<(u32, String, Vec<u8>)>(4);
+        let db_batch_count = options.effective_db_batch_count();
+        let queue_depth = options.effective_queue_depth();
+        // Bounded channel overlaps socket RETR with MIME parse + DB batch writes while bounding RAM.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(u32, String, Vec<u8>)>(queue_depth);
         let acc_id_owned = account_id.to_string();
         let fld_id_owned = folder_id.to_string();
         let db_worker = db.clone();
@@ -568,8 +786,9 @@ impl CelestialPop3Client {
 
         let worker_handle =
             tokio::task::spawn_blocking(move || -> Result<(u32, u32, Vec<u32>), String> {
-                let mut batch: Vec<MessageRecord> = Vec::with_capacity(POP3_DB_BATCH_COUNT);
-                let mut batch_msg_nums: Vec<u32> = Vec::with_capacity(POP3_DB_BATCH_COUNT);
+                let mut batch: Vec<MessageRecord> = Vec::with_capacity(db_batch_count);
+                let mut batch_cids: Vec<(String, String)> = Vec::new();
+                let mut batch_msg_nums: Vec<u32> = Vec::with_capacity(db_batch_count);
                 let mut saved_msg_nums: Vec<u32> = Vec::new();
                 let mut batch_text_bytes: usize = 0;
                 let mut total_inserted: u32 = 0;
@@ -581,6 +800,7 @@ impl CelestialPop3Client {
 
                     let parsed =
                         parse_mime_bytes_with_dir(&raw_bytes, &msg_id, attachments_dir.as_deref());
+                    batch_cids.extend(parsed.cid_attachments);
                     drop(raw_bytes);
 
                     let timestamp = parsed
@@ -625,13 +845,21 @@ impl CelestialPop3Client {
                         t.increment_downloaded(1);
                     }
 
-                    if batch.len() >= POP3_DB_BATCH_COUNT
+                    if batch.len() >= db_batch_count
                         || batch_text_bytes >= POP3_DB_BATCH_TEXT_BYTES
                         || raw_len >= POP3_LARGE_MSG_FLUSH_BYTES as u64
                     {
                         let (ins, upd) = db_worker
                             .save_messages_batch(&batch)
                             .map_err(|e| format!("Failed to save POP3 batch: {}", e))?;
+                        for (att_id, cid) in batch_cids.drain(..) {
+                            let _ = db_worker.set_attachment_cid_and_hash(
+                                &att_id,
+                                Some(&cid),
+                                true,
+                                None,
+                            );
+                        }
                         if ins > 0 {
                             let _ = crate::storage::rules::apply_rules_to_messages(
                                 &db_worker, &batch, true,
@@ -653,6 +881,10 @@ impl CelestialPop3Client {
                     let (ins, upd) = db_worker
                         .save_messages_batch(&batch)
                         .map_err(|e| format!("Failed to save final POP3 batch: {}", e))?;
+                    for (att_id, cid) in batch_cids.drain(..) {
+                        let _ =
+                            db_worker.set_attachment_cid_and_hash(&att_id, Some(&cid), true, None);
+                    }
                     if ins > 0 {
                         let _ = crate::storage::rules::apply_rules_to_messages(
                             &db_worker, &batch, true,
@@ -679,8 +911,8 @@ impl CelestialPop3Client {
                 break;
             }
 
-            let max_attempts = if options.retry_failed { 2 } else { 1 };
-            let mut attempt = 0;
+            let max_attempts: u32 = if options.retry_failed { 2 } else { 1 };
+            let mut attempt: u32 = 0;
             let mut fetched: Option<Vec<u8>> = None;
             let mut last_err: Option<String> = None;
 
@@ -702,8 +934,12 @@ impl CelestialPop3Client {
                         break;
                     }
                     Ok(None) => {
-                        // Server returned -ERR for this message; retry once if configured
+                        // Server returned -ERR for this message; back off briefly before retry
                         last_err = Some("-ERR".to_string());
+                        if attempt < max_attempts {
+                            tokio::time::sleep(options.retry_delay(attempt.saturating_sub(1)))
+                                .await;
+                        }
                     }
                     Err(err) if err == "SYNC_CANCELLED" => {
                         was_cancelled = true;

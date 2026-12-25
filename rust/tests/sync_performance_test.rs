@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+﻿use std::collections::HashSet;
 use std::env::temp_dir;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -11,6 +11,9 @@ use uuid::Uuid;
 use celestial_mail_engine::storage::db::MailDatabase;
 use celestial_mail_engine::storage::models::*;
 use celestial_mail_engine::synchronization::engine::SyncEngine;
+use celestial_mail_engine::synchronization::performance::{
+    SyncPerformanceConfig, SyncPerformanceStore,
+};
 use celestial_mail_engine::synchronization::telemetry::{
     RollingSpeedMeter, SyncPhase, SyncTelemetryTracker,
 };
@@ -26,9 +29,10 @@ impl Drop for CleanupGuard {
 }
 
 fn create_test_account(db: &MailDatabase, account_id: &str, protocol: &str, port: u16) {
+    let email = format!("{}@example.org", account_id);
     db.insert_account(&AccountRecord {
         id: account_id.to_string(),
-        email: format!("{}@example.org", account_id),
+        email: email.clone(),
         display_name: format!("Perf Tester ({})", protocol),
         provider_type: if protocol == "pop3" {
             "genericPop3".to_string()
@@ -45,6 +49,13 @@ fn create_test_account(db: &MailDatabase, account_id: &str, protocol: &str, port
         smtp_ssl: false,
         is_active: true,
         created_at: 1_700_000_000_000,
+        incoming_username: Some(email.clone()),
+        incoming_security: "none_local_only".to_string(),
+        smtp_username: Some(email),
+        smtp_security: "none_local_only".to_string(),
+        smtp_auth_mode: "password".to_string(),
+        leave_on_server: true,
+        oauth_config_json: None,
     })
     .unwrap();
 }
@@ -161,6 +172,11 @@ async fn run_pop3_scale_case(count: u32) {
     let (port, retr_counter, _) = start_controlled_pop3_server(count, 0, None).await;
     let db = Arc::new(MailDatabase::new(&db_path).unwrap());
     create_test_account(&db, &account_id, "pop3", port);
+    // Explicitly opt in to inline attachment disk persistence for this test
+    // (Balanced default defers inline attachment downloads so mail sync stays fast).
+    let mut cfg = SyncPerformanceConfig::default();
+    cfg.fetch_attachments_inline = true;
+    SyncPerformanceStore::save_global(&db, cfg).unwrap();
     let engine = SyncEngine::new(db.clone());
 
     let started = Instant::now();
@@ -486,6 +502,11 @@ async fn test_interrupted_pop3_disconnect_resumes_cleanly() {
     let (port, _, _) = start_controlled_pop3_server(120, 0, Some(60)).await;
     let db = Arc::new(MailDatabase::new(&db_path).unwrap());
     create_test_account(&db, &account_id, "pop3", port);
+    // Explicitly opt in to inline attachment disk persistence for this test
+    // (Balanced default defers inline attachment downloads so mail sync stays fast).
+    let mut cfg = SyncPerformanceConfig::default();
+    cfg.fetch_attachments_inline = true;
+    SyncPerformanceStore::save_global(&db, cfg).unwrap();
     let engine = SyncEngine::new(db.clone());
 
     let res1 = engine
@@ -601,6 +622,11 @@ async fn test_large_attachments_persist_without_excessive_memory() {
 
     let db = Arc::new(MailDatabase::new(&db_path).unwrap());
     create_test_account(&db, &account_id, "pop3", port);
+    // Explicitly opt in to inline attachment disk persistence for this test
+    // (Balanced default defers inline attachment downloads so mail sync stays fast).
+    let mut cfg = SyncPerformanceConfig::default();
+    cfg.fetch_attachments_inline = true;
+    SyncPerformanceStore::save_global(&db, cfg).unwrap();
     let engine = SyncEngine::new(db.clone());
 
     let res = engine
@@ -795,6 +821,11 @@ async fn test_bandwidth_limiter_throttles_real_pop3_transfer() {
 
     let db = Arc::new(MailDatabase::new(&db_path).unwrap());
     create_test_account(&db, &account_id, "pop3", port);
+    // Explicitly opt in to inline attachment disk persistence for this test
+    // (Balanced default defers inline attachment downloads so mail sync stays fast).
+    let mut cfg = SyncPerformanceConfig::default();
+    cfg.fetch_attachments_inline = true;
+    SyncPerformanceStore::save_global(&db, cfg).unwrap();
     let engine = SyncEngine::new(db.clone());
     // Set real 256 KB/s bandwidth limit (262,144 bytes/sec)
     engine.set_download_speed_limit(262_144);

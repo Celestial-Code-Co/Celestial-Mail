@@ -8,6 +8,14 @@ fn default_auth_mode() -> String {
     "password".to_string()
 }
 
+fn default_socket_security_tls() -> String {
+    "ssl_tls".to_string()
+}
+
+fn default_leave_on_server() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountRecord {
     pub id: String,
@@ -26,6 +34,20 @@ pub struct AccountRecord {
     pub smtp_ssl: bool,
     pub is_active: bool,
     pub created_at: i64,
+    #[serde(default)]
+    pub incoming_username: Option<String>,
+    #[serde(default = "default_socket_security_tls")]
+    pub incoming_security: String,
+    #[serde(default)]
+    pub smtp_username: Option<String>,
+    #[serde(default = "default_socket_security_tls")]
+    pub smtp_security: String,
+    #[serde(default = "default_auth_mode")]
+    pub smtp_auth_mode: String,
+    #[serde(default = "default_leave_on_server")]
+    pub leave_on_server: bool,
+    #[serde(default)]
+    pub oauth_config_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,4 +332,110 @@ pub struct CalendarEventRecord {
     pub reminders: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountIdentityRecord {
+    pub id: String,
+    pub account_id: String,
+    pub display_name: String,
+    pub email: String,
+    #[serde(default)]
+    pub reply_to: Option<String>,
+    #[serde(default)]
+    pub signature: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedSearchRecord {
+    pub id: String,
+    pub name: String,
+    pub query_json: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailTemplateRecord {
+    pub id: String,
+    pub name: String,
+    pub subject: String,
+    pub body_text: String,
+    #[serde(default)]
+    pub body_html: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailSignatureRecord {
+    pub id: String,
+    pub account_id: Option<String>,
+    pub name: String,
+    pub content_text: String,
+    #[serde(default)]
+    pub content_html: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContactGroupRecord {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub member_ids: Vec<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InlineCidRef {
+    pub content_id: String,
+    pub attachment_id: String,
+    pub filename: String,
+    pub content_type: String,
+    pub local_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageExtendedMeta {
+    pub message_id: String,
+    pub category: String,
+    #[serde(default)]
+    pub category_overridden: bool,
+    pub is_pinned: bool,
+    pub snoozed_until: Option<i64>,
+    pub thread_id: Option<String>,
+    pub list_id: Option<String>,
+    pub spam_status: String,
+    pub raw_headers: Option<String>,
+    pub inline_cids: Vec<InlineCidRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnrichedMessageRecord {
+    #[serde(flatten)]
+    pub message: MessageRecord,
+    pub category: String,
+    #[serde(default)]
+    pub category_overridden: bool,
+    pub is_pinned: bool,
+    pub snoozed_until: Option<i64>,
+    pub thread_id: Option<String>,
+    pub list_id: Option<String>,
+    pub spam_status: String,
+    pub inline_cids: Vec<InlineCidRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchDiagnosticsReport {
+    pub total_messages: u64,
+    pub fts_indexed_messages: u64,
+    pub last_query_ms: u64,
+    pub index_in_sync: bool,
 }

@@ -4,8 +4,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/theme/celestial_colors.dart';
 import '../../core/theme/celestial_glass.dart';
 import '../../core/widgets/celestial_button.dart';
+import 'command_palette_dialog.dart';
 import 'mail_provider.dart';
 import 'rules_dialog.dart';
+import 'workflows_dialog.dart';
 
 class MailToolbar extends ConsumerWidget {
   const MailToolbar({super.key});
@@ -287,6 +289,38 @@ class MailToolbar extends ConsumerWidget {
                 context: context,
                 barrierColor: Colors.black.withValues(alpha: 0.6),
                 builder: (_) => const RulesDialog(),
+              );
+            },
+          ),
+          const SizedBox(width: 6),
+          CelestialButton(
+            label: 'Workflows',
+            icon: Icon(
+              Icons.account_tree_outlined,
+              size: 15,
+              color: palette.text,
+            ),
+            onPressed: () {
+              showDialog(
+                context: context,
+                barrierColor: Colors.black.withValues(alpha: 0.6),
+                builder: (_) => const WorkflowsDialog(),
+              );
+            },
+          ),
+          const SizedBox(width: 6),
+          CelestialButton(
+            label: 'Palette',
+            icon: Icon(
+              Icons.terminal_rounded,
+              size: 15,
+              color: palette.text,
+            ),
+            onPressed: () {
+              showDialog(
+                context: context,
+                barrierColor: Colors.black.withValues(alpha: 0.6),
+                builder: (_) => const CommandPaletteDialog(),
               );
             },
           ),

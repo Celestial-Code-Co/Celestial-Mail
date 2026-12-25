@@ -250,21 +250,17 @@ fn store_secret_with_store<S: CredentialStore>(
     Ok(())
 }
 
-fn get_secret_with_store<S: CredentialStore>(
+fn get_secret_opt_with_store<S: CredentialStore>(
     store: &S,
     account_id: &str,
-) -> Result<String, String> {
-    let stored = store
-        .get_password(account_id)
-        .map_err(|error| match error {
-            CredentialReadError::Missing => {
-                "Failed to read secret from Windows Credential Manager: No matching entry found"
-                    .to_string()
-            }
-            CredentialReadError::Failed(error) => error,
-        })?;
+) -> Result<Option<String>, String> {
+    let stored = match store.get_password(account_id) {
+        Ok(value) => value,
+        Err(CredentialReadError::Missing) => return Ok(None),
+        Err(CredentialReadError::Failed(error)) => return Err(error),
+    };
     let Some(manifest) = parse_manifest(&stored)? else {
-        return Ok(stored);
+        return Ok(Some(stored));
     };
 
     let mut secret = String::with_capacity(manifest.byte_len);
@@ -292,7 +288,16 @@ fn get_secret_with_store<S: CredentialStore>(
         return Err("Stored credential fragments are incomplete or invalid".to_string());
     }
 
-    Ok(secret)
+    Ok(Some(secret))
+}
+
+fn get_secret_with_store<S: CredentialStore>(
+    store: &S,
+    account_id: &str,
+) -> Result<String, String> {
+    get_secret_opt_with_store(store, account_id)?.ok_or_else(|| {
+        "Failed to read secret from Windows Credential Manager: No matching entry found".to_string()
+    })
 }
 
 fn delete_secret_with_store<S: CredentialStore>(store: &S, account_id: &str) -> Result<(), String> {
@@ -335,6 +340,12 @@ impl CredentialVault {
     pub fn get_secret(account_id: &str) -> Result<String, String> {
         let _guard = vault_lock()?;
         get_secret_with_store(&WindowsCredentialStore, account_id)
+    }
+
+    /// Distinguishes an absent credential (`Ok(None)`) from a real platform error (`Err`).
+    pub fn get_secret_opt(account_id: &str) -> Result<Option<String>, String> {
+        let _guard = vault_lock()?;
+        get_secret_opt_with_store(&WindowsCredentialStore, account_id)
     }
 
     /// Removes a stored secret and its active encrypted fragments when an account is deleted.

@@ -369,21 +369,20 @@ void main() {
     final updatedAcc = reloadedAccounts.firstWhere((a) => a.id == acc.id);
     expect(updatedAcc.authMode, AuthMode.oauth2);
 
-    // Native CMA export, validation, additive import, and idempotent retry.
-    final cmaArchive = await NativeMailService.instance.exportCmaArchive();
-    final cmaValidation = await NativeMailService.instance.validateCmaArchive(
-      cmaArchive['path']! as String,
+    // Native encrypted .cst migration, validation, and restore verification.
+    final cstMigration = await NativeMailService.instance.migrateToCst();
+    expect(cstMigration['verified'], true);
+    expect((cstMigration['messages_migrated'] as num?)?.toInt(), 2);
+    final cstPath = cstMigration['cst_path']! as String;
+    final cstValidation = await NativeMailService.instance.validateCstStore(
+      cstPath,
     );
-    expect(cmaValidation['message_count'], 2);
-    final cmaImport = await NativeMailService.instance.importCmaArchive(
-      cmaArchive['path']! as String,
+    expect(cstValidation['valid'], true);
+    expect(cstValidation['message_count'], 2);
+    final cstRestore = await NativeMailService.instance.restoreCstStore(
+      cstPath,
     );
-    expect(cmaImport['messages_imported'], 2);
-    final cmaRetry = await NativeMailService.instance.importCmaArchive(
-      cmaArchive['path']! as String,
-    );
-    expect(cmaRetry['messages_imported'], 0);
-    expect(cmaRetry['messages_skipped'], 2);
+    expect(cstRestore['message_count'], 2);
 
     // 7. Verify Calendar & Task CRUD persistence + FFI error propagation
     final now = DateTime.now();
@@ -558,5 +557,79 @@ void main() {
     expect(reloadedMap['notify_sound'], 'true');
     expect(reloadedMap['download_speed_limit'], '1048576');
     expect(reloadedMap['attachment_directory'], r'C:\CustomAttachments');
+
+    // 12. Verify independent incoming + outgoing detailed connection testing via FFI
+    final detailedOk = await NativeMailService.instance.testConnectionDetailed(
+      email: 'cs.gandhidham@divyashipping.com',
+      password: 'secret-password',
+      incomingProtocol: 'imap',
+      authMode: 'password',
+      imapHost: '127.0.0.1',
+      imapPort: imapPort,
+      imapSsl: false,
+      smtpHost: '127.0.0.1',
+      smtpPort: smtpPort,
+      smtpSsl: false,
+    );
+    expect(detailedOk.overallOk, isTrue);
+    expect(detailedOk.incoming.ok, isTrue);
+    expect(detailedOk.outgoing.ok, isTrue);
+
+    final detailedDnsErr = await NativeMailService.instance.testConnectionDetailed(
+      email: 'cs.gandhidham@divyashipping.com',
+      password: 'secret-password',
+      incomingProtocol: 'imap',
+      authMode: 'password',
+      imapHost: '127.0.0.1',
+      imapPort: imapPort,
+      imapSsl: false,
+      smtpHost: 'nonexistent.invalid',
+      smtpPort: 465,
+      smtpSsl: true,
+    );
+    expect(detailedDnsErr.overallOk, isFalse);
+    expect(detailedDnsErr.incoming.ok, isTrue);
+    expect(detailedDnsErr.outgoing.ok, isFalse);
+    expect(detailedDnsErr.outgoing.errorKind, 'dns_failure');
+
+    // 13. Verify operational encrypted .cst storage lifecycle via FFI (1 IMAP + 1 Sent + 150 POP3 = 152)
+    final storageInfo = await NativeMailService.instance.getStorageInfo();
+    expect(storageInfo['cst_active'], isTrue);
+    expect(storageInfo['verified'], isTrue);
+    expect((storageInfo['message_count'] as num?)?.toInt(), 152);
+    expect(
+      File(
+        '${tempDir.path}${Platform.pathSeparator}Data${Platform.pathSeparator}celestial_mail.db',
+      ).existsSync(),
+      isFalse,
+    );
+
+    final cstBackup = await NativeMailService.instance.backupCstStore();
+    final cstBackupPath = cstBackup['path']! as String;
+    expect(File(cstBackupPath).existsSync(), isTrue);
+
+    final secondCstPath =
+        '${tempDir.path}${Platform.pathSeparator}Data${Platform.pathSeparator}second_vault.cst';
+    final createdInfo = await NativeMailService.instance.createCstStore(
+      secondCstPath,
+    );
+    expect(createdInfo['cst_active'], isTrue);
+    expect((createdInfo['message_count'] as num?)?.toInt(), 0);
+    expect(File(secondCstPath).existsSync(), isTrue);
+
+    final reopenedInfo = await NativeMailService.instance.openCstStore(
+      cstBackupPath,
+    );
+    expect((reopenedInfo['message_count'] as num?)?.toInt(), 152);
+
+    final corruptCstPath =
+        '${tempDir.path}${Platform.pathSeparator}Data${Platform.pathSeparator}corrupt.cst';
+    final rawBytes = File(cstBackupPath).readAsBytesSync();
+    rawBytes[rawBytes.length - 1] ^= 0xFF;
+    File(corruptCstPath).writeAsBytesSync(rawBytes);
+    await expectLater(
+      NativeMailService.instance.openCstStore(corruptCstPath),
+      throwsA(anything),
+    );
   });
 }

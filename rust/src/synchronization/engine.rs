@@ -1,7 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::time::{sleep, Duration};
 
+use crate::account_engine::account_config::{AuthMethod, SocketSecurity};
+use crate::account_engine::authentication::{
+    load_incoming_secret, load_outgoing_secret, resolve_protocol_credential,
+};
+use crate::account_engine::connection_validator::ConnectionValidator;
 use crate::authentication::credentials::CredentialVault;
 use crate::authentication::oauth::OAuthTokenManager;
 use crate::protocols::imap::{CelestialImapClient, ImapSessionConfig, ImapSyncOptions};
@@ -9,9 +15,9 @@ use crate::protocols::pop3::{CelestialPop3Client, Pop3SessionConfig, Pop3SyncOpt
 use crate::protocols::smtp::{
     CelestialSmtpClient, OutboxAttachment, SendEmailRequest, SmtpSessionConfig,
 };
-use crate::providers::provider_config::{ProviderRegistry, GOOGLE_INTEGRATION_DISABLED_ERROR};
 use crate::storage::db::MailDatabase;
 use crate::storage::models::*;
+use crate::synchronization::performance::{SyncPerformanceStore, SyncSpeedMode};
 use crate::synchronization::telemetry::{
     measure_controlled_speed, SyncPhase, SyncTelemetryTracker,
 };
@@ -19,6 +25,7 @@ use crate::synchronization::telemetry::{
 pub struct SyncEngine {
     db: Arc<MailDatabase>,
     active_syncs: Arc<Mutex<HashSet<String>>>,
+    active_cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     telemetry: SyncTelemetryTracker,
     idle_pending_accounts: Arc<Mutex<Vec<String>>>,
     idle_active_accounts: Arc<Mutex<HashSet<String>>>,
@@ -27,21 +34,33 @@ pub struct SyncEngine {
 struct SyncActiveGuard {
     account_id: String,
     active_syncs: Arc<Mutex<HashSet<String>>>,
+    active_cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     telemetry: SyncTelemetryTracker,
     finished: bool,
 }
 
 impl Drop for SyncActiveGuard {
     fn drop(&mut self) {
-        if let Ok(mut set) = self.active_syncs.lock() {
-            set.remove(&self.account_id);
-        }
+        let mut set = self.active_syncs.lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.account_id);
+        drop(set);
+
+        let mut flags = self
+            .active_cancel_flags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        flags.remove(&self.account_id);
+        drop(flags);
+
         if !self.finished {
-            self.telemetry.finish_sync(
-                SyncPhase::Failed,
-                "Synchronization interrupted",
-                Some("Synchronization ended unexpectedly".to_string()),
-            );
+            let snap = self.telemetry.snapshot();
+            if snap.account_id.as_deref() == Some(&self.account_id) {
+                self.telemetry.finish_sync(
+                    SyncPhase::Failed,
+                    "Synchronization interrupted",
+                    Some("Synchronization ended unexpectedly".to_string()),
+                );
+            }
         }
     }
 }
@@ -51,6 +70,7 @@ impl SyncEngine {
         Self {
             db,
             active_syncs: Arc::new(Mutex::new(HashSet::new())),
+            active_cancel_flags: Arc::new(Mutex::new(HashMap::new())),
             telemetry: SyncTelemetryTracker::new(),
             idle_pending_accounts: Arc::new(Mutex::new(Vec::new())),
             idle_active_accounts: Arc::new(Mutex::new(HashSet::new())),
@@ -60,8 +80,33 @@ impl SyncEngine {
     pub fn is_syncing(&self, account_id: &str) -> bool {
         self.active_syncs
             .lock()
-            .map(|s| s.contains(account_id))
-            .unwrap_or(false)
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(account_id)
+    }
+
+    pub fn active_account_ids(&self) -> Vec<String> {
+        self.active_syncs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn has_active_sync(&self) -> bool {
+        !self
+            .active_syncs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    pub fn is_cancel_requested(&self, account_id: &str) -> bool {
+        self.active_cancel_flags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(account_id)
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
     pub fn progress_snapshot(&self) -> SyncProgressSnapshot {
@@ -78,11 +123,22 @@ impl SyncEngine {
 
     pub fn cancel_sync(&self, account_id: Option<&str>) {
         if let Some(target) = account_id.filter(|s| !s.trim().is_empty()) {
-            let snap = self.telemetry.snapshot();
-            if snap.account_id.as_deref() == Some(target) || snap.is_syncing {
-                self.telemetry.request_cancel();
+            let flags = self
+                .active_cancel_flags
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(flag) = flags.get(target) {
+                flag.store(true, Ordering::SeqCst);
             }
         } else {
+            let flags = self
+                .active_cancel_flags
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for flag in flags.values() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            drop(flags);
             self.telemetry.request_cancel();
         }
     }
@@ -100,63 +156,31 @@ impl SyncEngine {
 
     fn classify_error(
         err: &str,
-        email: &str,
+        _email: &str,
         host: &str,
         port: u16,
         auth_mode: &str,
+        protocol: &str,
     ) -> (&'static str, String) {
-        let lower = err.to_lowercase();
-        if lower.contains("empty username or password")
-            || lower.contains("authenticationfailed")
-            || lower.contains("invalid credentials")
-            || lower.contains("login failed")
-            || lower.contains("xoauth2")
-            || lower.contains("oauth access token expired")
-            || lower.contains("oauth refresh failed")
-            || lower.contains("password rejected")
-            || lower.contains("username rejected")
-            || lower.contains("credentials missing")
-        {
-            let email_lower = email.to_lowercase();
-            let host_lower = host.to_lowercase();
-            let is_microsoft = host_lower.contains("office365.com")
-                || host_lower.contains("outlook.com")
-                || email_lower.ends_with("@outlook.com")
-                || email_lower.ends_with("@hotmail.com")
-                || email_lower.ends_with("@live.com")
-                || email_lower.ends_with("@msn.com");
-            let hint = if auth_mode.eq_ignore_ascii_case("oauth2") {
-                if is_microsoft {
-                    " Re-authorize your account with OAuth in Settings > Accounts. For Outlook.com / Microsoft 365, also verify that IMAP is enabled in Outlook web settings (Mail > Sync email > Let devices and apps use IMAP) and that your Azure app has the IMAP.AccessAsUser.All permission."
-                } else {
-                    " Re-authorize your account with OAuth in Settings > Accounts."
-                }
-            } else {
-                " Check your username and password in Account Settings."
-            };
-            (
+        let use_oauth2 = auth_mode.eq_ignore_ascii_case("oauth2");
+        let advice = ConnectionValidator::describe_error(err, use_oauth2, protocol, host, port);
+        match advice.error_code.as_str() {
+            "auth_rejected" | "expired_access_token" | "oauth_failure" => (
                 "auth_required",
-                format!("Authentication failed for {}.{}", email, hint),
-            )
-        } else if lower.contains("timed out")
-            || lower.contains("refused")
-            || lower.contains("unreachable")
-            || lower.contains("failed to lookup address")
-            || lower.contains("no such host")
-            || lower.contains("os error 11001")
-            || lower.contains("os error 10060")
-            || lower.contains("os error 10061")
-            || lower.contains("os error 10051")
-        {
-            (
+                format!("{} {}", advice.summary, advice.suggestion),
+            ),
+            "dns_failure" | "connection_timeout" | "connection_refused" => (
                 "offline",
-                format!(
-                    "Offline or unreachable: could not connect to {}:{}.",
-                    host, port
-                ),
-            )
-        } else {
-            ("failed", err.to_string())
+                format!("{} {}", advice.summary, advice.suggestion),
+            ),
+            "tls_failure" | "cert_error" | "starttls_unavailable" => (
+                "failed",
+                format!("{} {}", advice.summary, advice.suggestion),
+            ),
+            _ => (
+                "failed",
+                format!("{} {}", advice.summary, advice.suggestion),
+            ),
         }
     }
 
@@ -249,6 +273,7 @@ impl SyncEngine {
             failed_operation,
             errors,
         };
+        // Sync diagnostics are persisted inside the single `.cst` container (no extra Logs/ dirs).
         if let Err(error) = self.db.insert_sync_diagnostic(&diagnostic) {
             return Err(match result {
                 Ok(_) => format!(
@@ -260,6 +285,7 @@ impl SyncEngine {
                 }
             });
         }
+        let _ = (started_at_ms, completed_at_ms);
         result
     }
 
@@ -269,16 +295,26 @@ impl SyncEngine {
         override_secret: Option<String>,
     ) -> Result<SyncResultRecord, String> {
         {
-            let mut active = self.active_syncs.lock().unwrap();
+            let mut active = self.active_syncs.lock().unwrap_or_else(|e| e.into_inner());
             if active.contains(account_id) {
                 return Err("Synchronization already in progress for this account".to_string());
             }
             active.insert(account_id.to_string());
         }
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut flags = self
+                .active_cancel_flags
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            flags.insert(account_id.to_string(), cancel_flag.clone());
+        }
+        let account_telemetry = self.telemetry.with_cancel_flag(cancel_flag);
         let mut guard = SyncActiveGuard {
             account_id: account_id.to_string(),
             active_syncs: self.active_syncs.clone(),
-            telemetry: self.telemetry.clone(),
+            active_cancel_flags: self.active_cancel_flags.clone(),
+            telemetry: account_telemetry.clone(),
             finished: true,
         };
 
@@ -288,37 +324,11 @@ impl SyncEngine {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("Account {} not found", account_id))?;
 
-        let now_ms = chrono::Utc::now().timestamp_millis();
-
-        if ProviderRegistry::is_google_mail_auth_disabled(
-            &acc.email,
-            &acc.provider_type,
-            &acc.auth_mode,
-        ) {
-            let message = GOOGLE_INTEGRATION_DISABLED_ERROR.to_string();
-            let _ = self
-                .db
-                .update_account_sync_status(&AccountSyncStatusRecord {
-                    account_id: acc.id.clone(),
-                    last_sync_time: 0,
-                    sync_status: "sync_paused".to_string(),
-                    last_error: None,
-                    messages_retrieved: 0,
-                    messages_updated: 0,
-                });
-            return Ok(SyncResultRecord {
-                account_id: acc.id,
-                status: "sync_paused".to_string(),
-                message,
-                messages_retrieved: 0,
-                messages_updated: 0,
-                errors: Vec::new(),
-                timestamp_ms: now_ms,
-                total_bytes_downloaded: 0,
-                elapsed_ms: 0,
-                average_bytes_per_sec: 0.0,
-            });
+        if acc.id != account_id {
+            return Err("Account record mismatch during synchronization.".to_string());
         }
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
 
         if !acc.is_active {
             let res = SyncResultRecord {
@@ -346,15 +356,17 @@ impl SyncEngine {
             return Ok(res);
         }
 
+        let incoming_auth_method = AuthMethod::from_lossy(&acc.auth_mode);
         let stored_secret = match override_secret {
             Some(s) if !s.trim().is_empty() => s,
-            _ => match CredentialVault::get_secret(account_id) {
-                Ok(p) if !p.trim().is_empty() => p,
+            _ => match load_incoming_secret(account_id) {
+                Ok(Some(p)) if !p.trim().is_empty() => p,
+                _ if incoming_auth_method == AuthMethod::None => String::new(),
                 _ => {
                     let hint = if acc.auth_mode.eq_ignore_ascii_case("oauth2") {
-                        " Please sign in with OAuth in Account Settings."
+                        " Please update OAuth2 credentials in Settings > Accounts."
                     } else {
-                        " Please enter your password in Account Settings."
+                        " Please enter your password or App Password in Settings > Accounts."
                     };
                     let msg = format!("Authentication required for {}.{}", acc.email, hint);
                     let _ = self
@@ -383,32 +395,34 @@ impl SyncEngine {
             },
         };
 
-        let (password, use_oauth2) = match OAuthTokenManager::resolve_secret(
+        let (password, use_oauth2) = match resolve_protocol_credential(
             Some(account_id),
-            &acc.auth_mode,
+            incoming_auth_method,
             &stored_secret,
         )
         .await
         {
             Ok(pair) => pair,
             Err(err) => {
+                let safe_err =
+                    crate::security::redact_secret_and_sensitive_text(&err, &[&stored_secret]);
                 let _ = self
                     .db
                     .update_account_sync_status(&AccountSyncStatusRecord {
                         account_id: acc.id.clone(),
                         last_sync_time: 0,
                         sync_status: "auth_required".to_string(),
-                        last_error: Some(err.clone()),
+                        last_error: Some(safe_err.clone()),
                         messages_retrieved: 0,
                         messages_updated: 0,
                     });
                 return Ok(SyncResultRecord {
                     account_id: acc.id,
                     status: "auth_required".to_string(),
-                    message: err.clone(),
+                    message: safe_err.clone(),
                     messages_retrieved: 0,
                     messages_updated: 0,
-                    errors: vec![err],
+                    errors: vec![safe_err],
                     timestamp_ms: now_ms,
                     total_bytes_downloaded: 0,
                     elapsed_ms: 0,
@@ -417,10 +431,27 @@ impl SyncEngine {
             }
         };
 
+        let _cst_batch = self.db.begin_cst_batch();
         let is_pop3 = acc.incoming_protocol.eq_ignore_ascii_case("pop3")
             || acc.provider_type.to_lowercase().contains("pop");
 
         let settings = self.db.get_all_settings().unwrap_or_default();
+        let perf = SyncPerformanceStore::resolve_for_account(&self.db, account_id);
+        if perf.pause_sync {
+            let res = SyncResultRecord {
+                account_id: acc.id.clone(),
+                status: "sync_paused".to_string(),
+                message: format!("Sync paused for {}", acc.display_name),
+                messages_retrieved: 0,
+                messages_updated: 0,
+                errors: Vec::new(),
+                timestamp_ms: now_ms,
+                total_bytes_downloaded: 0,
+                elapsed_ms: 0,
+                average_bytes_per_sec: 0.0,
+            };
+            return Ok(res);
+        }
         let max_messages_per_sync: u32 = settings
             .get("max_messages_per_sync")
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -433,14 +464,18 @@ impl SyncEngine {
             .get("pop3_delete_after_download")
             .map(|s| s == "true")
             .unwrap_or(false);
-        let retry_failed_downloads = settings
-            .get("retry_failed_downloads")
-            .map(|s| s != "false")
-            .unwrap_or(true);
-        let download_attachments_auto = settings
-            .get("download_attachments_auto")
-            .map(|s| s != "false")
-            .unwrap_or(true);
+        let retry_failed_downloads = perf.auto_retry
+            && settings
+                .get("retry_failed_downloads")
+                .map(|s| s != "false")
+                .unwrap_or(true);
+        let download_attachments_auto = match perf.speed_mode {
+            SyncSpeedMode::Custom => settings
+                .get("download_attachments_auto")
+                .map(|s| s != "false")
+                .unwrap_or(perf.fetch_attachments_inline),
+            _ => perf.fetch_attachments_inline,
+        };
         let headers_only = settings
             .get("headers_only")
             .map(|s| s == "true")
@@ -458,12 +493,12 @@ impl SyncEngine {
             None
         };
         let effective_attachments_dir = if download_attachments_auto {
-            Some(self.db.storage_dir().to_path_buf())
+            Some(self.db.effective_storage_dir())
         } else {
             None
         };
 
-        self.telemetry.begin_sync(
+        account_telemetry.begin_sync(
             &acc.id,
             &acc.display_name,
             if is_pop3 { "pop3" } else { "imap" },
@@ -472,13 +507,30 @@ impl SyncEngine {
 
         // 1. POP3 Protocol Sync (streams ALL eligible messages in bounded batches, or up to max_messages_per_sync)
         if is_pop3 {
+            let incoming_username = acc
+                .incoming_username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&acc.email)
+                .to_string();
+            let incoming_security = SocketSecurity::from_lossy(
+                &acc.incoming_security,
+                acc.imap_ssl,
+                acc.imap_port,
+                false,
+            );
             let pop_config = Pop3SessionConfig {
                 host: acc.imap_host.clone(),
                 port: acc.imap_port,
-                ssl: acc.imap_ssl,
-                username: acc.email.clone(),
+                ssl: matches!(incoming_security, SocketSecurity::SslTls),
+                starttls: matches!(incoming_security, SocketSecurity::StartTls),
+                username: incoming_username,
                 password: password.clone(),
-                leave_on_server: pop3_leave_on_server && !pop3_delete_after_download,
+                use_oauth2,
+                leave_on_server: acc.leave_on_server
+                    && pop3_leave_on_server
+                    && !pop3_delete_after_download,
             };
 
             let inbox_folder_id = self
@@ -487,10 +539,15 @@ impl SyncEngine {
                 .map_err(|e| e.to_string())?;
 
             let known_uidls = self.db.get_pop3_known_uidls(account_id).unwrap_or_default();
+            let is_initial_pop = known_uidls.is_empty();
             let pop_options = Pop3SyncOptions {
                 max_messages: max_messages_per_sync,
                 delete_after_download: pop3_delete_after_download,
                 retry_failed: retry_failed_downloads,
+                db_batch_count: perf.pop3_db_batch_count(is_initial_pop),
+                queue_depth: perf.queue_depth(),
+                retry_delay_ms: perf.retry_delay_ms,
+                exponential_backoff: perf.exponential_backoff,
             };
 
             match CelestialPop3Client::sync_messages_streaming_with_options(
@@ -500,7 +557,7 @@ impl SyncEngine {
                 &pop_config,
                 effective_attachments_dir.clone(),
                 self.db.clone(),
-                Some(self.telemetry.clone()),
+                Some(account_telemetry.clone()),
                 pop_options,
             )
             .await
@@ -666,6 +723,7 @@ impl SyncEngine {
                         &acc.imap_host,
                         acc.imap_port,
                         &acc.auth_mode,
+                        "POP3",
                     );
                     self.telemetry.finish_sync(
                         SyncPhase::Failed,
@@ -701,59 +759,71 @@ impl SyncEngine {
         }
 
         // 2. IMAP Protocol Sync (single reused session across folder discovery + all folders)
+        let incoming_username = acc
+            .incoming_username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&acc.email)
+            .to_string();
+        let incoming_security =
+            SocketSecurity::from_lossy(&acc.incoming_security, acc.imap_ssl, acc.imap_port, false);
         let imap_config = ImapSessionConfig {
             host: acc.imap_host.clone(),
             port: acc.imap_port,
-            ssl: acc.imap_ssl,
-            username: acc.email.clone(),
+            ssl: matches!(incoming_security, SocketSecurity::SslTls),
+            username: incoming_username,
             password: password.clone(),
             use_oauth2,
         };
 
-        let mut session =
-            match CelestialImapClient::connect_with_telemetry(&imap_config, Some(&self.telemetry))
-                .await
-            {
-                Ok(s) => s,
-                Err(err) => {
-                    let (status, friendly) = Self::classify_error(
-                        &err,
-                        &acc.email,
-                        &acc.imap_host,
-                        acc.imap_port,
-                        &acc.auth_mode,
-                    );
-                    self.telemetry.finish_sync(
-                        SyncPhase::Failed,
-                        friendly.clone(),
-                        Some(friendly.clone()),
-                    );
-                    guard.finished = true;
-                    let snap = self.telemetry.snapshot();
-                    let _ = self
-                        .db
-                        .update_account_sync_status(&AccountSyncStatusRecord {
-                            account_id: acc.id.clone(),
-                            last_sync_time: 0,
-                            sync_status: status.to_string(),
-                            last_error: Some(friendly.clone()),
-                            messages_retrieved: 0,
-                            messages_updated: 0,
-                        });
-                    return Ok(SyncResultRecord {
-                        account_id: acc.id,
-                        status: status.to_string(),
-                        message: friendly.clone(),
+        let mut session = match CelestialImapClient::connect_with_telemetry(
+            &imap_config,
+            Some(&account_telemetry),
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                let (status, friendly) = Self::classify_error(
+                    &err,
+                    &acc.email,
+                    &acc.imap_host,
+                    acc.imap_port,
+                    &acc.auth_mode,
+                    "IMAP",
+                );
+                self.telemetry.finish_sync(
+                    SyncPhase::Failed,
+                    friendly.clone(),
+                    Some(friendly.clone()),
+                );
+                guard.finished = true;
+                let snap = self.telemetry.snapshot();
+                let _ = self
+                    .db
+                    .update_account_sync_status(&AccountSyncStatusRecord {
+                        account_id: acc.id.clone(),
+                        last_sync_time: 0,
+                        sync_status: status.to_string(),
+                        last_error: Some(friendly.clone()),
                         messages_retrieved: 0,
                         messages_updated: 0,
-                        errors: vec![friendly],
-                        timestamp_ms: now_ms,
-                        total_bytes_downloaded: snap.total_bytes_downloaded,
-                        elapsed_ms: snap.elapsed_ms,
-                        average_bytes_per_sec: snap.average_bytes_per_sec,
                     });
-                }
-            };
+                return Ok(SyncResultRecord {
+                    account_id: acc.id,
+                    status: status.to_string(),
+                    message: friendly.clone(),
+                    messages_retrieved: 0,
+                    messages_updated: 0,
+                    errors: vec![friendly],
+                    timestamp_ms: now_ms,
+                    total_bytes_downloaded: snap.total_bytes_downloaded,
+                    elapsed_ms: snap.elapsed_ms,
+                    average_bytes_per_sec: snap.average_bytes_per_sec,
+                });
+            }
+        };
 
         self.telemetry.set_phase(
             SyncPhase::DiscoveringMessages,
@@ -776,6 +846,7 @@ impl SyncEngine {
                         &acc.imap_host,
                         acc.imap_port,
                         &acc.auth_mode,
+                        "IMAP",
                     );
                     self.telemetry.finish_sync(
                         SyncPhase::Failed,
@@ -825,7 +896,7 @@ impl SyncEngine {
         let mut hit_limit = false;
 
         for folder in folders {
-            if self.telemetry.is_cancelled() {
+            if account_telemetry.is_cancelled() {
                 was_cancelled = true;
                 break;
             }
@@ -843,11 +914,16 @@ impl SyncEngine {
                 .db
                 .get_sync_state(account_id, &folder.id)
                 .unwrap_or(None);
+            let is_initial_folder = sync_state.as_ref().is_none_or(|s| s.highest_uid == 0);
             let imap_options = ImapSyncOptions {
                 max_messages: remaining_limit,
                 headers_only,
                 since_date_imap: since_date_imap.clone(),
                 retry_failed: retry_failed_downloads,
+                chunk_size: perf.imap_fetch_chunk_size(is_initial_folder),
+                retry_delay_ms: perf.retry_delay_ms,
+                exponential_backoff: perf.exponential_backoff,
+                skip_attachments_disk: !download_attachments_auto,
             };
 
             match CelestialImapClient::sync_folder_streaming_on_session_with_options(
@@ -857,7 +933,7 @@ impl SyncEngine {
                 sync_state.as_ref(),
                 effective_attachments_dir.as_deref(),
                 &self.db,
-                Some(&self.telemetry),
+                Some(&account_telemetry),
                 imap_options,
             )
             .await
@@ -928,6 +1004,7 @@ impl SyncEngine {
                 &acc.imap_host,
                 acc.imap_port,
                 &acc.auth_mode,
+                "IMAP",
             );
             self.telemetry
                 .finish_sync(SyncPhase::Failed, friendly.clone(), Some(friendly.clone()));
@@ -1099,14 +1176,6 @@ impl SyncEngine {
         acc: &AccountRecord,
         password: &str,
     ) -> Result<u32, String> {
-        if ProviderRegistry::is_google_mail_auth_disabled(
-            &acc.email,
-            &acc.provider_type,
-            &acc.auth_mode,
-        ) {
-            return Err(GOOGLE_INTEGRATION_DISABLED_ERROR.to_string());
-        }
-
         let pending = self.db.get_pending_outbox().map_err(|e| e.to_string())?;
         let now_ms = chrono::Utc::now().timestamp_millis();
         let account_pending: Vec<_> = pending
@@ -1116,14 +1185,41 @@ impl SyncEngine {
             })
             .collect();
 
-        let (resolved_secret, use_oauth2) =
-            OAuthTokenManager::resolve_secret(Some(account_id), &acc.auth_mode, password).await?;
+        let smtp_auth_method = AuthMethod::from_lossy(&acc.smtp_auth_mode);
+        let (smtp_username, resolved_secret, use_oauth2) = if smtp_auth_method == AuthMethod::None {
+            (String::new(), String::new(), false)
+        } else {
+            let smtp_raw_secret = load_outgoing_secret(account_id)
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| password.to_string());
+            let (resolved, oauth) =
+                resolve_protocol_credential(Some(account_id), smtp_auth_method, &smtp_raw_secret)
+                    .await?;
+            let user = acc
+                .smtp_username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    acc.incoming_username
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or(&acc.email)
+                .to_string();
+            (user, resolved, oauth)
+        };
+        let smtp_security =
+            SocketSecurity::from_lossy(&acc.smtp_security, acc.smtp_ssl, acc.smtp_port, true);
 
         let smtp_config = SmtpSessionConfig {
             host: acc.smtp_host.clone(),
             port: acc.smtp_port,
-            ssl: acc.smtp_ssl,
-            username: acc.email.clone(),
+            ssl: matches!(smtp_security, SocketSecurity::SslTls),
+            username: smtp_username,
             password: resolved_secret,
             use_oauth2,
         };
@@ -1232,65 +1328,43 @@ impl SyncEngine {
         Ok(sent_count)
     }
 
-    /// Spawns a background periodic sync worker respecting the persisted sync_interval setting
+    /// Spawns a background periodic sync worker respecting global and per-account
+    /// `SyncPerformanceStore` settings (`sync_interval_minutes`, `pause_sync`,
+    /// `background_sync_enabled`, `max_concurrency`).
     pub fn start_background_sync(
         engine: Arc<Self>,
         default_interval_secs: u64,
         handle: Option<&tokio::runtime::Handle>,
     ) {
         let task = async move {
-            let mut elapsed_secs: u64 = 0;
+            let mut account_elapsed_secs: HashMap<String, u64> = HashMap::new();
             loop {
                 sleep(Duration::from_secs(60)).await;
-                elapsed_secs += 60;
 
-                let sync_paused = engine
-                    .db
-                    .get_setting("sync_paused")
-                    .ok()
-                    .flatten()
-                    .map(|s| s == "true")
-                    .unwrap_or(false);
-                if sync_paused {
+                let global_cfg = SyncPerformanceStore::load_global(&engine.db);
+                if global_cfg.pause_sync || !global_cfg.background_sync_enabled {
                     continue;
                 }
 
-                let auto_enabled = engine
-                    .db
-                    .get_setting("auto_sync_enabled")
-                    .ok()
-                    .flatten()
-                    .map(|s| s != "false")
-                    .unwrap_or(true);
-                if !auto_enabled {
-                    continue;
-                }
-
-                let setting = engine
+                // Respect legacy manual-only string if no explicit interval override disagrees.
+                let legacy_interval = engine
                     .db
                     .get_setting("sync_interval")
                     .ok()
                     .flatten()
                     .unwrap_or_default();
-
-                let interval_secs = match setting.as_str() {
-                    "Manual only" => continue,
-                    "Every 1 minute" => 60,
-                    "Every 5 minutes" => 300,
-                    "Every 10 minutes" => 600,
-                    "Every 15 minutes" => 900,
-                    "Every 30 minutes" => 1800,
-                    "Every 60 minutes" => 3600,
-                    _ => default_interval_secs,
-                };
-
-                if elapsed_secs < interval_secs {
-                    continue;
-                }
-                elapsed_secs = 0;
+                let global_manual =
+                    global_cfg.sync_interval_minutes == 0 || legacy_interval == "Manual only";
 
                 if let Ok(accounts) = engine.db.get_accounts() {
+                    let semaphore = Arc::new(tokio::sync::Semaphore::new(
+                        global_cfg.max_concurrency.clamp(1, 6) as usize,
+                    ));
+                    let mut handles = Vec::new();
                     for acc in accounts {
+                        if !acc.is_active {
+                            continue;
+                        }
                         let account_auto_sync = engine
                             .db
                             .get_setting(&format!("account_auto_sync.{}", acc.id))
@@ -1298,9 +1372,57 @@ impl SyncEngine {
                             .flatten()
                             .map(|value| value != "false")
                             .unwrap_or(true);
-                        if acc.is_active && account_auto_sync && !engine.is_syncing(&acc.id) {
-                            let _ = engine.sync_account(&acc.id).await;
+                        if !account_auto_sync {
+                            continue;
                         }
+
+                        let has_override =
+                            SyncPerformanceStore::load_account_override(&engine.db, &acc.id)
+                                .is_some();
+                        let resolved =
+                            SyncPerformanceStore::resolve_for_account(&engine.db, &acc.id);
+                        if resolved.pause_sync || !resolved.background_sync_enabled {
+                            continue;
+                        }
+
+                        let interval_secs = if has_override {
+                            if resolved.sync_interval_minutes == 0 {
+                                continue;
+                            }
+                            (resolved.sync_interval_minutes as u64) * 60
+                        } else if global_manual {
+                            continue;
+                        } else if resolved.sync_interval_minutes > 0 {
+                            (resolved.sync_interval_minutes as u64) * 60
+                        } else {
+                            default_interval_secs
+                        };
+
+                        let elapsed = account_elapsed_secs
+                            .entry(acc.id.clone())
+                            .and_modify(|v| *v += 60)
+                            .or_insert(60);
+                        if *elapsed < interval_secs {
+                            continue;
+                        }
+                        *elapsed = 0;
+
+                        if engine.is_syncing(&acc.id) {
+                            continue;
+                        }
+                        let permit = match semaphore.clone().try_acquire_owned() {
+                            Ok(p) => p,
+                            Err(_) => break,
+                        };
+                        let engine_clone = engine.clone();
+                        let acc_id = acc.id.clone();
+                        handles.push(tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ = engine_clone.sync_account(&acc_id).await;
+                        }));
+                    }
+                    for h in handles {
+                        let _ = h.await;
                     }
                 }
             }
@@ -1332,13 +1454,6 @@ impl SyncEngine {
             .get_account(&account_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("Account {} not found", account_id))?;
-        if ProviderRegistry::is_google_mail_auth_disabled(
-            &acc.email,
-            &acc.provider_type,
-            &acc.auth_mode,
-        ) {
-            return Err(GOOGLE_INTEGRATION_DISABLED_ERROR.to_string());
-        }
 
         let stored_secret = CredentialVault::get_secret(&account_id)
             .map_err(|_| format!("Missing credentials for {}", acc.email))?;
@@ -1346,22 +1461,23 @@ impl SyncEngine {
             OAuthTokenManager::resolve_secret(Some(&account_id), &acc.auth_mode, &stored_secret)
                 .await?;
 
+        let incoming_username = acc
+            .incoming_username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&acc.email)
+            .to_string();
         let imap_config = ImapSessionConfig {
             host: acc.imap_host.clone(),
             port: acc.imap_port,
             ssl: acc.imap_ssl,
-            username: acc.email.clone(),
+            username: incoming_username,
             password,
             use_oauth2,
         };
 
-        let attachments_dir = self
-            .db
-            .get_setting("storage_dir")
-            .ok()
-            .flatten()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| std::path::PathBuf::from(s).join("attachments"));
+        let attachments_dir = Some(self.db.effective_storage_dir());
 
         CelestialImapClient::fetch_single_message_body(
             &account_id,
@@ -1385,14 +1501,7 @@ impl SyncEngine {
         for acc in accounts {
             let is_pop3 = acc.incoming_protocol.eq_ignore_ascii_case("pop3")
                 || acc.provider_type.to_lowercase().contains("pop");
-            if !acc.is_active
-                || is_pop3
-                || ProviderRegistry::is_google_mail_auth_disabled(
-                    &acc.email,
-                    &acc.provider_type,
-                    &acc.auth_mode,
-                )
-            {
+            if !acc.is_active || is_pop3 {
                 continue;
             }
 
@@ -1427,13 +1536,6 @@ impl SyncEngine {
                         Ok(Some(a)) if a.is_active => a,
                         _ => break,
                     };
-                    if ProviderRegistry::is_google_mail_auth_disabled(
-                        &current_acc.email,
-                        &current_acc.provider_type,
-                        &current_acc.auth_mode,
-                    ) {
-                        break;
-                    }
 
                     let secret = match CredentialVault::get_secret(&account_id) {
                         Ok(s) if !s.trim().is_empty() => s,
@@ -1457,11 +1559,18 @@ impl SyncEngine {
                         }
                     };
 
+                    let idle_username = current_acc
+                        .incoming_username
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&current_acc.email)
+                        .to_string();
                     let config = ImapSessionConfig {
                         host: current_acc.imap_host.clone(),
                         port: current_acc.imap_port,
                         ssl: current_acc.imap_ssl,
-                        username: current_acc.email.clone(),
+                        username: idle_username,
                         password,
                         use_oauth2,
                     };

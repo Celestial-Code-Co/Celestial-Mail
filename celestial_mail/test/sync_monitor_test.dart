@@ -20,7 +20,7 @@ import 'package:celestial_mail/features/mail/sync_monitor_panel.dart';
 
 import 'helpers/mock_local_notifier_channel.dart';
 
-class _SyncMonitorFakeRepo implements MailRepository {
+class _SyncMonitorFakeRepo extends MailRepository {
   final List<EmailAccount> accounts;
   List<SyncDiagnosticRecord> diagnostics = const [];
   SyncProgressSnapshot currentProgress = const SyncProgressSnapshot();
@@ -183,6 +183,10 @@ class _SyncMonitorFakeRepo implements MailRepository {
     required String bodyText,
     String? bodyHtml,
     List<EmailAttachment> attachments = const [],
+    String? replyTo,
+    DateTime? scheduledAt,
+    String? identityName,
+    String? identityEmail,
   }) async => throw UnimplementedError();
 
   @override
@@ -255,9 +259,6 @@ class _SyncMonitorFakeRepo implements MailRepository {
     String? accountId,
     List<String> messageIds = const [],
   }) async => const {'evaluated': 0, 'matched': 0, 'actions_applied': 0};
-
-  @override
-  Future<String?> getOAuthClientSecret(String key) async => null;
 
   @override
   Future<String?> pickLocalFile() async => null;
@@ -437,7 +438,7 @@ void main() {
       );
 
       unawaited(container.read(mailProvider.notifier).triggerSendReceive());
-      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump(const Duration(milliseconds: 550));
 
       // Compact status bar shows live stats
       expect(find.text('245/850'), findsOneWidget);
@@ -613,7 +614,7 @@ void main() {
 
       expect(find.text('Local database storage'), findsOneWidget);
       expect(
-        find.textContaining('database is not encrypted by the app'),
+        find.textContaining('encrypted .cst (Celestial Storage Technology) containers'),
         findsOneWidget,
       );
       expect(find.text('Local-first SQLite encryption'), findsNothing);
@@ -629,7 +630,7 @@ void main() {
       expect(find.text('3. Analytics and telemetry'), findsOneWidget);
       expect(
         find.textContaining(
-          'does not encrypt the SQLite database or .cma archive files',
+          'does not encrypt the live SQLite working database itself',
         ),
         findsOneWidget,
       );
@@ -656,7 +657,7 @@ void main() {
   );
 
   testWidgets(
-    'Storage & backup keeps native CMA export, validation, and import together',
+    'Storage & backup keeps encrypted .cst storage only and removes .cma',
     (WidgetTester tester) async {
       tester.view.physicalSize = const Size(1400, 1100);
       tester.view.devicePixelRatio = 1.0;
@@ -673,14 +674,52 @@ void main() {
       await tester.tap(find.text('Storage & backup'));
       await tester.pumpAndSettle();
 
-      expect(find.text('Native CELESTIAL Mail Archive (.cma)'), findsOneWidget);
-      expect(find.text('Export .cma Archive'), findsOneWidget);
-      expect(find.text('Validate .cma Archive'), findsOneWidget);
-      expect(find.text('Import .cma Archive'), findsOneWidget);
+      expect(find.text('STORAGE & BACKUP'), findsOneWidget);
+      expect(find.text('MAIL RETENTION & CLEANUP'), findsOneWidget);
+      expect(find.text('Create Backup'), findsOneWidget);
+      expect(find.text('Open .cst File'), findsOneWidget);
+      expect(find.text('Change Storage Location'), findsOneWidget);
+      expect(find.text('Open Storage Folder'), findsOneWidget);
+      expect(find.text('Native CELESTIAL Mail Archive (.cma)'), findsNothing);
+      expect(find.text('Export .cma Archive'), findsNothing);
+      expect(find.text('Validate .cma Archive'), findsNothing);
+      expect(find.text('Import .cma Archive'), findsNothing);
       expect(
-        find.textContaining('credentials and app settings are never imported'),
+        find.text('CELESTIAL STORAGE (.CST) & INTEGRITY DIAGNOSTICS'),
+        findsNothing,
+      );
+    },
+  );
+
+  testWidgets(
+    'Settings exposes Gmail-style Filters & Rules panel',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1400, 1100);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final repo = _SyncMonitorFakeRepo(accounts: const []);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [mailRepositoryProvider.overrideWithValue(repo)],
+          child: const MaterialApp(home: Scaffold(body: SettingsView())),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Filters & Rules'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('FILTERS & AUTOMATIC RULES'), findsOneWidget);
+      expect(find.text('Create a new filter'), findsOneWidget);
+      await tester.tap(find.text('Create a new filter'));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.text('Create Filter · Step 1 of 2 (Match Criteria)'),
         findsOneWidget,
       );
+      expect(find.text('Test filter'), findsOneWidget);
+      expect(find.text('Continue to actions →'), findsOneWidget);
     },
   );
 

@@ -120,6 +120,23 @@ class StorageInspector {
     final rootDatabase = File(
       '${root.path}${Platform.pathSeparator}celestial_mail.db',
     );
+    final activeCstPointer = File(
+      '${root.path}${Platform.pathSeparator}Data${Platform.pathSeparator}.cst_active_path',
+    );
+    File? activeCstFile;
+    if (await activeCstPointer.exists()) {
+      final pointed = (await activeCstPointer.readAsString()).trim();
+      if (pointed.isNotEmpty && pointed.toLowerCase().endsWith('.cst')) {
+        final candidate = File(pointed);
+        if (await candidate.exists()) activeCstFile = candidate;
+      }
+    }
+    activeCstFile ??= () {
+      final defaultCst = File(
+        '${root.path}${Platform.pathSeparator}Data${Platform.pathSeparator}celestial_mail.cst',
+      );
+      return defaultCst.existsSync() ? defaultCst : null;
+    }();
     final database = await dataDatabase.exists()
         ? dataDatabase
         : await rootDatabase.exists()
@@ -136,6 +153,34 @@ class StorageInspector {
       'Backups',
     ]);
     final migrationIncomplete = await _hasMigrationArtifacts(root);
+
+    if (activeCstFile != null) {
+      final cstBytes = await activeCstFile.readAsBytes();
+      final validMagic = cstBytes.length >= 64 &&
+          cstBytes[0] == 0x43 && // 'C'
+          cstBytes[1] == 0x53 && // 'S'
+          cstBytes[2] == 0x54 && // 'T'
+          cstBytes[3] == 0x31; // '1'
+      return StorageInspection(
+        path: root.path,
+        databasePath: activeCstFile.path,
+        databaseVersion: validMagic ? cstBytes[8] : null,
+        accountCount: null,
+        messageCount: null,
+        accounts: const [],
+        folders: const [],
+        storageBytes: bytes,
+        attachmentsFound: attachmentsFound,
+        archivesFound: archivesFound,
+        migrationIncomplete: migrationIncomplete,
+        integrity: validMagic
+            ? 'ok (encrypted .cst envelope; open app to verify AEAD tag)'
+            : 'Invalid .cst header signature',
+        compatibility: validMagic
+            ? 'Compatible'
+            : 'Corrupt or unrecognized .cst container',
+      );
+    }
 
     if (database == null) {
       return StorageInspection(

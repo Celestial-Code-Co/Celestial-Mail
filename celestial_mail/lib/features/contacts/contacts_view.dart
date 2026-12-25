@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/contacts/contacts_sync_service.dart';
@@ -356,6 +357,68 @@ class _ContactsViewState extends ConsumerState<ContactsView> {
                 ),
               ),
               const SizedBox(width: 10),
+              OutlinedButton.icon(
+                onPressed: () async {
+                  final added = await ref
+                      .read(mailRepositoryProvider)
+                      .extractContactsFromMail();
+                  await _loadContacts();
+                  if (mounted) {
+                    _showMessage('Extracted $added new contact(s) from mail.');
+                  }
+                },
+                icon: const Icon(Icons.auto_fix_high_outlined, size: 16),
+                label: const Text('Extract from Mail'),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                onPressed: () async {
+                  final seen = <String, List<ContactRecord>>{};
+                  for (final c in _contacts) {
+                    final k = c.email.trim().toLowerCase();
+                    seen.putIfAbsent(k, () => []).add(c);
+                  }
+                  final dups = seen.values.where((g) => g.length > 1).toList();
+                  if (dups.isEmpty) {
+                    _showMessage('No duplicate contacts found.');
+                    return;
+                  }
+                  int removed = 0;
+                  for (final group in dups) {
+                    for (final extra in group.skip(1)) {
+                      await NativeMailService.instance.deleteContact(extra.id);
+                      removed++;
+                    }
+                  }
+                  await _loadContacts();
+                  if (mounted) {
+                    _showMessage('Merged/removed $removed duplicate contact(s).');
+                  }
+                },
+                icon: const Icon(Icons.merge_type_rounded, size: 16),
+                label: const Text('Deduplicate'),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                onPressed: () async {
+                  final lines = [
+                    'Name,Email,Phone,Company,Notes',
+                    ..._contacts.map(
+                      (c) =>
+                          '"${c.displayName.replaceAll('"', '""')}","${c.email}","${c.phone ?? ''}","${c.company ?? ''}","${(c.notes ?? '').replaceAll('"', '""')}"',
+                    ),
+                  ];
+                  await Clipboard.setData(
+                    ClipboardData(text: lines.join('\n')),
+                  );
+                  if (mounted) {
+                    _showMessage('Copied ${_contacts.length} contacts as CSV.');
+                  }
+                },
+                icon: const Icon(Icons.download_outlined, size: 16),
+                label: const Text('Export CSV'),
+              ),
+              const SizedBox(width: 8),
               OutlinedButton.icon(
                 onPressed: _isSyncing ? null : _syncContacts,
                 icon: _isSyncing

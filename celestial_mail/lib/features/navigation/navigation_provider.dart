@@ -1,6 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-enum NavSection { mail, contacts, calendar, tasks, settings }
+enum NavSection { mail, contacts, calendar, tasks, rules, executionHistory, settings }
 
 class NavigationState {
   final NavSection currentSection;

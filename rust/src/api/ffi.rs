@@ -11,17 +11,27 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::runtime::Runtime;
 use uuid::Uuid;
 
+use crate::account_engine::{
+    account_config::{
+        AuthMethod, IncomingProtocol, IncomingServerConfig, OAuth2Config, OutgoingServerConfig,
+        SocketSecurity,
+    },
+    account_manager::{AccountManager, CreateAccountRequest, UpdateAccountRequest},
+    account_persistence,
+    authentication::{load_incoming_secret, load_outgoing_secret, resolve_protocol_credential},
+    connection_validator::ConnectionValidator,
+    server_discovery::ServerDiscovery,
+};
 use crate::authentication::credentials::CredentialVault;
 use crate::authentication::oauth::OAuthTokenManager;
 use crate::protocols::imap::{CelestialImapClient, ImapSessionConfig};
 use crate::protocols::parse_mime_bytes_with_dir;
-use crate::protocols::pop3::{CelestialPop3Client, Pop3SessionConfig};
 use crate::protocols::smtp::{
     CelestialSmtpClient, OutboxAttachment, SendEmailRequest, SmtpSessionConfig,
 };
+#[cfg(test)]
 use crate::protocols::validate_endpoint;
 use crate::providers::provider_config::ProviderRegistry;
-use crate::storage::cma_archive::{create_cma_archive, import_cma_archive, validate_cma_archive};
 use crate::storage::db::MailDatabase;
 use crate::storage::models::*;
 use crate::synchronization::engine::SyncEngine;
@@ -826,15 +836,89 @@ fn imported_message_id(account_id: &str, folder_id: &str, raw: &[u8]) -> String 
     format!("import_{hash:016x}")
 }
 
+fn resolve_active_cst_path(storage_root: &Path) -> PathBuf {
+    let pointer = storage_root.join("Data").join(".cst_active_path");
+    if let Ok(raw) = std::fs::read_to_string(&pointer) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            if candidate
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("cst"))
+            {
+                return candidate;
+            }
+        }
+    }
+    let single_file = storage_root.join("CelestialMail.cst");
+    if single_file.is_file() {
+        return single_file;
+    }
+    let legacy = storage_root.join("Data").join("celestial_mail.cst");
+    if legacy.is_file() {
+        return legacy;
+    }
+    single_file
+}
+
+fn save_active_cst_path(storage_root: &Path, cst_path: &Path) -> Result<(), String> {
+    let canonical_single = storage_root.join("CelestialMail.cst");
+    if cst_path == canonical_single {
+        // Keep clean single-file layout without creating extra directories.
+        let pointer = storage_root.join("Data").join(".cst_active_path");
+        if pointer.is_file() {
+            let _ = std::fs::remove_file(pointer);
+        }
+        return Ok(());
+    }
+    let data_dir = storage_root.join("Data");
+    std::fs::create_dir_all(&data_dir)
+        .map_err(|e| format!("Could not create Data directory for CST pointer: {}", e))?;
+    let pointer = data_dir.join(".cst_active_path");
+    std::fs::write(&pointer, cst_path.to_string_lossy().as_bytes())
+        .map_err(|e| format!("Could not persist active .cst pointer: {}", e))?;
+    Ok(())
+}
+
 fn storage_migration_stage(source: &MailDatabase, destination: &Path) -> Result<(), String> {
-    let source_root = source.storage_dir();
-    let source_database = source_root.join("Data").join("celestial_mail.db");
-    migrate_database_snapshot(&source_database, source_root, destination)?;
-    let destination_root = canonical_path(destination)?;
-    for directory in ["Downloads", "Imports", "Exports", "Backups"] {
-        std::fs::create_dir_all(destination_root.join(directory))
+    let source_root = source.effective_storage_dir();
+    let dest_data = destination.join("Data");
+    std::fs::create_dir_all(&dest_data)
+        .map_err(|e| format!("Could not create destination Data directory: {}", e))?;
+    for directory in ["Attachments", "Downloads", "Imports", "Exports", "Backups"] {
+        std::fs::create_dir_all(destination.join(directory))
             .map_err(|e| format!("Could not create {} directory: {}", directory, e))?;
     }
+
+    let source_database = source_root.join("Data").join("celestial_mail.db");
+    if source_database.is_file() {
+        let _ = migrate_database_snapshot(&source_database, &source_root, destination);
+    } else {
+        let dest_att = destination.join("Attachments");
+        let _ = copy_attachments(&source_root, &dest_att);
+    }
+
+    // Export & verify active CST store into destination directory
+    let master_key = crate::storage::cst_format::get_or_create_cst_master_key()?;
+    let dest_cst = dest_data.join("celestial_mail.cst");
+    let (payload, saved) = crate::storage::cst_format::build_cst_payload_from_db(source)?;
+    crate::storage::cst_format::write_cst_file(
+        &dest_cst,
+        &payload,
+        saved,
+        &master_key,
+        crate::storage::cst_format::CST_MASTER_KEY_VAULT_ID,
+    )?;
+    let val = crate::storage::cst_format::validate_cst_file(&dest_cst, &master_key)?;
+    if !val.valid {
+        return Err("Migrated .cst store failed post-write validation.".to_string());
+    }
+    let destination_root = canonical_path(destination)?;
+    save_active_cst_path(
+        &destination_root,
+        &destination_root.join("Data").join("celestial_mail.cst"),
+    )?;
     Ok(())
 }
 
@@ -888,25 +972,83 @@ fn initialize_engine(
     if let Err(e) = migrate_startup_storage(&storage_root, allow_appdata_source) {
         return to_c_string::<()>(Err(format!("Existing mail data migration failed: {}", e)));
     }
-    for directory in [
-        "Data",
-        "Attachments",
-        "Downloads",
-        "Imports",
-        "Exports",
-        "Backups",
-    ] {
-        if let Err(e) = std::fs::create_dir_all(storage_root.join(directory)) {
+    // Single-file storage architecture: do NOT auto-create the 10-folder / 30-subdir tree.
+    let active_cst_path = resolve_active_cst_path(&storage_root);
+    let master_key = match crate::storage::cst_format::get_or_create_cst_master_key_for_store(
+        &active_cst_path,
+    ) {
+        Ok(k) => k,
+        Err(e) => {
             return to_c_string::<()>(Err(format!(
-                "Could not create {} directory: {}",
-                directory, e
-            )));
+                "Could not access CST master encryption key: {}",
+                e
+            )))
         }
+    };
+
+    // Crash recovery: clean interrupted .tmp staging files or recover missing primary .cst from .cst.bak
+    if let Err(e) =
+        crate::storage::cst_format::recover_interrupted_cst_writes(&active_cst_path, &master_key)
+    {
+        return to_c_string::<()>(Err(format!("CST crash recovery error: {}", e)));
     }
 
-    let db = match MailDatabase::new(&db_path) {
+    // Legacy SQLite protection & safe verified migration into .cst (never auto-deletes legacy SQLite)
+    if !active_cst_path.exists() && db_path.is_file() {
+        let legacy_db = match MailDatabase::new(&db_path) {
+            Ok(d) => d,
+            Err(e) => {
+                return to_c_string::<()>(Err(format!(
+                    "Could not inspect legacy SQLite database for CST migration: {}",
+                    e
+                )))
+            }
+        };
+        let migration_report = match crate::storage::cst_format::migrate_sqlite_to_cst(
+            &legacy_db,
+            &active_cst_path,
+            &master_key,
+            crate::storage::cst_format::CST_MASTER_KEY_VAULT_ID,
+        ) {
+            Ok(rep) => rep,
+            Err(e) => {
+                return to_c_string::<()>(Err(format!(
+                    "Legacy SQLite -> .cst migration failed (original database preserved): {}",
+                    e
+                )))
+            }
+        };
+        let manifest = crate::storage::cst_format::CstMigrationManifest {
+            format_version: crate::storage::cst_format::CST_FORMAT_VERSION,
+            migrated_at_utc: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            legacy_sqlite_path: db_path.to_string_lossy().to_string(),
+            backup_sqlite_path: migration_report.backup_sqlite_path.clone(),
+            cst_path: migration_report.cst_path.clone(),
+            source_preserved: true,
+            verified: migration_report.verified,
+            messages_migrated: migration_report.messages_migrated,
+            unique_blobs_written: migration_report.unique_blobs_written,
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&manifest) {
+            let _ = std::fs::write(
+                storage_root
+                    .join("Data")
+                    .join(".cst_migration_manifest.json"),
+                json,
+            );
+        }
+        let _ = save_active_cst_path(&storage_root, &active_cst_path);
+        drop(legacy_db);
+    }
+
+    let db = match MailDatabase::open_cst_store(
+        &storage_root,
+        &active_cst_path,
+        master_key,
+        crate::storage::cst_format::CST_MASTER_KEY_VAULT_ID,
+    ) {
         Ok(d) => Arc::new(d),
-        Err(e) => return to_c_string::<()>(Err(format!("SQLite init error: {}", e))),
+        Err(e) => return to_c_string::<()>(Err(format!("CST storage init error: {}", e))),
     };
 
     let sync_engine = Arc::new(SyncEngine::new(db.clone()));
@@ -979,57 +1121,23 @@ pub extern "C" fn celestial_migrate_storage(destination_ptr: *const c_char) -> *
             ));
         }
         match storage_migration_stage(&ctx.db, &destination) {
-            Ok(()) => to_c_string(Ok(destination.to_string_lossy().to_string())),
+            Ok(()) => {
+                let dest_cst = destination.join("Data").join("celestial_mail.cst");
+                if let Ok(key) = crate::storage::cst_format::get_or_create_cst_master_key() {
+                    let _ = ctx.db.switch_active_cst_store(
+                        Some(&destination),
+                        &dest_cst,
+                        key,
+                        crate::storage::cst_format::CST_MASTER_KEY_VAULT_ID,
+                        false,
+                    );
+                }
+                to_c_string(Ok(destination.to_string_lossy().to_string()))
+            }
             Err(e) => to_c_string::<()>(Err(e)),
         }
     })
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_migrate_storage".to_string())))
-}
-
-#[no_mangle]
-pub extern "C" fn celestial_export_cma_archive(destination_ptr: *const c_char) -> *mut c_char {
-    std::panic::catch_unwind(|| {
-        let ctx = match get_engine() {
-            Ok(context) => context,
-            Err(error) => return to_c_string::<()>(Err(error)),
-        };
-        let destination = PathBuf::from(unsafe { parse_c_str(destination_ptr) });
-        match create_cma_archive(&ctx.db, &destination) {
-            Ok(summary) => to_c_string(Ok(summary)),
-            Err(error) => to_c_string::<()>(Err(error)),
-        }
-    })
-    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_export_cma_archive".to_string())))
-}
-
-#[no_mangle]
-pub extern "C" fn celestial_validate_cma_archive(path_ptr: *const c_char) -> *mut c_char {
-    std::panic::catch_unwind(|| {
-        let path = PathBuf::from(unsafe { parse_c_str(path_ptr) });
-        match validate_cma_archive(&path) {
-            Ok(summary) => to_c_string(Ok(summary)),
-            Err(error) => to_c_string::<()>(Err(error)),
-        }
-    })
-    .unwrap_or_else(|_| {
-        to_c_string::<()>(Err("Panic in celestial_validate_cma_archive".to_string()))
-    })
-}
-
-#[no_mangle]
-pub extern "C" fn celestial_import_cma_archive(path_ptr: *const c_char) -> *mut c_char {
-    std::panic::catch_unwind(|| {
-        let ctx = match get_engine() {
-            Ok(context) => context,
-            Err(error) => return to_c_string::<()>(Err(error)),
-        };
-        let path = PathBuf::from(unsafe { parse_c_str(path_ptr) });
-        match import_cma_archive(&ctx.db, &path) {
-            Ok(summary) => to_c_string(Ok(summary)),
-            Err(error) => to_c_string::<()>(Err(error)),
-        }
-    })
-    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_import_cma_archive".to_string())))
 }
 
 #[no_mangle]
@@ -1054,22 +1162,44 @@ pub extern "C" fn celestial_backup_database(destination_ptr: *const c_char) -> *
             return to_c_string::<()>(Err(format!("Could not create backup directory: {}", e)));
         }
         let temporary = destination.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
-        let result = ctx
-            .db
-            .backup_to(&temporary)
-            .map_err(|e| format!("SQLite online backup failed: {}", e))
-            .and_then(|_| {
-                let check =
-                    Connection::open_with_flags(&temporary, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                        .map_err(|e| format!("Could not verify the backup: {}", e))?
-                        .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
-                        .map_err(|e| format!("Could not verify the backup: {}", e))?;
-                if check != "ok" {
-                    return Err(format!("Backup integrity check failed: {}", check));
+        let is_cst_target = crate::storage::cst_format::is_cst_path(&destination);
+        let result = if is_cst_target {
+            crate::storage::cst_format::get_or_create_cst_master_key_for_store(
+                ctx.db.active_cst_path().as_deref().unwrap_or(&destination),
+            )
+            .and_then(|master_key| {
+                let (payload, saved) =
+                    crate::storage::cst_format::build_cst_payload_from_db(&ctx.db)?;
+                crate::storage::cst_format::write_cst_file(
+                    &destination,
+                    &payload,
+                    saved,
+                    &master_key,
+                    crate::storage::cst_format::CST_MASTER_KEY_VAULT_ID,
+                )?;
+                let rep = crate::storage::cst_format::validate_cst_file(&destination, &master_key)?;
+                if !rep.valid {
+                    return Err("Created .cst backup failed integrity validation.".to_string());
                 }
-                std::fs::rename(&temporary, &destination)
-                    .map_err(|e| format!("Could not finalize the backup: {}", e))
-            });
+                Ok(())
+            })
+        } else {
+            ctx.db
+                .backup_to(&temporary)
+                .map_err(|e| format!("SQLite online backup failed: {}", e))
+                .and_then(|_| {
+                    let check =
+                        Connection::open_with_flags(&temporary, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                            .map_err(|e| format!("Could not verify the backup: {}", e))?
+                            .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                            .map_err(|e| format!("Could not verify the backup: {}", e))?;
+                    if check != "ok" {
+                        return Err(format!("Backup integrity check failed: {}", check));
+                    }
+                    std::fs::rename(&temporary, &destination)
+                        .map_err(|e| format!("Could not finalize the backup: {}", e))
+                })
+        };
         if let Err(e) = result {
             let _ = std::fs::remove_file(&temporary);
             return to_c_string::<()>(Err(e));
@@ -1209,6 +1339,13 @@ pub extern "C" fn celestial_create_local_archive_account() -> *mut c_char {
             smtp_ssl: false,
             is_active: false,
             created_at: chrono::Utc::now().timestamp_millis(),
+            incoming_username: None,
+            incoming_security: "none".to_string(),
+            smtp_username: None,
+            smtp_security: "none".to_string(),
+            smtp_auth_mode: "none".to_string(),
+            leave_on_server: true,
+            oauth_config_json: None,
         };
         match ctx.db.insert_account(&account) {
             Ok(()) => to_c_string(Ok(id)),
@@ -1237,7 +1374,9 @@ pub extern "C" fn celestial_import_raw_mime_batch(payload_ptr: *const c_char) ->
             }
         };
 
+        let _cst_batch = ctx.db.begin_cst_batch();
         let mut messages = Vec::new();
+        let mut cid_pairs: Vec<(String, String)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut skipped = 0_u32;
         let mut errors = Vec::new();
@@ -1282,6 +1421,7 @@ pub extern "C" fn celestial_import_raw_mime_batch(payload_ptr: *const c_char) ->
             }
 
             let parsed = parse_mime_bytes_with_dir(&raw, &id, Some(ctx.db.storage_dir()));
+            cid_pairs.extend(parsed.cid_attachments);
             if parsed.subject == "Unparsed message"
                 && parsed.sender_address.is_empty()
                 && parsed.body_text.is_empty()
@@ -1328,6 +1468,11 @@ pub extern "C" fn celestial_import_raw_mime_batch(payload_ptr: *const c_char) ->
 
         let inserted = match ctx.db.save_messages_batch(&messages) {
             Ok((inserted, updated)) => {
+                for (att_id, cid) in cid_pairs {
+                    let _ = ctx
+                        .db
+                        .set_attachment_cid_and_hash(&att_id, Some(&cid), true, None);
+                }
                 skipped += updated;
                 inserted
             }
@@ -1372,7 +1517,9 @@ pub extern "C" fn celestial_get_accounts() -> *mut c_char {
         for acc in accounts {
             let is_local_archive = acc.provider_type == "local_archive";
             let has_credentials = !is_local_archive
-                && CredentialVault::get_secret(&acc.id)
+                && CredentialVault::get_secret_opt(&acc.id)
+                    .ok()
+                    .flatten()
                     .map(|s| !s.trim().is_empty())
                     .unwrap_or(false);
 
@@ -1401,7 +1548,7 @@ pub extern "C" fn celestial_get_accounts() -> *mut c_char {
                 sync_status = "auth_required".to_string();
                 if last_error.is_none() {
                     last_error = Some(if acc.auth_mode.eq_ignore_ascii_case("oauth2") {
-                        "OAuth 2.0 sign-in required in Windows Credential Manager".to_string()
+                        "OAuth2 token missing in Windows Credential Manager".to_string()
                     } else {
                         "Credentials missing in Windows Credential Manager".to_string()
                     });
@@ -1452,8 +1599,17 @@ struct AddAccountPayload {
     smtp_host: Option<String>,
     smtp_port: Option<u16>,
     smtp_ssl: Option<bool>,
+    incoming_username: Option<String>,
+    incoming_security: Option<String>,
+    smtp_username: Option<String>,
+    smtp_security: Option<String>,
+    smtp_auth_mode: Option<String>,
+    smtp_password: Option<String>,
+    leave_on_server: Option<bool>,
+    oauth2: Option<OAuth2Config>,
 }
 
+#[cfg(test)]
 fn validate_account_server_settings(
     incoming_protocol: &str,
     incoming_host: &str,
@@ -1477,7 +1633,11 @@ fn validate_account_server_settings(
 
 #[cfg(test)]
 mod account_server_settings_tests {
-    use super::validate_account_server_settings;
+    use super::{
+        classify_connection_error, run_connection_test_detailed, validate_account_server_settings,
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
 
     #[test]
     fn account_configuration_requires_supported_protocol_and_valid_endpoints() {
@@ -1509,6 +1669,173 @@ mod account_server_settings_tests {
         )
         .is_err());
     }
+
+    #[test]
+    fn error_classifier_distinguishes_all_connection_and_auth_failures() {
+        assert_eq!(
+            classify_connection_error(
+                "failed to lookup address information: No such host",
+                false,
+                "IMAP",
+                "bad.invalid",
+                993
+            )
+            .0,
+            "dns_failure"
+        );
+        assert_eq!(
+            classify_connection_error(
+                "Connection timed out connecting to 1.2.3.4:993",
+                false,
+                "IMAP",
+                "1.2.3.4",
+                993
+            )
+            .0,
+            "connection_timeout"
+        );
+        assert_eq!(
+            classify_connection_error(
+                "TLS handshake failed: certificate verify failed",
+                false,
+                "IMAP",
+                "mail.test",
+                993
+            )
+            .0,
+            "tls_failure"
+        );
+        assert_eq!(
+            classify_connection_error(
+                "OAuth access token expired and no refresh token is stored",
+                true,
+                "OAuth",
+                "imap.gmail.com",
+                993
+            )
+            .0,
+            "expired_access_token"
+        );
+        assert_eq!(
+            classify_connection_error(
+                "OAuth refresh failed (invalid_grant): Token has been revoked",
+                true,
+                "OAuth",
+                "imap.gmail.com",
+                993
+            )
+            .0,
+            "oauth_failure"
+        );
+        assert_eq!(
+            classify_connection_error(
+                "IMAP unsupported authentication mechanism: host does not advertise AUTH=XOAUTH2",
+                true,
+                "IMAP",
+                "mail.test",
+                993
+            )
+            .0,
+            "unsupported_auth_mechanism"
+        );
+        assert_eq!(
+            classify_connection_error(
+                "IMAP login failed: Invalid credentials (AUTHENTICATIONFAILED)",
+                false,
+                "IMAP",
+                "imap.test",
+                993
+            )
+            .0,
+            "auth_rejected"
+        );
+        assert_eq!(
+            classify_connection_error(
+                "SMTP sending failure via smtp.test: 550 5.7.1 Relay access denied",
+                false,
+                "SMTP",
+                "smtp.test",
+                465
+            )
+            .0,
+            "smtp_send_failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn independent_connection_test_reports_incoming_ok_and_outgoing_rejected_separately() {
+        // Controlled IMAP server accepting login
+        let imap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((socket, _)) = imap_listener.accept().await {
+                let (r, mut w) = socket.into_split();
+                let mut reader = BufReader::new(r);
+                let _ = w
+                    .write_all(b"* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] Ready\r\n")
+                    .await;
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let tag = line.split_whitespace().next().unwrap_or("A1");
+                    let _ = w.write_all(format!("{} OK Done\r\n", tag).as_bytes()).await;
+                    if line.to_uppercase().contains("LOGOUT") {
+                        break;
+                    }
+                    line.clear();
+                }
+            }
+        });
+
+        // Controlled SMTP server rejecting credentials with 535
+        let smtp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let smtp_port = smtp_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((socket, _)) = smtp_listener.accept().await {
+                let (r, mut w) = socket.into_split();
+                let mut reader = BufReader::new(r);
+                let _ = w.write_all(b"220 localhost ESMTP\r\n").await;
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let upper = line.trim().to_uppercase();
+                    if upper.starts_with("EHLO") {
+                        let _ = w
+                            .write_all(b"250-localhost\r\n250 AUTH PLAIN LOGIN\r\n")
+                            .await;
+                    } else if upper.starts_with("AUTH ") {
+                        let _ = w
+                            .write_all(b"535 5.7.8 Authentication credentials invalid\r\n")
+                            .await;
+                    } else if upper == "QUIT" {
+                        let _ = w.write_all(b"221 Bye\r\n").await;
+                        break;
+                    } else {
+                        let _ = w.write_all(b"250 Ok\r\n").await;
+                    }
+                    line.clear();
+                }
+            }
+        });
+
+        let report = run_connection_test_detailed(
+            "imap",
+            "cs.gandhidham@divyashipping.com".to_string(),
+            "password",
+            "secret".to_string(),
+            "127.0.0.1".to_string(),
+            imap_port,
+            false,
+            "127.0.0.1".to_string(),
+            smtp_port,
+            false,
+            None,
+        )
+        .await;
+
+        assert!(!report.overall_ok);
+        assert!(report.incoming.ok);
+        assert!(!report.outgoing.ok);
+        assert_eq!(report.outgoing.error_kind.as_deref(), Some("auth_rejected"));
+    }
 }
 
 #[no_mangle]
@@ -1526,62 +1853,61 @@ pub extern "C" fn celestial_add_account(payload_ptr: *const c_char) -> *mut c_ch
         };
 
         let email_trimmed = payload.email.trim().to_string();
-        if !email_trimmed.contains('@') {
-            return to_c_string::<()>(Err("Invalid email address".to_string()));
-        }
-        if ProviderRegistry::is_google_mail_auth_disabled(
-            &email_trimmed,
-            payload.provider_type.as_deref().unwrap_or_default(),
-            payload.auth_mode.as_deref().unwrap_or("password"),
-        ) {
-            return to_c_string::<()>(Err(
-                crate::providers::provider_config::GOOGLE_INTEGRATION_DISABLED_ERROR.to_string(),
-            ));
-        }
-
-        if let Ok(existing_accounts) = ctx.db.get_accounts() {
-            if existing_accounts
-                .iter()
-                .any(|a| a.email.eq_ignore_ascii_case(&email_trimmed))
-            {
-                return to_c_string::<()>(Err(format!(
-                    "An account for {} is already connected. Use Reconnect in Settings > Accounts to re-authorize it.",
-                    email_trimmed
-                )));
-            }
-        }
-
-        let id = format!("acc_{}", Uuid::new_v4().simple());
         let preset = ProviderRegistry::get_preset_for_email(&email_trimmed);
-
         let prov_type = payload.provider_type.unwrap_or_else(|| {
-            preset.as_ref().map(|p| p.name.to_string()).unwrap_or_else(|| "custom".to_string())
+            preset
+                .as_ref()
+                .map(|p| p.name.to_string())
+                .unwrap_or_else(|| "Custom".to_string())
         });
-
-        let incoming_protocol = payload
-            .incoming_protocol
-            .unwrap_or_else(|| {
-                if prov_type.to_lowercase().contains("pop") {
-                    "pop3".to_string()
-                } else {
-                    "imap".to_string()
-                }
-            });
-
+        let incoming_protocol = payload.incoming_protocol.unwrap_or_else(|| {
+            if prov_type.to_lowercase().contains("pop") {
+                "pop3".to_string()
+            } else {
+                "imap".to_string()
+            }
+        });
         let i_host = payload
             .imap_host
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| preset.as_ref().map(|p| p.imap_host.to_string()))
+            .or_else(|| {
+                preset.as_ref().map(|p| {
+                    if incoming_protocol.eq_ignore_ascii_case("pop3") && !p.pop3_host.is_empty() {
+                        p.pop3_host.to_string()
+                    } else {
+                        p.imap_host.to_string()
+                    }
+                })
+            })
             .unwrap_or_default();
         let i_port = payload
             .imap_port
-            .or_else(|| preset.as_ref().map(|p| p.imap_port))
-            .unwrap_or(if incoming_protocol == "pop3" { 995 } else { 993 });
+            .or_else(|| {
+                preset.as_ref().map(|p| {
+                    if incoming_protocol.eq_ignore_ascii_case("pop3") {
+                        p.pop3_port
+                    } else {
+                        p.imap_port
+                    }
+                })
+            })
+            .unwrap_or(if incoming_protocol.eq_ignore_ascii_case("pop3") {
+                995
+            } else {
+                993
+            });
         let i_ssl = payload
             .imap_ssl
-            .or_else(|| preset.as_ref().map(|p| p.imap_ssl))
+            .or_else(|| {
+                preset.as_ref().map(|p| {
+                    if incoming_protocol.eq_ignore_ascii_case("pop3") {
+                        p.pop3_ssl
+                    } else {
+                        p.imap_ssl
+                    }
+                })
+            })
             .unwrap_or(true);
-
         let s_host = payload
             .smtp_host
             .filter(|s| !s.trim().is_empty())
@@ -1596,110 +1922,219 @@ pub extern "C" fn celestial_add_account(payload_ptr: *const c_char) -> *mut c_ch
             .or_else(|| preset.as_ref().map(|p| p.smtp_ssl))
             .unwrap_or(true);
 
-        let auth_mode = payload
-            .auth_mode
-            .as_deref()
-            .unwrap_or("password")
-            .trim()
-            .to_string();
+        let i_sec = payload.incoming_security.unwrap_or_else(|| {
+            if i_ssl {
+                "ssl_tls".to_string()
+            } else if crate::protocols::is_loopback_host(&i_host) {
+                "none".to_string()
+            } else {
+                "starttls".to_string()
+            }
+        });
+        let s_sec = payload.smtp_security.unwrap_or_else(|| {
+            if s_port == 465 || (s_ssl && !matches!(s_port, 25 | 587 | 2525)) {
+                "ssl_tls".to_string()
+            } else if !s_ssl && crate::protocols::is_loopback_host(&s_host) {
+                "none".to_string()
+            } else {
+                "starttls".to_string()
+            }
+        });
 
-        let record = AccountRecord {
-            id: id.clone(),
+        let req = CreateAccountRequest {
             email: email_trimmed,
-            display_name: payload.display_name.trim().to_string(),
-            provider_type: prov_type,
+            display_name: payload.display_name,
+            provider_name: Some(prov_type),
             incoming_protocol,
-            auth_mode,
-            imap_host: i_host,
-            imap_port: i_port,
-            imap_ssl: i_ssl,
+            incoming_host: i_host,
+            incoming_port: i_port,
+            incoming_security: i_sec,
+            incoming_auth_method: payload.auth_mode.clone(),
+            incoming_username: payload.incoming_username,
+            incoming_password: payload.password,
+            leave_on_server: payload.leave_on_server.unwrap_or(true),
             smtp_host: s_host,
             smtp_port: s_port,
-            smtp_ssl: s_ssl,
-            is_active: true,
-            created_at: chrono::Utc::now().timestamp_millis(),
+            smtp_security: s_sec,
+            smtp_auth_method: payload.smtp_auth_mode.or(payload.auth_mode),
+            smtp_username: payload.smtp_username,
+            smtp_password: payload.smtp_password,
+            oauth2: payload.oauth2,
         };
 
-        if let Err(error) = validate_account_server_settings(
-            &record.incoming_protocol,
-            &record.imap_host,
-            record.imap_port,
-            &record.smtp_host,
-            record.smtp_port,
-        ) {
-            return to_c_string::<()>(Err(error));
+        match AccountManager::create_account(&ctx.db, req) {
+            Ok((_rec, enriched)) => to_c_string(Ok(enriched)),
+            Err(e) => to_c_string::<()>(Err(e)),
         }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_add_account".to_string())))
+}
 
-        // Store credentials in Windows Credential Manager (DPAPI) before/with persisting account
-        let has_credentials = if let Some(pwd) = payload.password {
-            if !pwd.is_empty() {
-                if let Err(e) = CredentialVault::store_secret(&id, &pwd) {
-                    return to_c_string::<()>(Err(format!(
-                        "Failed to secure credentials in Windows Credential Manager: {}",
-                        e
-                    )));
+#[no_mangle]
+pub extern "C" fn celestial_create_account_v2(payload_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let payload_str = unsafe { parse_c_str(payload_ptr) };
+        let req: CreateAccountRequest = match serde_json::from_str(&payload_str) {
+            Ok(r) => r,
+            Err(e) => return to_c_string::<()>(Err(format!("Invalid account payload: {e}"))),
+        };
+        match AccountManager::create_account(&ctx.db, req) {
+            Ok((_rec, enriched)) => to_c_string(Ok(enriched)),
+            Err(e) => to_c_string::<()>(Err(e)),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_create_account_v2".to_string())))
+}
+
+#[derive(Deserialize)]
+struct DiscoverAccountPayload {
+    email: String,
+    preferred_protocol: Option<String>,
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_discover_account_config(payload_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let payload_str = unsafe { parse_c_str(payload_ptr) };
+        let payload: DiscoverAccountPayload = match serde_json::from_str(&payload_str) {
+            Ok(p) => p,
+            Err(e) => return to_c_string::<()>(Err(format!("Invalid discovery payload: {e}"))),
+        };
+        let preferred = payload
+            .preferred_protocol
+            .as_deref()
+            .and_then(|s| IncomingProtocol::from_lossy(s).ok())
+            .unwrap_or(IncomingProtocol::Imap);
+        let rt = get_runtime();
+        let report = rt.block_on(ServerDiscovery::discover(&payload.email, preferred));
+        to_c_string(Ok(report))
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_discover_account_config".to_string()))
+    })
+}
+
+#[derive(Deserialize)]
+struct ValidateAccountConfigPayload {
+    email: String,
+    incoming_protocol: String,
+    incoming_host: String,
+    incoming_port: u16,
+    incoming_security: String,
+    incoming_auth_method: Option<String>,
+    incoming_username: Option<String>,
+    incoming_password: String,
+    smtp_host: String,
+    smtp_port: u16,
+    smtp_security: String,
+    smtp_auth_method: Option<String>,
+    smtp_username: Option<String>,
+    smtp_password: Option<String>,
+    account_id: Option<String>,
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_validate_account_config(payload_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let payload_str = unsafe { parse_c_str(payload_ptr) };
+        let p: ValidateAccountConfigPayload = match serde_json::from_str(&payload_str) {
+            Ok(v) => v,
+            Err(e) => return to_c_string::<()>(Err(format!("Invalid validation payload: {e}"))),
+        };
+        let incoming_proto = match IncomingProtocol::from_lossy(&p.incoming_protocol) {
+            Ok(v) => v,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let incoming_sec =
+            SocketSecurity::from_lossy(&p.incoming_security, true, p.incoming_port, false);
+        let smtp_sec =
+            SocketSecurity::from_lossy(&p.smtp_security, p.smtp_port == 465, p.smtp_port, true);
+        let incoming_auth = p
+            .incoming_auth_method
+            .as_deref()
+            .map(AuthMethod::from_lossy)
+            .unwrap_or(AuthMethod::PasswordCleartext);
+        let smtp_auth = p
+            .smtp_auth_method
+            .as_deref()
+            .map(AuthMethod::from_lossy)
+            .unwrap_or(incoming_auth);
+        let incoming_username = p
+            .incoming_username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(p.email.trim())
+            .to_string();
+        let smtp_username = p
+            .smtp_username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&incoming_username)
+            .to_string();
+        let incoming_cfg = IncomingServerConfig {
+            protocol: incoming_proto,
+            hostname: p.incoming_host.trim().to_string(),
+            port: p.incoming_port,
+            security: incoming_sec,
+            auth_method: incoming_auth,
+            username: incoming_username,
+            leave_on_server: true,
+        };
+        let outgoing_cfg = OutgoingServerConfig {
+            hostname: p.smtp_host.trim().to_string(),
+            port: p.smtp_port,
+            security: smtp_sec,
+            auth_method: smtp_auth,
+            username: smtp_username,
+        };
+        let mut incoming_secret = p.incoming_password;
+        let incoming_was_supplied = !incoming_secret.is_empty();
+        let mut smtp_secret = p.smtp_password.unwrap_or_default();
+        let smtp_was_supplied = !smtp_secret.is_empty();
+        if let Some(ref acc_id) = p.account_id {
+            if let Some(Ok(Some(ctx))) = ENGINE.get().map(|c| c.db.get_account(acc_id)) {
+                let saved = account_persistence::from_record(&ctx);
+                if let Err(e) = saved.validate_account_association(acc_id, &p.email) {
+                    return to_c_string::<()>(Err(e));
                 }
-                true
-            } else {
-                false
+                if incoming_secret.is_empty() && incoming_auth != AuthMethod::None {
+                    if let Ok(Some(s)) = load_incoming_secret(acc_id) {
+                        incoming_secret = s;
+                    }
+                }
+                // Only load saved outgoing secret when the user did NOT supply a fresh
+                // incoming password (avoids testing a stale `<id>.smtp` entry against a
+                // newly entered App Password when incoming/SMTP share credentials).
+                if !smtp_was_supplied && !incoming_was_supplied && smtp_auth != AuthMethod::None {
+                    if let Ok(Some(s)) = load_outgoing_secret(acc_id) {
+                        smtp_secret = s;
+                    }
+                }
             }
-        } else {
-            false
-        };
-
-        if let Err(e) = ctx.db.insert_account(&record) {
-            let _ = CredentialVault::delete_secret(&id);
-            return to_c_string::<()>(Err(format!("DB insert error: {}", e)));
+        }
+        if smtp_secret.is_empty() && smtp_auth != AuthMethod::None {
+            smtp_secret = incoming_secret.clone();
         }
 
-        let default_folders = vec![
-            ("Inbox", "INBOX", "inbox"),
-            ("Sent", "Sent", "sent"),
-            ("Drafts", "Drafts", "drafts"),
-            ("Archive", "Archive", "archive"),
-            ("Trash", "Trash", "trash"),
-            ("Spam", "Spam", "spam"),
-        ];
-
-        for (name, server_path, ftype) in default_folders {
-            let fld = FolderRecord {
-                id: format!("fld_{}_{}", id, ftype),
-                account_id: id.clone(),
-                name: name.to_string(),
-                server_path: server_path.to_string(),
-                folder_type: ftype.to_string(),
-                total_count: 0,
-                unread_count: 0,
-                parent_id: None,
-                is_favorite: false,
-                is_local_only: record.incoming_protocol.eq_ignore_ascii_case("pop3")
-                    || record.provider_type.eq_ignore_ascii_case("local_archive"),
-                sort_order: 0,
-            };
-            let _ = ctx.db.insert_folder(&fld);
-        }
-
-        let missing_cred_msg = if record.auth_mode.eq_ignore_ascii_case("oauth2") {
-            "OAuth 2.0 sign-in required".to_string()
-        } else {
-            "Password required".to_string()
-        };
-
-        let enriched = AccountWithStatusRecord {
-            account: record,
-            auto_sync_enabled: true,
-            has_credentials,
-            last_sync_time: 0,
-            sync_status: if has_credentials { "not_connected" } else { "auth_required" }.to_string(),
-            last_error: if has_credentials { None } else { Some(missing_cred_msg) },
-            messages_retrieved: 0,
-            messages_updated: 0,
-            unread_count: 0,
-            total_count: 0,
-        };
-
-        to_c_string(Ok(enriched))
-    }).unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_add_account".to_string())))
+        let rt = get_runtime();
+        let report = rt.block_on(ConnectionValidator::validate_both(
+            &incoming_cfg,
+            &incoming_secret,
+            &outgoing_cfg,
+            &smtp_secret,
+            p.account_id.as_deref(),
+        ));
+        to_c_string(Ok(report))
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_validate_account_config".to_string()))
+    })
 }
 
 #[no_mangle]
@@ -1711,11 +2146,10 @@ pub extern "C" fn celestial_remove_account(account_id_ptr: *const c_char) -> *mu
         };
 
         let account_id = unsafe { parse_c_str(account_id_ptr) };
-        if let Err(e) = ctx.db.delete_account(&account_id) {
-            return to_c_string::<()>(Err(format!("Failed to delete account: {}", e)));
+        if let Err(e) = AccountManager::remove_account(&ctx.db, &account_id) {
+            return to_c_string::<()>(Err(e));
         }
 
-        let _ = CredentialVault::delete_secret(&account_id);
         to_c_string(Ok(true))
     })
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_remove_account".to_string())))
@@ -1735,69 +2169,400 @@ struct TestConnectionPayload {
     smtp_ssl: bool,
 }
 
-async fn run_connection_test(
+#[derive(Serialize, Clone)]
+struct ConnectionTestSideReport {
+    ok: bool,
+    protocol: String,
+    host: String,
+    port: u16,
+    security: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    summary: String,
+}
+
+#[derive(Serialize, Clone)]
+struct DetailedConnectionTestReport {
+    overall_ok: bool,
+    summary: String,
+    incoming: ConnectionTestSideReport,
+    outgoing: ConnectionTestSideReport,
+}
+
+fn security_label(protocol: &str, host: &str, port: u16, ssl: bool) -> String {
+    if protocol.eq_ignore_ascii_case("smtp") {
+        if port == 465 || (ssl && port != 587 && port != 2525) {
+            "SSL/TLS".to_string()
+        } else if matches!(port, 25 | 587 | 2525)
+            || !crate::protocols::is_loopback_test_endpoint(host, port)
+        {
+            "STARTTLS".to_string()
+        } else {
+            "Plaintext (local)".to_string()
+        }
+    } else if ssl {
+        "SSL/TLS".to_string()
+    } else if protocol.eq_ignore_ascii_case("imap")
+        && (port == 143 || !crate::protocols::is_loopback_test_endpoint(host, port))
+    {
+        "STARTTLS".to_string()
+    } else {
+        "Plaintext".to_string()
+    }
+}
+
+fn classify_connection_error(
+    raw: &str,
+    use_oauth2: bool,
+    protocol: &str,
+    host: &str,
+    port: u16,
+) -> (&'static str, String) {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("failed to lookup address")
+        || lower.contains("no such host")
+        || lower.contains("os error 11001")
+        || lower.contains("os error 11004")
+        || lower.contains("name or service not known")
+        || lower.contains("temporary failure in name resolution")
+    {
+        return (
+            "dns_failure",
+            format!(
+                "DNS lookup failed for {} ({}). Check the server hostname and network DNS.",
+                host, raw
+            ),
+        );
+    }
+    if lower.contains("timed out") || lower.contains("timeout") || lower.contains("os error 10060")
+    {
+        return (
+            "connection_timeout",
+            format!(
+                "{} connection to {}:{} timed out. Verify host, port, and firewall rules.",
+                protocol, host, port
+            ),
+        );
+    }
+    if lower.contains("unsupported authentication mechanism")
+        || lower.contains("does not advertise auth=xoauth2")
+        || lower.contains("does not advertise xoauth2")
+        || lower.contains("unknown mechanism")
+        || lower.contains("no compatible authentication")
+        || lower.contains("504 ")
+    {
+        return (
+            "unsupported_auth_mechanism",
+            format!("Unsupported authentication mechanism on {}: {}", host, raw),
+        );
+    }
+    if lower.contains("oauth access token expired")
+        || lower.contains("token_expired")
+        || lower.contains("invalid_token")
+        || lower.contains("aadsts70008")
+        || (use_oauth2 && lower.contains("expired") && !lower.contains("certificate"))
+    {
+        return (
+            "expired_access_token",
+            format!("Expired OAuth access token: {}", raw),
+        );
+    }
+    if lower.contains("oauth refresh failed")
+        || lower.contains("invalid_grant")
+        || lower.contains("consent_required")
+        || lower.contains("interaction_required")
+        || lower.contains("revoked")
+        || lower.contains("aadsts65001")
+        || lower.contains("xoauth2")
+    {
+        return (
+            "oauth_failure",
+            format!("OAuth 2.0 authorization failed: {}", raw),
+        );
+    }
+    if lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("certificate")
+        || lower.contains("handshake")
+        || lower.contains("starttls")
+        || lower.contains("schannel")
+    {
+        return (
+            "tls_failure",
+            format!("TLS/SSL failure connecting to {}:{}: {}", host, port, raw),
+        );
+    }
+    if lower.contains("smtp sending failure")
+        || lower.contains("550")
+        || lower.contains("551")
+        || lower.contains("552")
+        || lower.contains("553")
+        || lower.contains("554")
+        || lower.contains("relay")
+    {
+        return ("smtp_send_failure", raw.to_string());
+    }
+    if lower.contains("authenticationfailed")
+        || lower.contains("invalid credentials")
+        || lower.contains("login failed")
+        || lower.contains("password rejected")
+        || lower.contains("username rejected")
+        || lower.contains("authentication rejected")
+        || lower.contains("535")
+        || lower.contains("credentials")
+    {
+        return (
+            "auth_rejected",
+            format!("Authentication rejected by {}: {}", host, raw),
+        );
+    }
+    if lower.contains("connection refused")
+        || lower.contains("os error 10061")
+        || lower.contains("os error 10051")
+        || lower.contains("unreachable")
+        || lower.contains("tcp connect error")
+        || lower.contains("failed to connect")
+        || lower.contains("closed connection")
+    {
+        return (
+            "connection_refused",
+            format!("Could not connect to {}:{} ({}).", host, port, raw),
+        );
+    }
+    ("connection_failed", raw.to_string())
+}
+
+fn failed_side(
+    protocol: &str,
+    host: &str,
+    port: u16,
+    ssl: bool,
+    kind: &str,
+    err: String,
+) -> ConnectionTestSideReport {
+    ConnectionTestSideReport {
+        ok: false,
+        protocol: protocol.to_string(),
+        host: host.to_string(),
+        port,
+        security: security_label(protocol, host, port, ssl),
+        error_kind: Some(kind.to_string()),
+        summary: err.clone(),
+        error: Some(err),
+    }
+}
+
+async fn run_connection_test_detailed(
     incoming_protocol: &str,
     email: String,
-    secret: String,
-    use_oauth2: bool,
+    auth_mode: &str,
+    raw_secret: String,
     imap_host: String,
     imap_port: u16,
     imap_ssl: bool,
     smtp_host: String,
     smtp_port: u16,
     smtp_ssl: bool,
-) -> Result<String, String> {
+    account_id: Option<&str>,
+) -> DetailedConnectionTestReport {
+    let incoming_proto_label = if incoming_protocol.eq_ignore_ascii_case("pop3") {
+        "POP3"
+    } else if incoming_protocol.eq_ignore_ascii_case("imap") {
+        "IMAP"
+    } else {
+        incoming_protocol
+    };
+
     if email.trim().is_empty() {
-        return Err("Email address is required".to_string());
-    }
-    if secret.trim().is_empty() {
-        return Err("Password or access token is required".to_string());
+        let msg = "Email address is required".to_string();
+        return DetailedConnectionTestReport {
+            overall_ok: false,
+            summary: msg.clone(),
+            incoming: failed_side(
+                incoming_proto_label,
+                &imap_host,
+                imap_port,
+                imap_ssl,
+                "invalid_settings",
+                msg.clone(),
+            ),
+            outgoing: failed_side(
+                "SMTP",
+                &smtp_host,
+                smtp_port,
+                smtp_ssl,
+                "invalid_settings",
+                msg,
+            ),
+        };
     }
 
-    if incoming_protocol.eq_ignore_ascii_case("pop3") {
-        let pop_config = Pop3SessionConfig {
-            host: imap_host,
+    if raw_secret.trim().is_empty() {
+        let msg = if auth_mode.eq_ignore_ascii_case("oauth2") {
+            "OAuth 2.0 credentials are missing. Sign in with OAuth first.".to_string()
+        } else {
+            "Password or app password is required".to_string()
+        };
+        return DetailedConnectionTestReport {
+            overall_ok: false,
+            summary: msg.clone(),
+            incoming: failed_side(
+                incoming_proto_label,
+                &imap_host,
+                imap_port,
+                imap_ssl,
+                "auth_rejected",
+                msg.clone(),
+            ),
+            outgoing: failed_side(
+                "SMTP",
+                &smtp_host,
+                smtp_port,
+                smtp_ssl,
+                "auth_rejected",
+                msg,
+            ),
+        };
+    }
+
+    let (secret, use_oauth2) =
+        match OAuthTokenManager::resolve_secret(account_id, auth_mode, &raw_secret).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                let (kind, friendly) = classify_connection_error(
+                    &err,
+                    auth_mode.eq_ignore_ascii_case("oauth2"),
+                    "OAuth",
+                    &imap_host,
+                    imap_port,
+                );
+                return DetailedConnectionTestReport {
+                    overall_ok: false,
+                    summary: friendly.clone(),
+                    incoming: failed_side(
+                        incoming_proto_label,
+                        &imap_host,
+                        imap_port,
+                        imap_ssl,
+                        kind,
+                        friendly.clone(),
+                    ),
+                    outgoing: failed_side("SMTP", &smtp_host, smtp_port, smtp_ssl, kind, friendly),
+                };
+            }
+        };
+
+    let incoming_fut = async {
+        let sec = security_label(incoming_proto_label, &imap_host, imap_port, imap_ssl);
+        let Ok(proto_enum) = IncomingProtocol::from_lossy(incoming_protocol) else {
+            return failed_side(
+                incoming_proto_label,
+                &imap_host,
+                imap_port,
+                imap_ssl,
+                "invalid_settings",
+                format!("Unsupported incoming mail protocol: {}", incoming_protocol),
+            );
+        };
+        let in_sec = SocketSecurity::from_lossy(
+            if imap_ssl {
+                "ssl_tls"
+            } else if crate::protocols::is_loopback_test_endpoint(&imap_host, imap_port) {
+                "none"
+            } else {
+                "starttls"
+            },
+            imap_ssl,
+            imap_port,
+            false,
+        );
+        let in_cfg = IncomingServerConfig {
+            protocol: proto_enum,
+            hostname: imap_host.clone(),
             port: imap_port,
-            ssl: imap_ssl,
+            security: in_sec,
+            auth_method: AuthMethod::from_lossy(auth_mode),
             username: email.clone(),
-            password: secret.clone(),
             leave_on_server: true,
         };
-        CelestialPop3Client::test_connection(&pop_config)
-            .await
-            .map_err(|e| format!("POP3 incoming connection failed: {}", e))?;
-    } else if incoming_protocol.eq_ignore_ascii_case("imap") {
-        let imap_config = ImapSessionConfig {
-            host: imap_host,
-            port: imap_port,
-            ssl: imap_ssl,
+        let side = ConnectionValidator::validate_incoming(&in_cfg, &secret, account_id).await;
+        ConnectionTestSideReport {
+            ok: side.ok,
+            protocol: side.protocol,
+            host: side.host,
+            port: side.port,
+            security: if side.security.is_empty() {
+                sec
+            } else {
+                side.security
+            },
+            error_kind: side.error_kind,
+            error: side.error,
+            summary: side.summary,
+        }
+    };
+
+    let outgoing_fut = async {
+        let sec = security_label("SMTP", &smtp_host, smtp_port, smtp_ssl);
+        let smtp_config = SmtpSessionConfig {
+            host: smtp_host.clone(),
+            port: smtp_port,
+            ssl: smtp_ssl,
             username: email.clone(),
             password: secret.clone(),
             use_oauth2,
         };
-        CelestialImapClient::test_connection(&imap_config)
-            .await
-            .map_err(|e| format!("IMAP incoming connection failed: {}", e))?;
-    } else {
-        return Err(format!(
-            "Unsupported incoming mail protocol: {}",
-            incoming_protocol
-        ));
-    }
-
-    let smtp_config = SmtpSessionConfig {
-        host: smtp_host,
-        port: smtp_port,
-        ssl: smtp_ssl,
-        username: email,
-        password: secret,
-        use_oauth2,
+        match CelestialSmtpClient::test_connection(&smtp_config).await {
+            Ok(()) => ConnectionTestSideReport {
+                ok: true,
+                protocol: "SMTP".to_string(),
+                host: smtp_host.clone(),
+                port: smtp_port,
+                security: sec.clone(),
+                error_kind: None,
+                error: None,
+                summary: format!("SMTP verified on {}:{} ({})", smtp_host, smtp_port, sec),
+            },
+            Err(err) => {
+                let (kind, friendly) =
+                    classify_connection_error(&err, use_oauth2, "SMTP", &smtp_host, smtp_port);
+                failed_side("SMTP", &smtp_host, smtp_port, smtp_ssl, kind, friendly)
+            }
+        }
     };
-    CelestialSmtpClient::test_connection(&smtp_config)
-        .await
-        .map_err(|e| format!("SMTP outgoing connection failed: {}", e))?;
 
-    Ok("Connection verified successfully! Handshake and credentials valid.".to_string())
+    let (incoming, outgoing) = tokio::join!(incoming_fut, outgoing_fut);
+    let overall_ok = incoming.ok && outgoing.ok;
+    let summary = if overall_ok {
+        format!(
+            "Incoming ({}) and outgoing (SMTP) connections verified.",
+            incoming.protocol
+        )
+    } else if !incoming.ok && !outgoing.ok {
+        format!(
+            "Incoming failed: {} | Outgoing failed: {}",
+            incoming.summary, outgoing.summary
+        )
+    } else if !incoming.ok {
+        format!(
+            "Incoming failed: {} (SMTP outgoing succeeded)",
+            incoming.summary
+        )
+    } else {
+        format!(
+            "Outgoing SMTP failed: {} ({} incoming succeeded)",
+            outgoing.summary, incoming.protocol
+        )
+    };
+
+    DetailedConnectionTestReport {
+        overall_ok,
+        summary,
+        incoming,
+        outgoing,
+    }
 }
 
 #[no_mangle]
@@ -1809,39 +2574,69 @@ pub extern "C" fn celestial_test_connection(payload_ptr: *const c_char) -> *mut 
             Err(e) => return to_c_string::<()>(Err(format!("Invalid test payload: {}", e))),
         };
         let auth_mode = payload.auth_mode.as_deref().unwrap_or("password");
-        if ProviderRegistry::is_google_mail_auth_disabled(&payload.email, "", auth_mode) {
-            return to_c_string::<()>(Err(
-                crate::providers::provider_config::GOOGLE_INTEGRATION_DISABLED_ERROR.to_string(),
-            ));
-        }
+        let proto = payload.incoming_protocol.as_deref().unwrap_or("imap");
 
         let rt = get_runtime();
         rt.block_on(async {
-            let (secret, use_oauth2) =
-                match OAuthTokenManager::resolve_secret(None, auth_mode, &payload.password).await {
-                    Ok(pair) => pair,
-                    Err(e) => return to_c_string::<()>(Err(e)),
-                };
-
-            let proto = payload.incoming_protocol.as_deref().unwrap_or("imap");
-            to_c_string(
-                run_connection_test(
-                    proto,
-                    payload.email,
-                    secret,
-                    use_oauth2,
-                    payload.imap_host,
-                    payload.imap_port,
-                    payload.imap_ssl,
-                    payload.smtp_host,
-                    payload.smtp_port,
-                    payload.smtp_ssl,
-                )
-                .await,
+            let report = run_connection_test_detailed(
+                proto,
+                payload.email,
+                auth_mode,
+                payload.password,
+                payload.imap_host,
+                payload.imap_port,
+                payload.imap_ssl,
+                payload.smtp_host,
+                payload.smtp_port,
+                payload.smtp_ssl,
+                None,
             )
+            .await;
+            if report.overall_ok {
+                to_c_string(Ok(report.summary))
+            } else {
+                to_c_string::<()>(Err(report.summary))
+            }
         })
     })
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_test_connection".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_test_connection_detailed(payload_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let payload_str = unsafe { parse_c_str(payload_ptr) };
+        let payload: TestConnectionPayload = match serde_json::from_str(&payload_str) {
+            Ok(p) => p,
+            Err(e) => return to_c_string::<()>(Err(format!("Invalid test payload: {}", e))),
+        };
+        let auth_mode = payload.auth_mode.as_deref().unwrap_or("password");
+        let proto = payload.incoming_protocol.as_deref().unwrap_or("imap");
+
+        let rt = get_runtime();
+        rt.block_on(async {
+            let report = run_connection_test_detailed(
+                proto,
+                payload.email,
+                auth_mode,
+                payload.password,
+                payload.imap_host,
+                payload.imap_port,
+                payload.imap_ssl,
+                payload.smtp_host,
+                payload.smtp_port,
+                payload.smtp_ssl,
+                None,
+            )
+            .await;
+            to_c_string(Ok(report))
+        })
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err(
+            "Panic in celestial_test_connection_detailed".to_string()
+        ))
+    })
 }
 
 #[no_mangle]
@@ -1995,6 +2790,14 @@ struct SendEmailPayload {
     body_html: Option<String>,
     #[serde(default)]
     attachments: Vec<SendAttachmentPayload>,
+    #[serde(default)]
+    reply_to: Option<String>,
+    #[serde(default)]
+    scheduled_at: Option<i64>,
+    #[serde(default)]
+    identity_name: Option<String>,
+    #[serde(default)]
+    identity_email: Option<String>,
 }
 
 #[no_mangle]
@@ -2019,18 +2822,24 @@ pub extern "C" fn celestial_send_email(payload_ptr: *const c_char) -> *mut c_cha
             Err(e) => return to_c_string::<()>(Err(format!("DB error: {}", e))),
         };
 
-        let password = match CredentialVault::get_secret(&payload.account_id) {
-            Ok(pwd) if !pwd.trim().is_empty() => pwd,
-            Ok(_) => {
-                return to_c_string::<()>(Err(
-                    "Credentials empty for account. Update password in Settings.".to_string(),
-                ))
-            }
-            Err(e) => {
-                return to_c_string::<()>(Err(format!(
-                    "Credentials unavailable for account: {}",
-                    e
-                )))
+        let smtp_auth_method = AuthMethod::from_lossy(&acc.smtp_auth_mode);
+        let password = if smtp_auth_method == AuthMethod::None {
+            String::new()
+        } else {
+            match load_outgoing_secret(&payload.account_id) {
+                Ok(Some(pwd)) if !pwd.trim().is_empty() => pwd,
+                Ok(_) => {
+                    return to_c_string::<()>(Err(
+                        "Credentials empty for account. Update password or App Password in Settings > Accounts."
+                            .to_string(),
+                    ))
+                }
+                Err(e) => {
+                    return to_c_string::<()>(Err(format!(
+                        "Credentials unavailable for account: {}",
+                        e
+                    )))
+                }
             }
         };
 
@@ -2068,27 +2877,124 @@ pub extern "C" fn celestial_send_email(payload_ptr: *const c_char) -> *mut c_cha
         let rt = get_runtime();
         rt.block_on(async {
             let (resolved_secret, use_oauth2) =
-                match OAuthTokenManager::resolve_secret(Some(&acc.id), &acc.auth_mode, &password)
-                    .await
-                {
+                match resolve_protocol_credential(Some(&acc.id), smtp_auth_method, &password).await {
                     Ok(pair) => pair,
                     Err(e) => {
-                        return to_c_string::<()>(Err(format!("Authentication error: {}", e)))
+                        let safe = crate::security::redact_secret_and_sensitive_text(
+                            &e,
+                            &[&password],
+                        );
+                        return to_c_string::<()>(Err(format!("Authentication error: {}", safe)));
                     }
                 };
 
+            let smtp_username = acc
+                .smtp_username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    acc.incoming_username
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or(&acc.email)
+                .to_string();
+            let smtp_sec =
+                SocketSecurity::from_lossy(&acc.smtp_security, acc.smtp_ssl, acc.smtp_port, true);
             let smtp_config = SmtpSessionConfig {
                 host: acc.smtp_host,
                 port: acc.smtp_port,
-                ssl: acc.smtp_ssl,
-                username: acc.email.clone(),
+                ssl: matches!(smtp_sec, SocketSecurity::SslTls),
+                username: smtp_username,
                 password: resolved_secret,
                 use_oauth2,
             };
 
+            let from_name = payload
+                .identity_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&acc.display_name)
+                .to_string();
+            let from_address = payload
+                .identity_email
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&acc.email)
+                .to_string();
+
+            // Support scheduled sending via persistent outbox queue
+            if let Some(sched_ms) = payload.scheduled_at {
+                if sched_ms > chrono::Utc::now().timestamp_millis() + 5_000 {
+                    let outbox_id = format!("sched_{}", Uuid::new_v4().simple());
+                    let att_json = serde_json::to_string(
+                        &payload
+                            .attachments
+                            .iter()
+                            .map(|a| {
+                                serde_json::json!({
+                                    "filename": a.filename,
+                                    "content_type": a.content_type,
+                                    "local_path": a.local_path
+                                })
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap_or_else(|_| "[]".to_string());
+                    let outbox_rec = OutboxMessageRecord {
+                        id: outbox_id.clone(),
+                        account_id: acc.id.clone(),
+                        to_recipients: payload.to.clone(),
+                        cc_recipients: payload.cc.clone(),
+                        bcc_recipients: payload.bcc.clone(),
+                        subject: payload.subject.clone(),
+                        body_text: payload.body_text.clone(),
+                        body_html: payload.body_html.clone(),
+                        attachments_json: att_json,
+                        status: "pending".to_string(),
+                        error_message: None,
+                        created_at: chrono::Utc::now().timestamp(),
+                        scheduled_at: Some(sched_ms),
+                    };
+                    if let Err(e) = ctx.db.enqueue_outbox(&outbox_rec) {
+                        return to_c_string::<()>(Err(format!("Failed to schedule email: {}", e)));
+                    }
+                    let scheduled_msg = MessageRecord {
+                        id: outbox_id,
+                        account_id: acc.id.clone(),
+                        folder_id: format!("acc_{}_drafts", acc.id),
+                        server_uid: 0,
+                        server_uidl: None,
+                        sender_name: from_name,
+                        sender_address: from_address,
+                        to_recipients: payload.to,
+                        cc_recipients: payload.cc,
+                        bcc_recipients: payload.bcc,
+                        subject: payload.subject,
+                        snippet: payload.body_text.chars().take(100).collect(),
+                        body_text: payload.body_text.clone(),
+                        body_html: payload.body_html,
+                        timestamp: sched_ms,
+                        is_read: true,
+                        is_starred: false,
+                        is_important: false,
+                        is_draft: true,
+                        has_attachments: !att_records.is_empty(),
+                        size_bytes: payload.body_text.len() as u64,
+                        attachments: att_records,
+                        tag_ids: Vec::new(),
+                    };
+                    return to_c_string(Ok(scheduled_msg));
+                }
+            }
+
             let send_req = SendEmailRequest {
-                from_name: acc.display_name.clone(),
-                from_address: acc.email.clone(),
+                from_name: from_name.clone(),
+                from_address: from_address.clone(),
                 to: payload.to.clone(),
                 cc: payload.cc.clone(),
                 bcc: payload.bcc.clone(),
@@ -2098,7 +3004,13 @@ pub extern "C" fn celestial_send_email(payload_ptr: *const c_char) -> *mut c_cha
                 attachments: smtp_attachments,
             };
 
-            match CelestialSmtpClient::send_email(&smtp_config, &send_req).await {
+            match CelestialSmtpClient::send_email_with_reply_to(
+                &smtp_config,
+                &send_req,
+                payload.reply_to.as_deref(),
+            )
+            .await
+            {
                 Ok(_response_msg) => {
                     let sent_folder_id = match ctx
                         .db
@@ -2294,6 +3206,81 @@ pub extern "C" fn celestial_get_mailbox_counts() -> *mut c_char {
 }
 
 #[no_mangle]
+pub extern "C" fn celestial_get_messages_summary(
+    folder_id_ptr: *const c_char,
+    limit: u32,
+    offset: u32,
+) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+
+        let folder_id = unsafe { parse_c_str(folder_id_ptr) };
+        match ctx.db.get_messages_summary(&folder_id, limit, offset) {
+            Ok(messages) => match ctx.db.enrich_messages(messages) {
+                Ok(enriched) => to_c_string(Ok(enriched)),
+                Err(e) => to_c_string::<()>(Err(format!("Failed to enrich summaries: {}", e))),
+            },
+            Err(e) => to_c_string::<()>(Err(format!("Failed to get message summaries: {}", e))),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_get_messages_summary".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_get_message_detail(message_id_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let message_id = unsafe { parse_c_str(message_id_ptr) };
+        match ctx.db.get_message_by_id(&message_id) {
+            Ok(Some(msg)) => match ctx.db.enrich_messages(vec![msg]) {
+                Ok(mut enriched) => to_c_string(Ok(enriched.pop())),
+                Err(e) => to_c_string::<()>(Err(format!("Failed to enrich message: {}", e))),
+            },
+            Ok(None) => to_c_string::<Option<MessageRecord>>(Ok(None)),
+            Err(e) => to_c_string::<()>(Err(format!("Failed to load message detail: {}", e))),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_get_message_detail".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_flush_cst() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        match ctx.db.flush_cst() {
+            Ok(()) => to_c_string(Ok(true)),
+            Err(e) => to_c_string::<()>(Err(format!("Failed to flush .cst store: {}", e))),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_flush_cst".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_cleanup_temp_files() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let layout = crate::storage::layout::StorageLayout::new(ctx.db.effective_storage_dir());
+        let removed = layout.cleanup_temporary_files(3600);
+        to_c_string(Ok(serde_json::json!({ "removed_files": removed })))
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_cleanup_temp_files".to_string())))
+}
+
+#[no_mangle]
 pub extern "C" fn celestial_get_messages(
     folder_id_ptr: *const c_char,
     limit: u32,
@@ -2307,7 +3294,10 @@ pub extern "C" fn celestial_get_messages(
 
         let folder_id = unsafe { parse_c_str(folder_id_ptr) };
         match ctx.db.get_messages(&folder_id, limit, offset) {
-            Ok(messages) => to_c_string(Ok(messages)),
+            Ok(messages) => match ctx.db.enrich_messages(messages) {
+                Ok(enriched) => to_c_string(Ok(enriched)),
+                Err(e) => to_c_string::<()>(Err(format!("Failed to enrich messages: {}", e))),
+            },
             Err(e) => to_c_string::<()>(Err(format!("Failed to get messages: {}", e))),
         }
     })
@@ -2328,8 +3318,11 @@ pub extern "C" fn celestial_search_messages(payload_ptr: *const c_char) -> *mut 
             Err(e) => return to_c_string::<()>(Err(format!("Invalid search query: {}", e))),
         };
 
-        match ctx.db.search_messages(&query) {
-            Ok(messages) => to_c_string(Ok(messages)),
+        match ctx.db.search_messages_with_operators(&query) {
+            Ok(messages) => match ctx.db.enrich_messages(messages) {
+                Ok(enriched) => to_c_string(Ok(enriched)),
+                Err(e) => to_c_string::<()>(Err(format!("Failed to enrich search results: {}", e))),
+            },
             Err(e) => to_c_string::<()>(Err(format!("Search failed: {}", e))),
         }
     })
@@ -2372,11 +3365,18 @@ fn spawn_imap_message_op(
         else {
             return;
         };
+        let incoming_username = acc
+            .incoming_username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&acc.email)
+            .to_string();
         let cfg = ImapSessionConfig {
             host: acc.imap_host,
             port: acc.imap_port,
             ssl: acc.imap_ssl,
-            username: acc.email,
+            username: incoming_username,
             password,
             use_oauth2,
         };
@@ -2568,6 +3568,14 @@ struct UpdateAccountPayload {
     smtp_port: Option<u16>,
     smtp_ssl: Option<bool>,
     is_active: Option<bool>,
+    incoming_username: Option<String>,
+    incoming_security: Option<String>,
+    smtp_username: Option<String>,
+    smtp_security: Option<String>,
+    smtp_auth_mode: Option<String>,
+    smtp_password: Option<String>,
+    leave_on_server: Option<bool>,
+    oauth2: Option<Option<OAuth2Config>>,
 }
 
 #[no_mangle]
@@ -2584,71 +3592,73 @@ pub extern "C" fn celestial_update_account(payload_ptr: *const c_char) -> *mut c
             Err(e) => return to_c_string::<()>(Err(format!("Invalid update payload: {}", e))),
         };
 
-        let mut existing = match ctx.db.get_account(&payload.id) {
-            Ok(Some(a)) => a,
-            Ok(None) => return to_c_string::<()>(Err(format!("Account {} not found", payload.id))),
-            Err(e) => return to_c_string::<()>(Err(format!("DB error: {}", e))),
+        let incoming_security = payload.incoming_security.or_else(|| {
+            payload.imap_ssl.map(|ssl| {
+                if ssl {
+                    "ssl_tls".to_string()
+                } else {
+                    "starttls".to_string()
+                }
+            })
+        });
+        let smtp_security = payload.smtp_security.or_else(|| {
+            payload.smtp_ssl.map(|ssl| {
+                if ssl {
+                    "ssl_tls".to_string()
+                } else {
+                    "starttls".to_string()
+                }
+            })
+        });
+
+        let req = UpdateAccountRequest {
+            id: payload.id,
+            display_name: payload.display_name,
+            provider_name: payload.provider_type,
+            incoming_protocol: payload.incoming_protocol,
+            incoming_host: payload.imap_host,
+            incoming_port: payload.imap_port,
+            incoming_security,
+            incoming_auth_method: payload.auth_mode,
+            incoming_username: payload.incoming_username,
+            incoming_password: payload.password,
+            leave_on_server: payload.leave_on_server,
+            smtp_host: payload.smtp_host,
+            smtp_port: payload.smtp_port,
+            smtp_security,
+            smtp_auth_method: payload.smtp_auth_mode,
+            smtp_username: payload.smtp_username,
+            smtp_password: payload.smtp_password,
+            oauth2: payload.oauth2,
+            is_active: payload.is_active,
         };
 
-        if let Some(dn) = payload.display_name {
-            existing.display_name = dn;
+        match AccountManager::update_account(&ctx.db, req) {
+            Ok(updated) => to_c_string(Ok(updated)),
+            Err(e) => to_c_string::<()>(Err(e)),
         }
-        if let Some(pt) = payload.provider_type {
-            existing.provider_type = pt;
-        }
-        if let Some(ip) = payload.incoming_protocol {
-            existing.incoming_protocol = ip;
-        }
-        if let Some(am) = payload.auth_mode {
-            existing.auth_mode = am;
-        }
-        if let Some(ih) = payload.imap_host {
-            existing.imap_host = ih;
-        }
-        if let Some(ip) = payload.imap_port {
-            existing.imap_port = ip;
-        }
-        if let Some(is) = payload.imap_ssl {
-            existing.imap_ssl = is;
-        }
-        if let Some(sh) = payload.smtp_host {
-            existing.smtp_host = sh;
-        }
-        if let Some(sp) = payload.smtp_port {
-            existing.smtp_port = sp;
-        }
-        if let Some(ss) = payload.smtp_ssl {
-            existing.smtp_ssl = ss;
-        }
-        if let Some(ia) = payload.is_active {
-            existing.is_active = ia;
-        }
-
-        if let Err(error) = validate_account_server_settings(
-            &existing.incoming_protocol,
-            &existing.imap_host,
-            existing.imap_port,
-            &existing.smtp_host,
-            existing.smtp_port,
-        ) {
-            return to_c_string::<()>(Err(error));
-        }
-
-        if let Err(e) = ctx.db.update_account(&existing) {
-            return to_c_string::<()>(Err(format!("Failed to update account: {}", e)));
-        }
-
-        if let Some(pwd) = payload.password {
-            if !pwd.trim().is_empty() {
-                if let Err(e) = CredentialVault::store_secret(&existing.id, &pwd) {
-                    return to_c_string::<()>(Err(format!("Failed to store credentials: {}", e)));
-                }
-            }
-        }
-
-        to_c_string(Ok(existing))
     })
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_update_account".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_update_account_v2(payload_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let payload_str = unsafe { parse_c_str(payload_ptr) };
+        let req: UpdateAccountRequest = match serde_json::from_str(&payload_str) {
+            Ok(r) => r,
+            Err(e) => return to_c_string::<()>(Err(format!("Invalid update payload: {e}"))),
+        };
+        match AccountManager::update_account(&ctx.db, req) {
+            Ok(updated) => to_c_string(Ok(updated)),
+            Err(e) => to_c_string::<()>(Err(e)),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_update_account_v2".to_string())))
 }
 
 // ---------------------------------------------------------------------------
@@ -3103,118 +4113,520 @@ pub extern "C" fn celestial_test_saved_account(payload_ptr: *const c_char) -> *m
             }
             Err(e) => return to_c_string::<()>(Err(format!("DB error: {}", e))),
         };
-        if ProviderRegistry::is_google_mail_auth_disabled(
-            &acc.email,
-            &acc.provider_type,
-            &acc.auth_mode,
-        ) {
-            return to_c_string::<()>(Err(
-                crate::providers::provider_config::GOOGLE_INTEGRATION_DISABLED_ERROR.to_string(),
-            ));
+
+        let mut cfg = account_persistence::from_record(&acc);
+        if let Some(h) = payload.imap_host.filter(|s| !s.trim().is_empty()) {
+            cfg.incoming.hostname = h;
+        }
+        if let Some(p) = payload.imap_port {
+            cfg.incoming.port = p;
+        }
+        if let Some(ssl) = payload.imap_ssl {
+            cfg.incoming.security = SocketSecurity::from_lossy(
+                if ssl {
+                    "ssl_tls"
+                } else if crate::protocols::is_loopback_test_endpoint(
+                    &cfg.incoming.hostname,
+                    cfg.incoming.port,
+                ) {
+                    "none"
+                } else {
+                    "starttls"
+                },
+                ssl,
+                cfg.incoming.port,
+                false,
+            );
+        }
+        if let Some(h) = payload.smtp_host.filter(|s| !s.trim().is_empty()) {
+            cfg.outgoing.hostname = h;
+        }
+        if let Some(p) = payload.smtp_port {
+            cfg.outgoing.port = p;
+        }
+        if let Some(ssl) = payload.smtp_ssl {
+            cfg.outgoing.security = SocketSecurity::from_lossy(
+                if ssl {
+                    "ssl_tls"
+                } else if crate::protocols::is_loopback_test_endpoint(
+                    &cfg.outgoing.hostname,
+                    cfg.outgoing.port,
+                ) {
+                    "none"
+                } else {
+                    "starttls"
+                },
+                ssl,
+                cfg.outgoing.port,
+                true,
+            );
         }
 
-        let stored_secret = match CredentialVault::get_secret(&acc.id) {
-            Ok(s) if !s.trim().is_empty() => s,
-            Ok(_) => {
-                return to_c_string::<()>(Err(if acc.auth_mode.eq_ignore_ascii_case("oauth2") {
-                    "OAuth 2.0 credentials are missing. Re-authorize in browser first.".to_string()
-                } else {
-                    "Password is missing in Windows Credential Manager.".to_string()
-                }))
+        let in_secret = if cfg.incoming.auth_method == AuthMethod::None {
+            String::new()
+        } else {
+            match load_incoming_secret(&acc.id) {
+                Ok(Some(s)) if !s.trim().is_empty() => s,
+                Ok(_) => {
+                    return to_c_string::<()>(Err(if acc.auth_mode.eq_ignore_ascii_case("oauth2") {
+                        "OAuth 2.0 credentials are missing. Update token in Settings > Accounts."
+                            .to_string()
+                    } else {
+                        "Password or App Password is missing in Windows Credential Manager."
+                            .to_string()
+                    }))
+                }
+                Err(e) => {
+                    return to_c_string::<()>(Err(format!(
+                        "Unable to read credentials from vault: {}",
+                        e
+                    )))
+                }
             }
-            Err(e) => {
-                return to_c_string::<()>(Err(format!(
-                    "Unable to read credentials from vault: {}",
-                    e
-                )))
-            }
+        };
+        let out_secret = if cfg.outgoing.auth_method == AuthMethod::None {
+            String::new()
+        } else {
+            load_outgoing_secret(&acc.id)
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| in_secret.clone())
         };
 
         let rt = get_runtime();
         rt.block_on(async {
-            let (secret, use_oauth2) = match OAuthTokenManager::resolve_secret(
+            let report = ConnectionValidator::validate_both(
+                &cfg.incoming,
+                &in_secret,
+                &cfg.outgoing,
+                &out_secret,
                 Some(&acc.id),
-                &acc.auth_mode,
-                &stored_secret,
             )
-            .await
-            {
-                Ok(pair) => pair,
-                Err(e) => return to_c_string::<()>(Err(e)),
-            };
-
-            let imap_host = payload
-                .imap_host
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(acc.imap_host);
-            let imap_port = payload.imap_port.unwrap_or(acc.imap_port);
-            let imap_ssl = payload.imap_ssl.unwrap_or(acc.imap_ssl);
-            let smtp_host = payload
-                .smtp_host
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(acc.smtp_host);
-            let smtp_port = payload.smtp_port.unwrap_or(acc.smtp_port);
-            let smtp_ssl = payload.smtp_ssl.unwrap_or(acc.smtp_ssl);
-
-            to_c_string(
-                run_connection_test(
-                    &acc.incoming_protocol,
-                    acc.email,
-                    secret,
-                    use_oauth2,
-                    imap_host,
-                    imap_port,
-                    imap_ssl,
-                    smtp_host,
-                    smtp_port,
-                    smtp_ssl,
-                )
-                .await,
-            )
+            .await;
+            if report.overall_ok {
+                to_c_string(Ok(report.summary))
+            } else {
+                to_c_string::<()>(Err(report.summary))
+            }
         })
     })
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_test_saved_account".to_string())))
 }
 
 #[no_mangle]
-pub extern "C" fn celestial_set_oauth_client_secret(
-    key_ptr: *const c_char,
-    secret_ptr: *const c_char,
-) -> *mut c_char {
+pub extern "C" fn celestial_test_saved_account_detailed(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
-        let key = unsafe { parse_c_str(key_ptr) };
-        if !key.starts_with("oauth_client_secret.") {
-            return to_c_string::<()>(Err("Invalid OAuth client secret key namespace".to_string()));
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+
+        let payload_str = unsafe { parse_c_str(payload_ptr) };
+        let payload: TestSavedAccountPayload = match serde_json::from_str(&payload_str) {
+            Ok(p) => p,
+            Err(e) => return to_c_string::<()>(Err(format!("Invalid saved test payload: {}", e))),
+        };
+
+        let acc = match ctx.db.get_account(&payload.account_id) {
+            Ok(Some(a)) => a,
+            Ok(None) => {
+                return to_c_string::<()>(Err(format!("Account {} not found", payload.account_id)))
+            }
+            Err(e) => return to_c_string::<()>(Err(format!("DB error: {}", e))),
+        };
+
+        let mut cfg = account_persistence::from_record(&acc);
+        if let Some(h) = payload.imap_host.filter(|s| !s.trim().is_empty()) {
+            cfg.incoming.hostname = h;
         }
-        let secret = unsafe { parse_c_str(secret_ptr) };
-        if secret.trim().is_empty() {
-            let _ = CredentialVault::delete_secret(&key);
-            return to_c_string(Ok(true));
+        if let Some(p) = payload.imap_port {
+            cfg.incoming.port = p;
         }
-        match CredentialVault::store_secret(&key, secret.trim()) {
-            Ok(_) => to_c_string(Ok(true)),
-            Err(e) => to_c_string::<()>(Err(e)),
+        if let Some(ssl) = payload.imap_ssl {
+            cfg.incoming.security = SocketSecurity::from_lossy(
+                if ssl {
+                    "ssl_tls"
+                } else if crate::protocols::is_loopback_test_endpoint(
+                    &cfg.incoming.hostname,
+                    cfg.incoming.port,
+                ) {
+                    "none"
+                } else {
+                    "starttls"
+                },
+                ssl,
+                cfg.incoming.port,
+                false,
+            );
         }
+        if let Some(h) = payload.smtp_host.filter(|s| !s.trim().is_empty()) {
+            cfg.outgoing.hostname = h;
+        }
+        if let Some(p) = payload.smtp_port {
+            cfg.outgoing.port = p;
+        }
+        if let Some(ssl) = payload.smtp_ssl {
+            cfg.outgoing.security = SocketSecurity::from_lossy(
+                if ssl {
+                    "ssl_tls"
+                } else if crate::protocols::is_loopback_test_endpoint(
+                    &cfg.outgoing.hostname,
+                    cfg.outgoing.port,
+                ) {
+                    "none"
+                } else {
+                    "starttls"
+                },
+                ssl,
+                cfg.outgoing.port,
+                true,
+            );
+        }
+        let in_secret = if cfg.incoming.auth_method == AuthMethod::None {
+            String::new()
+        } else {
+            load_incoming_secret(&acc.id)
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        };
+        let out_secret = if cfg.outgoing.auth_method == AuthMethod::None {
+            String::new()
+        } else {
+            load_outgoing_secret(&acc.id)
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| in_secret.clone())
+        };
+        let rt = get_runtime();
+        rt.block_on(async {
+            let report = ConnectionValidator::validate_both(
+                &cfg.incoming,
+                &in_secret,
+                &cfg.outgoing,
+                &out_secret,
+                Some(&acc.id),
+            )
+            .await;
+            to_c_string(Ok(report))
+        })
     })
     .unwrap_or_else(|_| {
-        to_c_string::<()>(Err("Panic in celestial_set_oauth_client_secret".to_string()))
+        to_c_string::<()>(Err(
+            "Panic in celestial_test_saved_account_detailed".to_string()
+        ))
     })
 }
 
 #[no_mangle]
-pub extern "C" fn celestial_get_oauth_client_secret(key_ptr: *const c_char) -> *mut c_char {
+pub extern "C" fn celestial_recover_cst_store(path_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
-        let key = unsafe { parse_c_str(key_ptr) };
-        if !key.starts_with("oauth_client_secret.") {
-            return to_c_string::<()>(Err("Invalid OAuth client secret key namespace".to_string()));
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let raw = unsafe { parse_c_str(path_ptr) };
+        let target = if raw.trim().is_empty() {
+            ctx.db.active_cst_path().unwrap_or_else(|| {
+                ctx.db
+                    .effective_storage_dir()
+                    .join("Data")
+                    .join("celestial_mail.cst")
+            })
+        } else {
+            PathBuf::from(raw.trim())
+        };
+        let master_key =
+            match crate::storage::cst_format::get_or_create_cst_master_key_for_store(&target) {
+                Ok(k) => k,
+                Err(e) => return to_c_string::<()>(Err(e)),
+            };
+        match crate::storage::cst_format::recover_cst_from_backup(&target, &master_key) {
+            Ok(quarantined) => {
+                let _ = ctx.db.switch_active_cst_store(
+                    None,
+                    &target,
+                    master_key,
+                    crate::storage::cst_format::CST_MASTER_KEY_VAULT_ID,
+                    false,
+                );
+                to_c_string(Ok(serde_json::json!({
+                    "recovered_path": target.to_string_lossy(),
+                    "quarantined_corrupt_path": quarantined.to_string_lossy(),
+                })))
+            }
+            Err(e) => to_c_string::<()>(Err(e)),
         }
-        match CredentialVault::get_secret(&key) {
-            Ok(s) => to_c_string(Ok(Some(s))),
-            Err(_) => to_c_string(Ok(Option::<String>::None)),
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_recover_cst_store".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_list_cst_backups() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let paths: Vec<String> =
+            crate::storage::cst_format::list_cst_backups(&ctx.db.effective_storage_dir())
+                .into_iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+        to_c_string(Ok(paths))
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_list_cst_backups".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_inspect_storage_layout() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let report = crate::storage::layout::inventory_storage(&ctx.db);
+        to_c_string(Ok(report))
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_inspect_storage_layout".to_string()))
+    })
+}
+
+#[derive(Deserialize)]
+struct MigrateLayoutPayload {
+    #[serde(default = "default_true_flag")]
+    dry_run: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_migrate_storage_layout(payload_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let raw = unsafe { parse_c_str(payload_ptr) };
+        let dry_run = if raw.trim().is_empty() {
+            true
+        } else {
+            serde_json::from_str::<MigrateLayoutPayload>(&raw)
+                .map(|p| p.dry_run)
+                .unwrap_or(true)
+        };
+        match crate::storage::layout::migrate_storage_layout(&ctx.db, dry_run) {
+            Ok(report) => to_c_string(Ok(report)),
+            Err(e) => to_c_string::<()>(Err(e)),
         }
     })
     .unwrap_or_else(|_| {
-        to_c_string::<()>(Err("Panic in celestial_get_oauth_client_secret".to_string()))
+        to_c_string::<()>(Err("Panic in celestial_migrate_storage_layout".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_get_sync_performance_config(
+    account_id_ptr: *const c_char,
+) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let account_id = unsafe { parse_c_str(account_id_ptr) };
+        let global =
+            crate::synchronization::performance::SyncPerformanceStore::load_global(&ctx.db);
+        if account_id.trim().is_empty() {
+            to_c_string(Ok(serde_json::json!({
+                "scope": "global",
+                "has_override": false,
+                "config": global,
+            })))
+        } else {
+            let override_cfg =
+                crate::synchronization::performance::SyncPerformanceStore::load_account_override(
+                    &ctx.db,
+                    account_id.trim(),
+                );
+            let has_override = override_cfg.is_some();
+            let effective = override_cfg.unwrap_or(global);
+            to_c_string(Ok(serde_json::json!({
+                "scope": account_id.trim(),
+                "has_override": has_override,
+                "config": effective,
+            })))
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err(
+            "Panic in celestial_get_sync_performance_config".to_string()
+        ))
+    })
+}
+
+#[derive(Deserialize)]
+struct SetSyncPerfPayload {
+    account_id: Option<String>,
+    config: Option<crate::synchronization::performance::SyncPerformanceConfig>,
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_set_sync_performance_config(payload_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let raw = unsafe { parse_c_str(payload_ptr) };
+        let req: SetSyncPerfPayload = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                return to_c_string::<()>(Err(format!(
+                    "Invalid sync performance config payload: {e}"
+                )))
+            }
+        };
+        if let Some(acc_id) = req
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match crate::synchronization::performance::SyncPerformanceStore::save_account_override(
+                &ctx.db, acc_id, req.config,
+            ) {
+                Ok(saved) => {
+                    let has_override = saved.is_some();
+                    let effective = saved.unwrap_or_else(|| {
+                        crate::synchronization::performance::SyncPerformanceStore::load_global(
+                            &ctx.db,
+                        )
+                    });
+                    to_c_string(Ok(serde_json::json!({
+                        "scope": acc_id,
+                        "has_override": has_override,
+                        "config": effective,
+                    })))
+                }
+                Err(e) => to_c_string::<()>(Err(e)),
+            }
+        } else {
+            let Some(cfg) = req.config else {
+                return to_c_string::<()>(Err(
+                    "Global sync performance config cannot be null.".to_string()
+                ));
+            };
+            match crate::synchronization::performance::SyncPerformanceStore::save_global(
+                &ctx.db, cfg,
+            ) {
+                Ok(saved) => to_c_string(Ok(serde_json::json!({
+                    "scope": "global",
+                    "has_override": false,
+                    "config": saved,
+                }))),
+                Err(e) => to_c_string::<()>(Err(e)),
+            }
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err(
+            "Panic in celestial_set_sync_performance_config".to_string()
+        ))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_get_cleanup_policy() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        to_c_string(Ok(ctx.db.get_cleanup_policy()))
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_get_cleanup_policy".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_set_cleanup_policy(payload_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let raw = unsafe { parse_c_str(payload_ptr) };
+        let policy: crate::storage::db::CleanupPolicy = match serde_json::from_str(&raw) {
+            Ok(p) => p,
+            Err(e) => return to_c_string::<()>(Err(format!("Invalid cleanup policy: {e}"))),
+        };
+        match ctx.db.set_cleanup_policy(policy) {
+            Ok(saved) => to_c_string(Ok(saved)),
+            Err(e) => to_c_string::<()>(Err(e)),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_set_cleanup_policy".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_preview_cleanup_policy(payload_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let raw = unsafe { parse_c_str(payload_ptr) };
+        let policy: crate::storage::db::CleanupPolicy = if raw.trim().is_empty() {
+            ctx.db.get_cleanup_policy()
+        } else {
+            match serde_json::from_str(&raw) {
+                Ok(p) => p,
+                Err(e) => return to_c_string::<()>(Err(format!("Invalid cleanup policy: {e}"))),
+            }
+        };
+        match ctx.db.preview_cleanup_policy(&policy) {
+            Ok(preview) => to_c_string(Ok(preview)),
+            Err(e) => to_c_string::<()>(Err(format!("Cleanup preview failed: {e}"))),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_preview_cleanup_policy".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_run_cleanup_policy(payload_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        if ctx.sync_engine.has_active_sync() {
+            return to_c_string::<()>(Err(
+                "Cannot run email cleanup while synchronization is active. Wait for sync to finish or pause it first.".to_string(),
+            ));
+        }
+        let raw = unsafe { parse_c_str(payload_ptr) };
+        let policy: crate::storage::db::CleanupPolicy = if raw.trim().is_empty() {
+            ctx.db.get_cleanup_policy()
+        } else {
+            match serde_json::from_str(&raw) {
+                Ok(p) => p,
+                Err(e) => return to_c_string::<()>(Err(format!("Invalid cleanup policy: {e}"))),
+            }
+        };
+        match ctx.db.execute_cleanup_policy(&policy) {
+            Ok(res) => to_c_string(Ok(res)),
+            Err(e) => to_c_string::<()>(Err(format!("Cleanup failed: {e}"))),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_run_cleanup_policy".to_string()))
     })
 }
 
@@ -3626,6 +5038,9 @@ pub extern "C" fn celestial_save_rule(payload_ptr: *const c_char) -> *mut c_char
             Ok(r) => r,
             Err(e) => return to_c_string::<()>(Err(format!("Invalid rule payload: {e}"))),
         };
+        if let Err(err) = crate::storage::rules::validate_rule(&rule) {
+            return to_c_string::<()>(Err(err));
+        }
         match ctx.db.save_mail_rule(&rule) {
             Ok(_) => to_c_string(Ok(true)),
             Err(e) => to_c_string::<()>(Err(format!("Failed to save rule: {e}"))),
@@ -3709,6 +5124,1157 @@ pub extern "C" fn celestial_apply_rules(payload_ptr: *const c_char) -> *mut c_ch
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_apply_rules".to_string())))
 }
 
+// =============================================================================
+// .cst Storage, Security, Categories/Pin/Snooze, Search, Rules Debug & Workflows
+// =============================================================================
+
+#[no_mangle]
+pub extern "C" fn celestial_export_cst_store(destination_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let raw = unsafe { parse_c_str(destination_ptr) };
+        let dest = PathBuf::from(raw.trim());
+        let master_key = match crate::storage::cst_format::get_or_create_cst_master_key() {
+            Ok(k) => k,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        match crate::storage::cst_format::build_cst_payload_from_db(&ctx.db).and_then(
+            |(payload, saved)| {
+                crate::storage::cst_format::write_cst_file(
+                    &dest,
+                    &payload,
+                    saved,
+                    &master_key,
+                    crate::storage::cst_format::CST_MASTER_KEY_VAULT_ID,
+                )
+            },
+        ) {
+            Ok(summary) => to_c_string(Ok(summary)),
+            Err(e) => to_c_string::<()>(Err(e)),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_export_cst_store".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_validate_cst_store(path_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let raw = unsafe { parse_c_str(path_ptr) };
+        let master_key = match crate::storage::cst_format::get_or_create_cst_master_key() {
+            Ok(k) => k,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        match crate::storage::cst_format::validate_cst_file(Path::new(raw.trim()), &master_key) {
+            Ok(report) => to_c_string(Ok(report)),
+            Err(e) => to_c_string::<()>(Err(e)),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_validate_cst_store".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_restore_cst_store(path_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let raw = unsafe { parse_c_str(path_ptr) };
+        let master_key = match crate::storage::cst_format::get_or_create_cst_master_key() {
+            Ok(k) => k,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        match crate::storage::cst_format::restore_cst_to_db(
+            &ctx.db,
+            Path::new(raw.trim()),
+            &master_key,
+        ) {
+            Ok(summary) => to_c_string(Ok(summary)),
+            Err(e) => to_c_string::<()>(Err(e)),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_restore_cst_store".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_migrate_to_cst(destination_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let raw = unsafe { parse_c_str(destination_ptr) };
+        let dest = if raw.trim().is_empty() {
+            ctx.db.active_cst_path().unwrap_or_else(|| {
+                ctx.db
+                    .effective_storage_dir()
+                    .join("Data")
+                    .join("celestial_mail.cst")
+            })
+        } else {
+            PathBuf::from(raw.trim())
+        };
+        let master_key = match crate::storage::cst_format::get_or_create_cst_master_key() {
+            Ok(k) => k,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        match crate::storage::cst_format::migrate_sqlite_to_cst(
+            &ctx.db,
+            &dest,
+            &master_key,
+            crate::storage::cst_format::CST_MASTER_KEY_VAULT_ID,
+        ) {
+            Ok(report) => to_c_string(Ok(report)),
+            Err(e) => to_c_string::<()>(Err(e)),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_migrate_to_cst".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_get_storage_info() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        to_c_string(Ok(ctx.db.cst_runtime_info()))
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_get_storage_info".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_create_cst_store(path_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let raw = unsafe { parse_c_str(path_ptr) };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return to_c_string::<()>(Err(
+                "A target .cst file or directory path is required.".to_string()
+            ));
+        }
+        let candidate = PathBuf::from(trimmed);
+        let (target_dir_override, cst_path) = if candidate
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("cst"))
+        {
+            (None, candidate)
+        } else {
+            let root = candidate;
+            (
+                Some(root.clone()),
+                root.join("Data").join("celestial_mail.cst"),
+            )
+        };
+        let master_key = match crate::storage::cst_format::get_or_create_cst_master_key() {
+            Ok(k) => k,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        match ctx.db.switch_active_cst_store(
+            target_dir_override.as_deref(),
+            &cst_path,
+            master_key,
+            crate::storage::cst_format::CST_MASTER_KEY_VAULT_ID,
+            true,
+        ) {
+            Ok(info) => {
+                let effective_root = ctx.db.effective_storage_dir();
+                let _ = save_active_cst_path(&effective_root, &cst_path);
+                let _ = save_active_cst_path(ctx.db.storage_dir(), &cst_path);
+                to_c_string(Ok(info))
+            }
+            Err(e) => to_c_string::<()>(Err(e)),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_create_cst_store".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_open_cst_store(path_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let raw = unsafe { parse_c_str(path_ptr) };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return to_c_string::<()>(Err("A .cst file path is required.".to_string()));
+        }
+        let cst_path = PathBuf::from(trimmed);
+        if !cst_path.is_file() {
+            return to_c_string::<()>(Err(format!(
+                "Selected .cst storage file does not exist: {}",
+                cst_path.display()
+            )));
+        }
+        let master_key = match crate::storage::cst_format::get_or_create_cst_master_key() {
+            Ok(k) => k,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        match ctx.db.switch_active_cst_store(
+            None,
+            &cst_path,
+            master_key,
+            crate::storage::cst_format::CST_MASTER_KEY_VAULT_ID,
+            false,
+        ) {
+            Ok(info) => {
+                let _ = save_active_cst_path(ctx.db.storage_dir(), &cst_path);
+                if let Ok(Some(limit_str)) = ctx.db.get_setting("download_speed_limit") {
+                    if let Ok(limit) = limit_str.parse::<u64>() {
+                        ctx.sync_engine.set_download_speed_limit(limit);
+                    }
+                }
+                to_c_string(Ok(info))
+            }
+            Err(e) => to_c_string::<()>(Err(e)),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_open_cst_store".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_backup_cst_store(destination_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let raw = unsafe { parse_c_str(destination_ptr) };
+        let dest = if raw.trim().is_empty() {
+            ctx.db.effective_storage_dir().join("Backups").join(format!(
+                "celestial_mail_backup_{}.cst",
+                chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f")
+            ))
+        } else {
+            PathBuf::from(raw.trim())
+        };
+        if dest.exists() {
+            return to_c_string::<()>(Err(
+                "Backup destination already exists; existing file was preserved.".to_string(),
+            ));
+        }
+        let master_key = match crate::storage::cst_format::get_or_create_cst_master_key() {
+            Ok(k) => k,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        match crate::storage::cst_format::build_cst_payload_from_db(&ctx.db).and_then(
+            |(payload, saved)| {
+                let summary = crate::storage::cst_format::write_cst_file(
+                    &dest,
+                    &payload,
+                    saved,
+                    &master_key,
+                    crate::storage::cst_format::CST_MASTER_KEY_VAULT_ID,
+                )?;
+                let rep = crate::storage::cst_format::validate_cst_file(&dest, &master_key)?;
+                if !rep.valid {
+                    return Err("Created .cst backup failed post-write validation.".to_string());
+                }
+                Ok(summary)
+            },
+        ) {
+            Ok(summary) => to_c_string(Ok(summary)),
+            Err(e) => to_c_string::<()>(Err(e)),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_backup_cst_store".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_read_cst_attachment(attachment_id_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let id = unsafe { parse_c_str(attachment_id_ptr) };
+        match ctx.db.read_attachment_bytes(&id) {
+            Ok((filename, content_type, bytes)) => to_c_string(Ok(serde_json::json!({
+                "filename": filename,
+                "content_type": content_type,
+                "size_bytes": bytes.len(),
+                "data_base64": BASE64.encode(bytes),
+            }))),
+            Err(e) => to_c_string::<()>(Err(e)),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_read_cst_attachment".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_get_storage_diagnostics() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        match crate::storage::cst_format::compute_storage_diagnostics(&ctx.db) {
+            Ok(report) => to_c_string(Ok(report)),
+            Err(e) => to_c_string::<()>(Err(e)),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_get_storage_diagnostics".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_cleanup_orphaned_files() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        match crate::storage::cst_format::cleanup_orphaned_attachments(&ctx.db) {
+            Ok((removed, freed_bytes)) => to_c_string(Ok(serde_json::json!({
+                "removed_files": removed,
+                "freed_bytes": freed_bytes,
+            }))),
+            Err(e) => to_c_string::<()>(Err(e)),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_cleanup_orphaned_files".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_set_pinned(
+    message_id_ptr: *const c_char,
+    is_pinned: i32,
+) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let id = unsafe { parse_c_str(message_id_ptr) };
+        match ctx.db.set_message_pinned(&id, is_pinned != 0) {
+            Ok(_) => to_c_string(Ok(true)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_set_pinned".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_set_snoozed(
+    message_id_ptr: *const c_char,
+    snoozed_until_ms: i64,
+) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let id = unsafe { parse_c_str(message_id_ptr) };
+        let val = if snoozed_until_ms <= 0 {
+            None
+        } else {
+            Some(snoozed_until_ms)
+        };
+        match ctx.db.set_message_snoozed(&id, val) {
+            Ok(_) => to_c_string(Ok(true)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_set_snoozed".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_set_category(
+    message_id_ptr: *const c_char,
+    category_ptr: *const c_char,
+) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let id = unsafe { parse_c_str(message_id_ptr) };
+        let cat = unsafe { parse_c_str(category_ptr) };
+        match ctx.db.set_message_category(&id, &cat) {
+            Ok(_) => to_c_string(Ok(true)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_set_category".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_analyze_message_security(message_id_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let id = unsafe { parse_c_str(message_id_ptr) };
+        let msg = match ctx.db.get_message_by_id(&id) {
+            Ok(Some(m)) => m,
+            Ok(None) => return to_c_string::<()>(Err("Message not found".to_string())),
+            Err(e) => return to_c_string::<()>(Err(e.to_string())),
+        };
+        let atts: Vec<(String, String)> = msg
+            .attachments
+            .iter()
+            .map(|a| (a.filename.clone(), a.content_type.clone()))
+            .collect();
+        let report = crate::security::analyze_email_security(
+            &msg.sender_address,
+            &msg.sender_name,
+            &msg.subject,
+            &msg.body_text,
+            msg.body_html.as_deref(),
+            &atts,
+        );
+        to_c_string(Ok(report))
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err(
+            "Panic in celestial_analyze_message_security".to_string()
+        ))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_get_message_headers(message_id_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let id = unsafe { parse_c_str(message_id_ptr) };
+        let msg = match ctx.db.get_message_by_id(&id) {
+            Ok(Some(m)) => m,
+            Ok(None) => return to_c_string::<()>(Err("Message not found".to_string())),
+            Err(e) => return to_c_string::<()>(Err(e.to_string())),
+        };
+        let meta = ctx.db.get_message_extended_meta(&id).ok().flatten();
+        to_c_string(Ok(serde_json::json!({
+            "message_id": msg.id,
+            "subject": msg.subject,
+            "from": format!("{} <{}>", msg.sender_name, msg.sender_address),
+            "to": msg.to_recipients,
+            "cc": msg.cc_recipients,
+            "bcc": msg.bcc_recipients,
+            "timestamp": msg.timestamp,
+            "category": meta.as_ref().map(|m| m.category.clone()).unwrap_or_else(|| "primary".to_string()),
+            "list_id": meta.as_ref().and_then(|m| m.list_id.clone()),
+            "spam_status": meta.as_ref().map(|m| m.spam_status.clone()).unwrap_or_else(|| "clean".to_string()),
+            "raw_headers": meta.as_ref().and_then(|m| m.raw_headers.clone()).unwrap_or_else(|| format!(
+                "From: {} <{}>\r\nTo: {}\r\nSubject: {}\r\nDate-Ms: {}",
+                msg.sender_name,
+                msg.sender_address,
+                msg.to_recipients.join(", "),
+                msg.subject,
+                msg.timestamp
+            )),
+            "attachments": msg.attachments,
+        })))
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_get_message_headers".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_get_encryption_status() -> *mut c_char {
+    std::panic::catch_unwind(|| to_c_string(Ok(crate::security::get_encryption_layer_status())))
+        .unwrap_or_else(|_| {
+            to_c_string::<()>(Err("Panic in celestial_get_encryption_status".to_string()))
+        })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_get_account_identities(account_id_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let acc_id = unsafe { parse_c_str(account_id_ptr) };
+        match ctx.db.get_account_identities(&acc_id) {
+            Ok(list) => to_c_string(Ok(list)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_get_account_identities".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_save_account_identity(payload_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let raw = unsafe { parse_c_str(payload_ptr) };
+        let mut rec: AccountIdentityRecord = match serde_json::from_str(&raw) {
+            Ok(r) => r,
+            Err(e) => return to_c_string::<()>(Err(format!("Invalid identity payload: {e}"))),
+        };
+        if rec.id.trim().is_empty() {
+            rec.id = format!("idn_{}", Uuid::new_v4().simple());
+        }
+        if rec.created_at == 0 {
+            rec.created_at = chrono::Utc::now().timestamp_millis();
+        }
+        match ctx.db.save_account_identity(&rec) {
+            Ok(_) => to_c_string(Ok(rec)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_save_account_identity".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_delete_account_identity(id_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let id = unsafe { parse_c_str(id_ptr) };
+        match ctx.db.delete_account_identity(&id) {
+            Ok(_) => to_c_string(Ok(true)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_delete_account_identity".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_get_saved_searches() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        match ctx.db.get_saved_searches() {
+            Ok(list) => to_c_string(Ok(list)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_get_saved_searches".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_save_saved_search(payload_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let raw = unsafe { parse_c_str(payload_ptr) };
+        let mut rec: SavedSearchRecord = match serde_json::from_str(&raw) {
+            Ok(r) => r,
+            Err(e) => return to_c_string::<()>(Err(format!("Invalid saved search payload: {e}"))),
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+        if rec.id.trim().is_empty() {
+            rec.id = format!("ss_{}", Uuid::new_v4().simple());
+        }
+        if rec.created_at == 0 {
+            rec.created_at = now;
+        }
+        rec.updated_at = now;
+        match ctx.db.save_saved_search(&rec) {
+            Ok(_) => to_c_string(Ok(rec)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_save_saved_search".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_delete_saved_search(id_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let id = unsafe { parse_c_str(id_ptr) };
+        match ctx.db.delete_saved_search(&id) {
+            Ok(_) => to_c_string(Ok(true)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_delete_saved_search".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_get_search_diagnostics() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        match ctx.db.get_search_diagnostics() {
+            Ok(diag) => to_c_string(Ok(diag)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_get_search_diagnostics".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_rebuild_search_index() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        match ctx.db.rebuild_fts_index() {
+            Ok(count) => to_c_string(Ok(count)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_rebuild_search_index".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_test_rule_preview(payload_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let raw = unsafe { parse_c_str(payload_ptr) };
+        let rule: crate::storage::rules::MailRuleRecord = match serde_json::from_str(&raw) {
+            Ok(r) => r,
+            Err(e) => return to_c_string::<()>(Err(format!("Invalid rule payload: {e}"))),
+        };
+        let messages = match ctx.db.get_messages_for_rules_scope("all", None, None, &[]) {
+            Ok(m) => m,
+            Err(e) => return to_c_string::<()>(Err(e.to_string())),
+        };
+        let preview = crate::storage::rules::test_rule_preview(&ctx.db, &rule, &messages);
+        to_c_string(Ok(preview))
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_test_rule_preview".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_detect_rule_conflicts() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let rules = match ctx.db.get_mail_rules() {
+            Ok(r) => r,
+            Err(e) => return to_c_string::<()>(Err(e.to_string())),
+        };
+        let conflicts = crate::storage::rules::detect_rule_conflicts(&rules);
+        to_c_string(Ok(conflicts))
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_detect_rule_conflicts".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_get_rule_execution_logs(limit: u32) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        match ctx.db.get_rule_execution_logs(limit.max(1)) {
+            Ok(logs) => to_c_string(Ok(logs)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_get_rule_execution_logs".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_export_rules() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        match ctx.db.get_mail_rules() {
+            Ok(rules) => to_c_string(Ok(rules)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_export_rules".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_import_rules(payload_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let raw = unsafe { parse_c_str(payload_ptr) };
+        let rules: Vec<crate::storage::rules::MailRuleRecord> = match serde_json::from_str(&raw) {
+            Ok(r) => r,
+            Err(e) => return to_c_string::<()>(Err(format!("Invalid rules JSON: {e}"))),
+        };
+        let mut imported = 0usize;
+        for mut r in rules {
+            if r.id.trim().is_empty() {
+                r.id = format!("rule_{}", Uuid::new_v4().simple());
+            }
+            if crate::storage::rules::validate_rule(&r).is_ok() && ctx.db.save_mail_rule(&r).is_ok()
+            {
+                imported += 1;
+            }
+        }
+        to_c_string(Ok(imported))
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_import_rules".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_get_workflows() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        match ctx.db.get_workflows() {
+            Ok(wfs) => to_c_string(Ok(wfs)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_get_workflows".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_get_workflow_templates() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        to_c_string(Ok(crate::storage::workflows::builtin_workflow_templates()))
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_get_workflow_templates".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_save_workflow(payload_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let raw = unsafe { parse_c_str(payload_ptr) };
+        let mut wf: crate::storage::workflows::WorkflowRecord = match serde_json::from_str(&raw) {
+            Ok(w) => w,
+            Err(e) => return to_c_string::<()>(Err(format!("Invalid workflow payload: {e}"))),
+        };
+        if wf.id.trim().is_empty() {
+            wf.id = format!("wf_{}", Uuid::new_v4().simple());
+        }
+        match ctx.db.save_workflow(&wf) {
+            Ok(_) => to_c_string(Ok(wf)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_save_workflow".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_delete_workflow(id_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let id = unsafe { parse_c_str(id_ptr) };
+        match ctx.db.delete_workflow(&id) {
+            Ok(_) => to_c_string(Ok(true)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_delete_workflow".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_run_workflow(payload_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        #[derive(Deserialize)]
+        struct Req {
+            workflow_id: String,
+            message_id: String,
+        }
+        let raw = unsafe { parse_c_str(payload_ptr) };
+        let req: Req = match serde_json::from_str(&raw) {
+            Ok(r) => r,
+            Err(e) => return to_c_string::<()>(Err(format!("Invalid run_workflow payload: {e}"))),
+        };
+        let workflows = match ctx.db.get_workflows() {
+            Ok(w) => w,
+            Err(e) => return to_c_string::<()>(Err(e.to_string())),
+        };
+        let Some(wf) = workflows.into_iter().find(|w| w.id == req.workflow_id) else {
+            return to_c_string::<()>(Err("Workflow not found".to_string()));
+        };
+        let msg = match ctx.db.get_message_by_id(&req.message_id) {
+            Ok(Some(m)) => m,
+            Ok(None) => return to_c_string::<()>(Err("Message not found".to_string())),
+            Err(e) => return to_c_string::<()>(Err(e.to_string())),
+        };
+        let exports_dir = ctx.db.storage_dir().join("WorkflowExports");
+        match crate::storage::workflows::execute_workflow(&ctx.db, &wf, &msg, &exports_dir) {
+            Ok(exec) => to_c_string(Ok(exec)),
+            Err(e) => to_c_string::<()>(Err(e)),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_run_workflow".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_get_workflow_executions(limit: u32) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        match ctx.db.get_workflow_executions(limit.max(1)) {
+            Ok(list) => to_c_string(Ok(list)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_get_workflow_executions".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_approve_workflow_execution(exec_id_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let exec_id = unsafe { parse_c_str(exec_id_ptr) };
+        let execs = match ctx.db.get_workflow_executions(200) {
+            Ok(e) => e,
+            Err(e) => return to_c_string::<()>(Err(e.to_string())),
+        };
+        let Some(exec) = execs.into_iter().find(|e| e.id == exec_id) else {
+            return to_c_string::<()>(Err("Workflow execution not found".to_string()));
+        };
+        let workflows = match ctx.db.get_workflows() {
+            Ok(w) => w,
+            Err(e) => return to_c_string::<()>(Err(e.to_string())),
+        };
+        let Some(wf) = workflows.into_iter().find(|w| w.id == exec.workflow_id) else {
+            return to_c_string::<()>(Err("Workflow not found".to_string()));
+        };
+        let msg = match ctx.db.get_message_by_id(&exec.message_id) {
+            Ok(Some(m)) => m,
+            Ok(None) => return to_c_string::<()>(Err("Message not found".to_string())),
+            Err(e) => return to_c_string::<()>(Err(e.to_string())),
+        };
+        let exports_dir = ctx.db.storage_dir().join("WorkflowExports");
+        match crate::storage::workflows::execute_workflow_from_step(
+            &ctx.db,
+            &wf,
+            &msg,
+            &exports_dir,
+            exec.current_step,
+            Some(&exec.id),
+        ) {
+            Ok(res) => to_c_string(Ok(res)),
+            Err(e) => to_c_string::<()>(Err(e)),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err(
+            "Panic in celestial_approve_workflow_execution".to_string()
+        ))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_get_email_templates() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        match ctx.db.get_email_templates() {
+            Ok(list) => to_c_string(Ok(list)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_get_email_templates".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_save_email_template(payload_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let raw = unsafe { parse_c_str(payload_ptr) };
+        let mut tpl: EmailTemplateRecord = match serde_json::from_str(&raw) {
+            Ok(t) => t,
+            Err(e) => return to_c_string::<()>(Err(format!("Invalid template payload: {e}"))),
+        };
+        if tpl.id.trim().is_empty() {
+            tpl.id = format!("tpl_{}", Uuid::new_v4().simple());
+        }
+        match ctx.db.save_email_template(&tpl) {
+            Ok(_) => to_c_string(Ok(tpl)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_save_email_template".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_delete_email_template(id_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let id = unsafe { parse_c_str(id_ptr) };
+        match ctx.db.delete_email_template(&id) {
+            Ok(_) => to_c_string(Ok(true)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_delete_email_template".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_get_email_signatures() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        match ctx.db.get_email_signatures() {
+            Ok(list) => to_c_string(Ok(list)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_get_email_signatures".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_save_email_signature(payload_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let raw = unsafe { parse_c_str(payload_ptr) };
+        let mut sig: EmailSignatureRecord = match serde_json::from_str(&raw) {
+            Ok(s) => s,
+            Err(e) => return to_c_string::<()>(Err(format!("Invalid signature payload: {e}"))),
+        };
+        if sig.id.trim().is_empty() {
+            sig.id = format!("sig_{}", Uuid::new_v4().simple());
+        }
+        if sig.created_at == 0 {
+            sig.created_at = chrono::Utc::now().timestamp_millis();
+        }
+        match ctx.db.save_email_signature(&sig) {
+            Ok(_) => to_c_string(Ok(sig)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_save_email_signature".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_delete_email_signature(id_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let id = unsafe { parse_c_str(id_ptr) };
+        match ctx.db.delete_email_signature(&id) {
+            Ok(_) => to_c_string(Ok(true)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_delete_email_signature".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_get_contact_groups() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        match ctx.db.get_contact_groups() {
+            Ok(list) => to_c_string(Ok(list)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_get_contact_groups".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_save_contact_group(payload_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let raw = unsafe { parse_c_str(payload_ptr) };
+        let mut grp: ContactGroupRecord = match serde_json::from_str(&raw) {
+            Ok(g) => g,
+            Err(e) => return to_c_string::<()>(Err(format!("Invalid contact group payload: {e}"))),
+        };
+        if grp.id.trim().is_empty() {
+            grp.id = format!("grp_{}", Uuid::new_v4().simple());
+        }
+        if grp.created_at == 0 {
+            grp.created_at = chrono::Utc::now().timestamp_millis();
+        }
+        match ctx.db.save_contact_group(&grp) {
+            Ok(_) => to_c_string(Ok(grp)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_save_contact_group".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_delete_contact_group(id_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let id = unsafe { parse_c_str(id_ptr) };
+        match ctx.db.delete_contact_group(&id) {
+            Ok(_) => to_c_string(Ok(true)),
+            Err(e) => to_c_string::<()>(Err(e.to_string())),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_delete_contact_group".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_extract_contacts_from_mail() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let existing = ctx.db.get_contacts().unwrap_or_default();
+        let mut known_emails: std::collections::HashSet<String> = existing
+            .iter()
+            .map(|c| c.email.trim().to_ascii_lowercase())
+            .collect();
+        let messages = ctx
+            .db
+            .get_messages_for_rules_scope("all", None, None, &[])
+            .unwrap_or_default();
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut to_save = Vec::new();
+        for msg in messages {
+            let addr = msg.sender_address.trim().to_string();
+            let lower = addr.to_ascii_lowercase();
+            if addr.contains('@')
+                && !lower.contains("noreply")
+                && !lower.contains("no-reply")
+                && known_emails.insert(lower)
+            {
+                to_save.push(crate::storage::db::ImportedContactRecord {
+                    id: format!("cnt_{}", Uuid::new_v4().simple()),
+                    account_id: Some(msg.account_id),
+                    remote_id: None,
+                    etag: None,
+                    display_name: if msg.sender_name.trim().is_empty() {
+                        addr.clone()
+                    } else {
+                        msg.sender_name
+                    },
+                    email: addr,
+                    phone: None,
+                    company: None,
+                    notes: Some("Auto-extracted from mail".to_string()),
+                    photo_path: None,
+                    created_at: now,
+                    updated_at: now,
+                });
+            }
+        }
+        let count = if to_save.is_empty() {
+            0
+        } else {
+            ctx.db.save_contacts_batch(&to_save).unwrap_or(0)
+        };
+        to_c_string(Ok(count))
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err(
+            "Panic in celestial_extract_contacts_from_mail".to_string()
+        ))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_redact_diagnostic_text(text_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let raw = unsafe { parse_c_str(text_ptr) };
+        to_c_string(Ok(crate::security::redact_sensitive_text(&raw)))
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_redact_diagnostic_text".to_string()))
+    })
+}
+
 #[cfg(test)]
 mod storage_migration_tests {
     use super::*;
@@ -3755,6 +6321,13 @@ mod storage_migration_tests {
             smtp_ssl: true,
             is_active: true,
             created_at: 1,
+            incoming_username: Some(format!("{id}@example.test")),
+            incoming_security: "ssl_tls".to_string(),
+            smtp_username: Some(format!("{id}@example.test")),
+            smtp_security: "ssl_tls".to_string(),
+            smtp_auth_mode: "password".to_string(),
+            leave_on_server: true,
+            oauth_config_json: None,
         })
         .unwrap();
         db.insert_folder(&FolderRecord {

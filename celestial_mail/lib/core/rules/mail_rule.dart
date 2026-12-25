@@ -9,22 +9,45 @@ enum RuleConditionField {
   senderDomain,
   recipientAddress,
   ccAddress,
+  bccAddress,
   subjectContains,
   subjectNotContains,
   bodyContains,
+  exactText,
   messageSize,
+  receivedDate,
   hasAttachment,
+  attachmentType,
+  attachmentFilename,
+  existingLabel,
   importance,
+  spamStatus,
+  mailingList,
+  category,
+  folder,
   receivingAccount,
   headerContains,
 }
 
-enum RuleConditionOperator { contains, equals, notContains, gt, lt }
+enum RuleConditionOperator {
+  contains,
+  equals,
+  notEquals,
+  notContains,
+  startsWith,
+  endsWith,
+  regex,
+  exact,
+  gt,
+  lt,
+}
 
 enum RuleActionType {
   moveToFolder,
   copyToFolder,
   applyTag,
+  removeTag,
+  setCategory,
   markRead,
   markUnread,
   star,
@@ -33,6 +56,7 @@ enum RuleActionType {
   deleteMessage,
   archive,
   forwardTo,
+  autoReply,
   stopProcessing,
 }
 
@@ -40,11 +64,15 @@ class RuleCondition {
   final RuleConditionField field;
   final RuleConditionOperator operator;
   final String value;
+  final bool caseSensitive;
+  final bool negate;
 
   const RuleCondition({
     required this.field,
     this.operator = RuleConditionOperator.contains,
     this.value = '',
+    this.caseSensitive = false,
+    this.negate = false,
   });
 
   String get _rustField {
@@ -57,18 +85,38 @@ class RuleCondition {
         return 'recipient_address';
       case RuleConditionField.ccAddress:
         return 'cc_address';
+      case RuleConditionField.bccAddress:
+        return 'bcc_address';
       case RuleConditionField.subjectContains:
         return 'subject_contains';
       case RuleConditionField.subjectNotContains:
         return 'subject_not_contains';
       case RuleConditionField.bodyContains:
         return 'body_contains';
+      case RuleConditionField.exactText:
+        return 'exact_text';
       case RuleConditionField.messageSize:
         return 'message_size';
+      case RuleConditionField.receivedDate:
+        return 'received_date';
       case RuleConditionField.hasAttachment:
         return 'has_attachment';
+      case RuleConditionField.attachmentType:
+        return 'attachment_type';
+      case RuleConditionField.attachmentFilename:
+        return 'attachment_filename';
+      case RuleConditionField.existingLabel:
+        return 'existing_label';
       case RuleConditionField.importance:
         return 'importance';
+      case RuleConditionField.spamStatus:
+        return 'spam_status';
+      case RuleConditionField.mailingList:
+        return 'mailing_list';
+      case RuleConditionField.category:
+        return 'category';
+      case RuleConditionField.folder:
+        return 'folder';
       case RuleConditionField.receivingAccount:
         return 'receiving_account';
       case RuleConditionField.headerContains:
@@ -82,8 +130,18 @@ class RuleCondition {
         return 'contains';
       case RuleConditionOperator.equals:
         return 'equals';
+      case RuleConditionOperator.notEquals:
+        return 'not_equals';
       case RuleConditionOperator.notContains:
         return 'not_contains';
+      case RuleConditionOperator.startsWith:
+        return 'starts_with';
+      case RuleConditionOperator.endsWith:
+        return 'ends_with';
+      case RuleConditionOperator.regex:
+        return 'regex';
+      case RuleConditionOperator.exact:
+        return 'exact';
       case RuleConditionOperator.gt:
         return 'gt';
       case RuleConditionOperator.lt:
@@ -95,6 +153,8 @@ class RuleCondition {
     'field': _rustField,
     'operator': _rustOp,
     'value': value,
+    'case_sensitive': caseSensitive,
+    'negate': negate,
   };
 
   factory RuleCondition.fromJson(Map<String, dynamic> json) {
@@ -104,6 +164,8 @@ class RuleCondition {
       field: _parseField(f),
       operator: _parseOp(op),
       value: json['value'] as String? ?? '',
+      caseSensitive: json['case_sensitive'] == true,
+      negate: json['negate'] == true,
     );
   }
 
@@ -114,10 +176,13 @@ class RuleCondition {
         return RuleConditionField.senderAddress;
       case 'sender_domain':
         return RuleConditionField.senderDomain;
+      case 'recipient':
       case 'recipient_address':
         return RuleConditionField.recipientAddress;
       case 'cc_address':
         return RuleConditionField.ccAddress;
+      case 'bcc_address':
+        return RuleConditionField.bccAddress;
       case 'subject':
       case 'subject_contains':
         return RuleConditionField.subjectContains;
@@ -126,14 +191,34 @@ class RuleCondition {
       case 'body':
       case 'body_contains':
         return RuleConditionField.bodyContains;
+      case 'exact_text':
+        return RuleConditionField.exactText;
       case 'message_size':
         return RuleConditionField.messageSize;
+      case 'received_date':
+        return RuleConditionField.receivedDate;
       case 'has_attachment':
       case 'hasAttachment':
         return RuleConditionField.hasAttachment;
+      case 'attachment_type':
+        return RuleConditionField.attachmentType;
+      case 'attachment_filename':
+        return RuleConditionField.attachmentFilename;
+      case 'existing_label':
+      case 'has_tag':
+        return RuleConditionField.existingLabel;
       case 'importance':
         return RuleConditionField.importance;
+      case 'spam_status':
+        return RuleConditionField.spamStatus;
+      case 'mailing_list':
+        return RuleConditionField.mailingList;
+      case 'category':
+        return RuleConditionField.category;
+      case 'folder':
+        return RuleConditionField.folder;
       case 'receiving_account':
+      case 'account_identity':
         return RuleConditionField.receivingAccount;
       case 'header_contains':
         return RuleConditionField.headerContains;
@@ -146,8 +231,18 @@ class RuleCondition {
     switch (s) {
       case 'equals':
         return RuleConditionOperator.equals;
+      case 'not_equals':
+        return RuleConditionOperator.notEquals;
       case 'not_contains':
         return RuleConditionOperator.notContains;
+      case 'starts_with':
+        return RuleConditionOperator.startsWith;
+      case 'ends_with':
+        return RuleConditionOperator.endsWith;
+      case 'regex':
+        return RuleConditionOperator.regex;
+      case 'exact':
+        return RuleConditionOperator.exact;
       case 'gt':
         return RuleConditionOperator.gt;
       case 'lt':
@@ -172,6 +267,10 @@ class RuleAction {
         return 'copy_to_folder';
       case RuleActionType.applyTag:
         return 'apply_tag';
+      case RuleActionType.removeTag:
+        return 'remove_tag';
+      case RuleActionType.setCategory:
+        return 'set_category';
       case RuleActionType.markRead:
         return 'mark_read';
       case RuleActionType.markUnread:
@@ -188,6 +287,8 @@ class RuleAction {
         return 'archive';
       case RuleActionType.forwardTo:
         return 'forward_to';
+      case RuleActionType.autoReply:
+        return 'auto_reply';
       case RuleActionType.stopProcessing:
         return 'stop_processing';
     }
@@ -212,6 +313,12 @@ class RuleAction {
         return RuleActionType.copyToFolder;
       case 'apply_tag':
         return RuleActionType.applyTag;
+      case 'remove_tag':
+        return RuleActionType.removeTag;
+      case 'set_category':
+        return RuleActionType.setCategory;
+      case 'auto_reply':
+        return RuleActionType.autoReply;
       case 'mark_read':
       case 'markRead':
         return RuleActionType.markRead;
@@ -238,13 +345,51 @@ class RuleAction {
   }
 }
 
+/// Nested condition group (`all` = AND, `any` = OR, `none` = NOT).
+class RuleConditionGroup {
+  final String matchMode; // 'all' | 'any' | 'none'
+  final List<RuleCondition> conditions;
+
+  const RuleConditionGroup({
+    this.matchMode = 'any',
+    this.conditions = const [],
+  });
+
+  RuleConditionGroup copyWith({
+    String? matchMode,
+    List<RuleCondition>? conditions,
+  }) {
+    return RuleConditionGroup(
+      matchMode: matchMode ?? this.matchMode,
+      conditions: conditions ?? this.conditions,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'match_mode': matchMode,
+    'conditions': conditions.map((c) => c.toJson()).toList(),
+  };
+
+  factory RuleConditionGroup.fromJson(Map<String, dynamic> json) {
+    final condList = json['conditions'] as List<dynamic>? ?? const [];
+    return RuleConditionGroup(
+      matchMode: (json['match_mode'] as String? ?? 'all').toLowerCase(),
+      conditions: condList
+          .map((e) => RuleCondition.fromJson(e as Map<String, dynamic>))
+          .toList(),
+    );
+  }
+}
+
 class MailRule {
   final String id;
   final String name;
   final bool enabled;
   final int priority;
   final bool matchAll; // true = AND, false = OR
+  final String matchMode; // 'all' (AND) | 'any' (OR) | 'none' (NOT)
   final List<RuleCondition> conditions;
+  final List<RuleConditionGroup> conditionGroups;
   final List<RuleAction> actions;
   final bool stopProcessing;
   final int createdAt;
@@ -256,19 +401,26 @@ class MailRule {
     this.enabled = true,
     this.priority = 0,
     this.matchAll = true,
+    String? matchMode,
     required this.conditions,
+    this.conditionGroups = const [],
     required this.actions,
     this.stopProcessing = false,
     this.createdAt = 0,
     this.updatedAt = 0,
-  });
+  }) : matchMode = matchMode ?? (matchAll ? 'all' : 'any');
 
   // Convenience getters for single-condition/action summaries
   RuleConditionField get primaryField => conditions.isNotEmpty
       ? conditions.first.field
-      : RuleConditionField.senderAddress;
-  String get primaryValue =>
-      conditions.isNotEmpty ? conditions.first.value : '';
+      : (conditionGroups.isNotEmpty && conditionGroups.first.conditions.isNotEmpty
+            ? conditionGroups.first.conditions.first.field
+            : RuleConditionField.senderAddress);
+  String get primaryValue => conditions.isNotEmpty
+      ? conditions.first.value
+      : (conditionGroups.isNotEmpty && conditionGroups.first.conditions.isNotEmpty
+            ? conditionGroups.first.conditions.first.value
+            : '');
   RuleActionType get primaryAction =>
       actions.isNotEmpty ? actions.first.type : RuleActionType.moveToFolder;
   String? get primaryTarget => actions.isNotEmpty ? actions.first.value : null;
@@ -279,17 +431,25 @@ class MailRule {
     bool? enabled,
     int? priority,
     bool? matchAll,
+    String? matchMode,
     List<RuleCondition>? conditions,
+    List<RuleConditionGroup>? conditionGroups,
     List<RuleAction>? actions,
     bool? stopProcessing,
   }) {
+    final effectiveMode =
+        matchMode ??
+        (matchAll != null ? (matchAll ? 'all' : 'any') : this.matchMode);
+    final effectiveAll = matchAll ?? (effectiveMode != 'any');
     return MailRule(
       id: id ?? this.id,
       name: name ?? this.name,
       enabled: enabled ?? this.enabled,
       priority: priority ?? this.priority,
-      matchAll: matchAll ?? this.matchAll,
+      matchAll: effectiveAll,
+      matchMode: effectiveMode,
       conditions: conditions ?? this.conditions,
+      conditionGroups: conditionGroups ?? this.conditionGroups,
       actions: actions ?? this.actions,
       stopProcessing: stopProcessing ?? this.stopProcessing,
       createdAt: createdAt,
@@ -302,8 +462,9 @@ class MailRule {
     'name': name,
     'enabled': enabled,
     'priority': priority,
-    'match_mode': matchAll ? 'all' : 'any',
+    'match_mode': matchMode,
     'conditions': conditions.map((c) => c.toJson()).toList(),
+    'condition_groups': conditionGroups.map((g) => g.toJson()).toList(),
     'actions': actions.map((a) => a.toJson()).toList(),
     'stop_processing': stopProcessing,
     'created_at': createdAt,
@@ -312,13 +473,16 @@ class MailRule {
 
   factory MailRule.fromJson(Map<String, dynamic> json) {
     final condList = json['conditions'] as List<dynamic>?;
+    final groupList = json['condition_groups'] as List<dynamic>?;
     final actList = json['actions'] as List<dynamic>?;
+    final rawMode = (json['match_mode'] as String? ?? 'all').toLowerCase();
     return MailRule(
       id: json['id'] as String,
       name: json['name'] as String? ?? 'Rule',
       enabled: json['enabled'] != false,
       priority: json['priority'] as int? ?? 0,
-      matchAll: (json['match_mode'] as String? ?? 'all') != 'any',
+      matchAll: rawMode != 'any',
+      matchMode: rawMode,
       conditions: condList != null
           ? condList
                 .map((e) => RuleCondition.fromJson(e as Map<String, dynamic>))
@@ -331,6 +495,13 @@ class MailRule {
                 value: json['containsText'] as String? ?? '',
               ),
             ],
+      conditionGroups: groupList != null
+          ? groupList
+                .map(
+                  (e) => RuleConditionGroup.fromJson(e as Map<String, dynamic>),
+                )
+                .toList()
+          : const [],
       actions: actList != null
           ? actList
                 .map((e) => RuleAction.fromJson(e as Map<String, dynamic>))
@@ -389,15 +560,54 @@ class RulesNotifier extends Notifier<List<MailRule>> {
   Future<void> saveRule(MailRule rule) async {
     final idx = state.indexWhere((r) => r.id == rule.id);
     final updated = List<MailRule>.from(state);
+    final toSave = idx >= 0
+        ? rule
+        : (rule.priority > 0 ? rule : rule.copyWith(priority: updated.length));
+    // Validate & persist on Rust backend before updating local state so invalid rules report clear errors
+    await ref.read(mailRepositoryProvider).saveMailRule(toSave.toJson());
     if (idx >= 0) {
-      updated[idx] = rule;
+      updated[idx] = toSave;
     } else {
-      updated.add(rule.copyWith(priority: updated.length));
+      updated.add(toSave);
     }
+    updated.sort((a, b) => a.priority.compareTo(b.priority));
     state = updated;
+  }
+
+  Future<MailRule> duplicateRule(MailRule source) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final idx = state.indexWhere((r) => r.id == source.id);
+    final insertAt = idx >= 0 ? idx + 1 : state.length;
+    final cloned = MailRule(
+      id: 'rule_$now',
+      name: '${source.name} (Copy)',
+      enabled: source.enabled,
+      priority: insertAt,
+      matchAll: source.matchAll,
+      matchMode: source.matchMode,
+      conditions: List<RuleCondition>.from(source.conditions),
+      conditionGroups: source.conditionGroups
+          .map(
+            (g) => g.copyWith(
+              conditions: List<RuleCondition>.from(g.conditions),
+            ),
+          )
+          .toList(),
+      actions: List<RuleAction>.from(source.actions),
+      stopProcessing: source.stopProcessing,
+      createdAt: now,
+      updatedAt: now,
+    );
+    await ref.read(mailRepositoryProvider).saveMailRule(cloned.toJson());
+    final updated = List<MailRule>.from(state)..insert(insertAt, cloned);
+    final reindexed = [
+      for (int i = 0; i < updated.length; i++) updated[i].copyWith(priority: i),
+    ];
+    state = reindexed;
     await ref
         .read(mailRepositoryProvider)
-        .saveMailRule((idx >= 0 ? rule : updated.last).toJson());
+        .reorderMailRules(reindexed.map((r) => r.id).toList());
+    return cloned;
   }
 
   Future<void> deleteRule(String id) async {

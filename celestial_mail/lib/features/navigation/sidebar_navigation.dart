@@ -1,32 +1,41 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../core/theme/celestial_colors.dart';
-import '../../core/theme/theme_provider.dart';
 import '../../core/models/email_account.dart';
 import '../../core/models/email_folder.dart';
 import '../../core/models/email_tag.dart';
-import '../../core/models/sync_status.dart';
+import '../../core/theme/celestial_colors.dart';
+import '../../core/theme/theme_provider.dart';
+import '../../core/widgets/celestial_components.dart';
+import '../accounts/account_setup_dialog.dart';
 import '../mail/mail_provider.dart';
-import '../accounts/add_account_dialog.dart';
+import '../mail/rules_dialog.dart';
 import 'navigation_provider.dart';
 
-/// Authentic Sidebar Navigation matching the CELESTIAL Mail 96-page design PDF:
-/// - WORKSPACE header with collapse icon
-/// - Global views (Unread, Starred, Important) and per-account folders
-/// - ACCOUNTS section (expandable with online status dots, + Add account)
-/// - TAGS section (Work, Design, Personal with diamond icons)
-/// - PRODUCTIVITY section (Contacts, Calendar, Tasks)
-/// - Bottom Settings with Appearance & Privacy links, and local sync status
+/// Fixed Left Sidebar Navigation:
+/// - Celestial Mail logo and branding + collapse button
+/// - Primary 'New message' CTA
+/// - Account selector with account name, email, and sync dot
+/// - Primary folders: Inbox, Starred, Sent, Drafts, Archive, Trash
+/// - Custom folders tree (with create, rename, move, delete, drag-drop)
+/// - Tags
+/// - Rules & Automation (Rules, Execution History)
+/// - Workspace (Contacts, Calendar, Tasks)
+/// - Footer: Privacy & Security info and Settings
 class SidebarNavigation extends ConsumerStatefulWidget {
-  const SidebarNavigation({super.key});
+  final bool showRulesSection;
+  final bool showPrivacyFooter;
+  const SidebarNavigation({
+    super.key,
+    this.showRulesSection = false,
+    this.showPrivacyFooter = false,
+  });
 
   @override
   ConsumerState<SidebarNavigation> createState() => _SidebarNavigationState();
 }
 
 class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
-  final Set<String> _expandedAccounts = {};
   final Set<String> _collapsedFolders = {};
   final TextEditingController _folderSearchCtrl = TextEditingController();
   String _folderSearchQuery = '';
@@ -54,7 +63,7 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
             onPressed: () => Navigator.pop(ctx),
             child: const Text('Cancel'),
           ),
-          ElevatedButton(
+          FilledButton(
             onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
             child: const Text('Save'),
           ),
@@ -98,7 +107,7 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
               onPressed: () => Navigator.pop(ctx, false),
               child: const Text('Cancel'),
             ),
-            ElevatedButton(
+            FilledButton(
               onPressed: () => Navigator.pop(ctx, true),
               child: const Text('Move'),
             ),
@@ -121,7 +130,26 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
     }
   }
 
-  List<Widget> _buildFolderTree({
+  Future<void> _createCustomFolderForActiveAccount(MailState mailState) async {
+    final targetAcc = mailState.selectedAccountId != null
+        ? mailState.accounts
+              .where((a) => a.id == mailState.selectedAccountId)
+              .firstOrNull
+        : (mailState.activeAccount.isValid
+              ? mailState.activeAccount
+              : mailState.accounts.firstOrNull);
+    if (targetAcc == null) {
+      _showAddAccountDialog(context);
+      return;
+    }
+    final name = await _promptFolderName('New Custom Folder');
+    if (name == null || name.isEmpty || !mounted) return;
+    await ref
+        .read(mailProvider.notifier)
+        .createFolder(accountId: targetAcc.id, name: name);
+  }
+
+  List<Widget> _buildCustomFolderTree({
     required EmailAccount account,
     required MailState mailState,
     required NavigationState navState,
@@ -129,9 +157,14 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
     String? parentId,
     int depth = 0,
   }) {
+    final customFolders = account.folders
+        .where((f) => f.type == FolderType.custom)
+        .toList();
+    if (customFolders.isEmpty) return const [];
+
     final query = _folderSearchQuery.trim().toLowerCase();
     if (query.isNotEmpty && depth == 0) {
-      return account.folders
+      return customFolders
           .where((f) => f.name.toLowerCase().contains(query))
           .map(
             (fld) => _buildFolderTile(
@@ -147,8 +180,12 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
           .toList();
     }
 
-    final children = account.folders.where((f) {
-      final pid = (f.parentId == null || f.parentId!.isEmpty)
+    final customIds = customFolders.map((f) => f.id).toSet();
+    final children = customFolders.where((f) {
+      final pid =
+          (f.parentId == null ||
+              f.parentId!.isEmpty ||
+              !customIds.contains(f.parentId))
           ? null
           : f.parentId;
       return pid == parentId;
@@ -156,7 +193,7 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
 
     final widgets = <Widget>[];
     for (final fld in children) {
-      final hasChildren = account.folders.any((f) => f.parentId == fld.id);
+      final hasChildren = customFolders.any((f) => f.parentId == fld.id);
       final isCollapsed = _collapsedFolders.contains(fld.id);
       widgets.add(
         _buildFolderTile(
@@ -171,7 +208,7 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
       );
       if (hasChildren && !isCollapsed) {
         widgets.addAll(
-          _buildFolderTree(
+          _buildCustomFolderTree(
             account: account,
             mailState: mailState,
             navState: navState,
@@ -196,6 +233,7 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
   }) {
     final isFldSelected =
         navState.currentSection == NavSection.mail &&
+        mailState.selectedTagId == null &&
         mailState.selectedAccountId == account.id &&
         mailState.selectedFolderId == fld.id;
     final isCollapsed = _collapsedFolders.contains(fld.id);
@@ -211,8 +249,8 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
         return Container(
           decoration: isDragHover
               ? BoxDecoration(
-                  color: palette.accent.withValues(alpha: 0.16),
-                  borderRadius: BorderRadius.circular(6),
+                  color: palette.accent.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(7),
                   border: Border.all(color: palette.accent),
                 )
               : null,
@@ -228,10 +266,6 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
                   details.globalPosition.dy,
                 ),
                 items: [
-                  const PopupMenuItem(
-                    value: 'sync',
-                    child: Text('Sync account'),
-                  ),
                   const PopupMenuItem(
                     value: 'mark_all_read',
                     child: Text('Mark folder as read'),
@@ -269,11 +303,7 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
                 ],
               );
               if (action == null) return;
-              if (action == 'sync') {
-                ref
-                    .read(mailProvider.notifier)
-                    .triggerSendReceive(accountId: account.id);
-              } else if (action == 'mark_all_read') {
+              if (action == 'mark_all_read') {
                 final folderMsgs = mailState.messages
                     .where(
                       (m) =>
@@ -348,7 +378,7 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
                     ),
                   )
                 else
-                  const SizedBox(width: 14),
+                  const SizedBox(width: 10),
                 Expanded(
                   child: _SidebarItemTile(
                     icon: _getFolderIcon(fld.type),
@@ -375,6 +405,64 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
     );
   }
 
+  int? _primaryFolderCount(MailState mailState, EmailFolder folder) {
+    final scopedAccountId = mailState.selectedAccountId;
+    if (scopedAccountId != null) {
+      final acc = mailState.accounts
+          .where((a) => a.id == scopedAccountId)
+          .firstOrNull;
+      if (acc != null) {
+        if (folder.type == FolderType.starred) {
+          final c = mailState.messages
+              .where((m) => m.accountId == acc.id && m.isStarred)
+              .length;
+          return c > 0 ? c : null;
+        }
+        final match = acc.folders
+            .where((f) => f.type == folder.type)
+            .firstOrNull;
+        if (match != null) {
+          if (folder.type == FolderType.drafts) {
+            return match.totalCount > 0 ? match.totalCount : null;
+          }
+          return match.unreadCount > 0 ? match.unreadCount : null;
+        }
+      }
+      return null;
+    }
+
+    if (folder.type == FolderType.drafts) {
+      return folder.totalCount > 0 ? folder.totalCount : null;
+    }
+    return folder.unreadCount > 0
+        ? folder.unreadCount
+        : (folder.type == FolderType.starred && folder.totalCount > 0
+              ? folder.totalCount
+              : null);
+  }
+
+  void _selectPrimaryFolder(MailState mailState, EmailFolder folder) {
+    ref.read(navigationProvider.notifier).setSection(NavSection.mail);
+    final scopedAccountId = mailState.selectedAccountId;
+    if (scopedAccountId != null) {
+      final acc = mailState.accounts
+          .where((a) => a.id == scopedAccountId)
+          .firstOrNull;
+      final match = acc?.folders
+          .where((f) => f.type == folder.type)
+          .firstOrNull;
+      if (acc != null && match != null) {
+        ref.read(mailProvider.notifier).selectAccountFolder(acc.id, match.id);
+        return;
+      }
+      ref
+          .read(mailProvider.notifier)
+          .selectFolder(folder.id, preserveAccount: true);
+      return;
+    }
+    ref.read(mailProvider.notifier).selectFolder(folder.id);
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = CelestialThemePalette.of(context);
@@ -388,432 +476,615 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
     final navState = ref.watch(navigationProvider);
 
     final isExpanded = navState.isSidebarExpanded;
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final expandedWidth = screenWidth >= 1680
+        ? 252.0
+        : (screenWidth >= 1360 ? 236.0 : 224.0);
 
     if (!isExpanded) {
-      return Container(
-        width: 58,
-        decoration: BoxDecoration(
-          color: sidebarColor,
-          border: Border(right: BorderSide(color: palette.border, width: 1.0)),
-        ),
-        child: Column(
-          children: [
-            Container(
-              height: 38,
-              alignment: Alignment.center,
-              child: IconButton(
-                icon: Icon(
-                  Icons.menu_open_rounded,
-                  size: 18,
-                  color: palette.muted,
+      return _buildCollapsedSidebar(
+        context,
+        palette,
+        sidebarColor,
+        mailState,
+        navState,
+      );
+    }
+
+    final scopedAccounts = mailState.selectedAccountId != null
+        ? mailState.accounts
+              .where((a) => a.id == mailState.selectedAccountId)
+              .toList()
+        : mailState.accounts;
+    final totalCustomFolders = scopedAccounts.fold<int>(
+      0,
+      (sum, acc) =>
+          sum + acc.folders.where((f) => f.type == FolderType.custom).length,
+    );
+
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 180),
+      curve: Curves.easeOutCubic,
+      width: expandedWidth,
+      decoration: BoxDecoration(
+        color: sidebarColor,
+        border: Border(right: BorderSide(color: palette.border, width: 1.0)),
+      ),
+      child: ClipRect(
+        child: OverflowBox(
+          alignment: Alignment.topLeft,
+          minWidth: expandedWidth - 1.0,
+          maxWidth: expandedWidth - 1.0,
+          child: Column(
+            children: [
+              // 1. Compact Sidebar Controls Row (single logo & branding live in top header)
+              Container(
+                height: 40,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                decoration: BoxDecoration(
+                  border: Border(
+                    bottom: BorderSide(color: palette.border, width: 1.0),
+                  ),
                 ),
-                tooltip: 'Expand sidebar',
-                onPressed: () =>
-                    ref.read(navigationProvider.notifier).toggleSidebar(),
-              ),
-            ),
-            Expanded(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                child: Column(
+                child: Row(
                   children: [
-                    ...mailState.unifiedFolders.map((folder) {
-                      final isSelected =
-                          navState.currentSection == NavSection.mail &&
-                          mailState.selectedFolderId == folder.id &&
-                          mailState.selectedTagId == null &&
-                          mailState.selectedAccountId == null;
-                      return Tooltip(
-                        message: folder.name,
-                        child: _CompactIconTile(
-                          icon: _getFolderIcon(folder.type),
-                          isSelected: isSelected,
-                          onTap: () {
-                            ref
-                                .read(navigationProvider.notifier)
-                                .setSection(NavSection.mail);
-                            ref
-                                .read(mailProvider.notifier)
-                                .selectFolder(folder.id);
-                          },
-                        ),
-                      );
-                    }),
-                    const Divider(height: 16),
-                    Tooltip(
-                      message: 'Add account',
-                      child: _CompactIconTile(
-                        icon: Icons.person_add_alt_1_outlined,
-                        isSelected: false,
-                        onTap: () => _showAddAccountDialog(context),
+                    Text(
+                      'MAILBOX',
+                      style: TextStyle(
+                        color: palette.muted,
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.9,
                       ),
                     ),
-                    const Divider(height: 16),
+                    const Spacer(),
                     Tooltip(
-                      message: 'Contacts',
-                      child: _CompactIconTile(
+                      message: 'Collapse sidebar',
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(7),
+                        onTap: () => ref
+                            .read(navigationProvider.notifier)
+                            .toggleSidebar(),
+                        child: Container(
+                          width: 28,
+                          height: 28,
+                          alignment: Alignment.center,
+                          child: Icon(
+                            Icons.menu_rounded,
+                            size: 16,
+                            color: palette.muted,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+
+              // 2. Compose Button + Account Selector
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
+                child: Column(
+                  children: [
+                    MouseRegion(
+                      cursor: SystemMouseCursors.click,
+                      child: GestureDetector(
+                        onTap: () {
+                          ref
+                              .read(navigationProvider.notifier)
+                              .setSection(NavSection.mail);
+                          ref.read(mailProvider.notifier).openCompose();
+                        },
+                        child: Container(
+                          height: 36,
+                          decoration: BoxDecoration(
+                            color: palette.accent,
+                            borderRadius: BorderRadius.circular(9),
+                          ),
+                          alignment: Alignment.center,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.edit_outlined,
+                                size: 15,
+                                color: palette.actionText,
+                              ),
+                              const SizedBox(width: 7),
+                              Text(
+                                'New message',
+                                style: TextStyle(
+                                  color: palette.actionText,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                  letterSpacing: -0.1,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    CelestialAccountSelector(
+                      accounts: mailState.accounts,
+                      activeAccount: mailState.activeAccount,
+                      selectedAccountId: mailState.selectedAccountId,
+                      onSelectUnified: () {
+                        ref
+                            .read(navigationProvider.notifier)
+                            .setSection(NavSection.mail);
+                        ref.read(mailProvider.notifier).selectUnifiedScope();
+                      },
+                      onSelectAccount: (acc) {
+                        ref
+                            .read(navigationProvider.notifier)
+                            .setSection(NavSection.mail);
+                        ref.read(mailProvider.notifier).selectAccountScope(acc);
+                      },
+                      onAddAccount: () => _showAddAccountDialog(context),
+                      onSyncAccount: (acc) => ref
+                          .read(mailProvider.notifier)
+                          .triggerSendReceive(accountId: acc.id),
+                    ),
+                  ],
+                ),
+              ),
+
+              // 3. Scrollable Navigation Sections
+              Expanded(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const CelestialSectionHeader(label: 'MAILBOX'),
+                      const SizedBox(height: 2),
+                      ...mailState.unifiedFolders.map((folder) {
+                        final isSelected =
+                            navState.currentSection == NavSection.mail &&
+                            mailState.selectedTagId == null &&
+                            (mailState.selectedFolderId == folder.id ||
+                                (mailState.currentFolderObject?.type ==
+                                        folder.type &&
+                                    folder.type != FolderType.custom));
+                        return DragTarget<List<String>>(
+                          onAcceptWithDetails: (details) async {
+                            await ref
+                                .read(mailProvider.notifier)
+                                .moveMessagesBatch(details.data, folder.id);
+                          },
+                          builder: (context, candidateData, _) {
+                            final isDragHover = candidateData.isNotEmpty;
+                            return Container(
+                              decoration: isDragHover
+                                  ? BoxDecoration(
+                                      color: palette.accent.withValues(
+                                        alpha: 0.14,
+                                      ),
+                                      borderRadius: BorderRadius.circular(8),
+                                      border: Border.all(color: palette.accent),
+                                    )
+                                  : null,
+                              child: _SidebarItemTile(
+                                icon: _getFolderIcon(folder.type),
+                                label: folder.name,
+                                count: _primaryFolderCount(mailState, folder),
+                                isSelected: isSelected,
+                                onTap: () =>
+                                    _selectPrimaryFolder(mailState, folder),
+                              ),
+                            );
+                          },
+                        );
+                      }),
+
+                      const SizedBox(height: 14),
+
+                      // Custom Folders
+                      CelestialSectionHeader(
+                        label: 'CUSTOM FOLDERS',
+                        trailing: Tooltip(
+                          message: 'New custom folder',
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(5),
+                            onTap: () =>
+                                _createCustomFolderForActiveAccount(mailState),
+                            child: Padding(
+                              padding: const EdgeInsets.all(2),
+                              child: Icon(
+                                Icons.add_rounded,
+                                size: 15,
+                                color: palette.muted,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (totalCustomFolders > 3)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 6),
+                          child: TextField(
+                            controller: _folderSearchCtrl,
+                            onChanged: (v) =>
+                                setState(() => _folderSearchQuery = v),
+                            style: TextStyle(
+                              color: palette.text,
+                              fontSize: 11.5,
+                            ),
+                            decoration: InputDecoration(
+                              isDense: true,
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 6,
+                              ),
+                              hintText: 'Search folders…',
+                              hintStyle: TextStyle(
+                                color: palette.muted,
+                                fontSize: 11,
+                              ),
+                              prefixIcon: Icon(
+                                Icons.search_rounded,
+                                size: 14,
+                                color: palette.muted,
+                              ),
+                              prefixIconConstraints: const BoxConstraints(
+                                minWidth: 26,
+                                minHeight: 24,
+                              ),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(7),
+                                borderSide: BorderSide(color: palette.border),
+                              ),
+                            ),
+                          ),
+                        ),
+                      if (totalCustomFolders == 0)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 4,
+                          ),
+                          child: Text(
+                            'No custom folders',
+                            style: TextStyle(
+                              color: palette.muted,
+                              fontSize: 11.5,
+                            ),
+                          ),
+                        )
+                      else
+                        for (final acc in scopedAccounts)
+                          ..._buildCustomFolderTree(
+                            account: acc,
+                            mailState: mailState,
+                            navState: navState,
+                            palette: palette,
+                          ),
+
+                      if (mailState.tags.isNotEmpty) ...[
+                        const SizedBox(height: 14),
+                        const CelestialSectionHeader(label: 'TAGS'),
+                        const SizedBox(height: 2),
+                        ...mailState.tags.map((tag) {
+                          final isSelected =
+                              navState.currentSection == NavSection.mail &&
+                              mailState.selectedTagId == tag.id;
+                          return _TagItemTile(
+                            tag: tag,
+                            isSelected: isSelected,
+                            onTap: () {
+                              ref
+                                  .read(navigationProvider.notifier)
+                                  .setSection(NavSection.mail);
+                              ref.read(mailProvider.notifier).selectTag(tag.id);
+                            },
+                          );
+                        }),
+                      ],
+
+                      if (widget.showRulesSection) ...[
+                        const SizedBox(height: 14),
+
+                        // Automation Section
+                        const CelestialSectionHeader(
+                          label: 'RULES & AUTOMATION',
+                        ),
+                        const SizedBox(height: 2),
+                        _SidebarItemTile(
+                          icon: Icons.rule_folder_outlined,
+                          label: 'Rules',
+                          isSelected: false,
+                          onTap: () => showDialog<void>(
+                            context: context,
+                            barrierColor: Colors.black.withValues(alpha: 0.55),
+                            builder: (_) => const RulesDialog(),
+                          ),
+                        ),
+                        _SidebarItemTile(
+                          icon: Icons.history_rounded,
+                          label: 'Execution History',
+                          isSelected:
+                              navState.currentSection ==
+                              NavSection.executionHistory,
+                          onTap: () => ref
+                              .read(navigationProvider.notifier)
+                              .setSection(NavSection.executionHistory),
+                        ),
+                      ],
+
+                      const SizedBox(height: 14),
+
+                      // Productivity Section
+                      const CelestialSectionHeader(label: 'WORKSPACE'),
+                      const SizedBox(height: 2),
+                      _SidebarItemTile(
                         icon: Icons.contacts_outlined,
+                        label: 'Contacts',
                         isSelected:
                             navState.currentSection == NavSection.contacts,
                         onTap: () => ref
                             .read(navigationProvider.notifier)
                             .setSection(NavSection.contacts),
                       ),
-                    ),
-                    Tooltip(
-                      message: 'Calendar',
-                      child: _CompactIconTile(
+                      _SidebarItemTile(
                         icon: Icons.calendar_today_outlined,
+                        label: 'Calendar',
                         isSelected:
                             navState.currentSection == NavSection.calendar,
                         onTap: () => ref
                             .read(navigationProvider.notifier)
                             .setSection(NavSection.calendar),
                       ),
-                    ),
-                    Tooltip(
-                      message: 'Tasks',
-                      child: _CompactIconTile(
+                      _SidebarItemTile(
                         icon: Icons.check_circle_outline_rounded,
+                        label: 'Tasks',
                         isSelected: navState.currentSection == NavSection.tasks,
                         onTap: () => ref
                             .read(navigationProvider.notifier)
                             .setSection(NavSection.tasks),
                       ),
+                    ],
+                  ),
+                ),
+              ),
+
+              // 4. Bottom Footer: Settings & storage status (single consistent settings entry)
+              Container(
+                padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
+                decoration: BoxDecoration(
+                  border: Border(
+                    top: BorderSide(color: palette.border, width: 1.0),
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _SidebarItemTile(
+                      icon: Icons.settings_outlined,
+                      label: 'Settings',
+                      isSelected:
+                          navState.currentSection == NavSection.settings,
+                      onTap: () => ref
+                          .read(navigationProvider.notifier)
+                          .openSettings(tab: 'general'),
                     ),
+                    if (widget.showPrivacyFooter) ...[
+                      const SizedBox(height: 8),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.lock_outline_rounded,
+                              size: 12,
+                              color: palette.statusOnline,
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                mailState.blockRemoteImages
+                                    ? 'Local-first · Images blocked'
+                                    : 'Local-first · Saved locally',
+                                style: TextStyle(
+                                  color: palette.muted,
+                                  fontSize: 10.5,
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
-            ),
-            Padding(
-              padding: const EdgeInsets.only(bottom: 10),
-              child: Tooltip(
-                message: 'Settings',
-                child: _CompactIconTile(
-                  icon: Icons.settings_outlined,
-                  isSelected: navState.currentSection == NavSection.settings,
-                  onTap: () => ref
-                      .read(navigationProvider.notifier)
-                      .openSettings(tab: 'general'),
-                ),
-              ),
-            ),
-          ],
+            ],
+          ),
         ),
-      );
-    }
+      ),
+    );
+  }
 
-    return Container(
-      width: 220,
+  Widget _buildCollapsedSidebar(
+    BuildContext context,
+    CelestialThemePalette palette,
+    Color sidebarColor,
+    MailState mailState,
+    NavigationState navState,
+  ) {
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 180),
+      curve: Curves.easeOutCubic,
+      width: 62,
       decoration: BoxDecoration(
         color: sidebarColor,
         border: Border(right: BorderSide(color: palette.border, width: 1.0)),
       ),
       child: Column(
         children: [
-          // 1. WORKSPACE Header Row
           Container(
-            height: 38,
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            alignment: Alignment.centerLeft,
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(
-                  'WORKSPACE',
-                  style: TextStyle(
-                    color: palette.muted,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 1.2,
-                  ),
-                ),
-                MouseRegion(
-                  cursor: SystemMouseCursors.click,
-                  child: GestureDetector(
-                    onTap: () =>
-                        ref.read(navigationProvider.notifier).toggleSidebar(),
-                    child: Tooltip(
-                      message: 'Collapse sidebar',
-                      child: Icon(
-                        Icons.menu_rounded,
-                        size: 16,
-                        color: palette.muted,
-                      ),
+            height: 52,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              border: Border(
+                bottom: BorderSide(color: palette.border, width: 1.0),
+              ),
+            ),
+            child: IconButton(
+              icon: Icon(
+                Icons.menu_open_rounded,
+                size: 18,
+                color: palette.muted,
+              ),
+              tooltip: 'Expand sidebar',
+              onPressed: () =>
+                  ref.read(navigationProvider.notifier).toggleSidebar(),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(10, 10, 10, 6),
+            child: Tooltip(
+              message: 'New message',
+              child: MouseRegion(
+                cursor: SystemMouseCursors.click,
+                child: GestureDetector(
+                  onTap: () {
+                    ref
+                        .read(navigationProvider.notifier)
+                        .setSection(NavSection.mail);
+                    ref.read(mailProvider.notifier).openCompose();
+                  },
+                  child: Container(
+                    width: 40,
+                    height: 36,
+                    decoration: BoxDecoration(
+                      color: palette.accent,
+                      borderRadius: BorderRadius.circular(9),
+                    ),
+                    alignment: Alignment.center,
+                    child: Icon(
+                      Icons.edit_outlined,
+                      size: 17,
+                      color: palette.actionText,
                     ),
                   ),
                 ),
-              ],
+              ),
             ),
           ),
-
-          // 2. Scrollable Navigation Sections
           Expanded(
             child: SingleChildScrollView(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
               child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // --- MAIL Section Header ---
-                  _SidebarSectionLabel(label: 'MAIL', palette: palette),
-                  const SizedBox(height: 2),
-
-                  // Mail Folders List
                   ...mailState.unifiedFolders.map((folder) {
                     final isSelected =
                         navState.currentSection == NavSection.mail &&
-                        mailState.selectedFolderId == folder.id &&
                         mailState.selectedTagId == null &&
-                        mailState.selectedAccountId == null;
-
-                    return _SidebarItemTile(
-                      icon: _getFolderIcon(folder.type),
-                      label: folder.name,
-                      count: folder.unreadCount > 0
-                          ? folder.unreadCount
-                          : (folder.totalCount > 0 &&
-                                    _showTotalCount(folder.type)
-                                ? folder.totalCount
-                                : null),
-                      isSelected: isSelected,
-                      onTap: () {
-                        ref
-                            .read(navigationProvider.notifier)
-                            .setSection(NavSection.mail);
-                        ref.read(mailProvider.notifier).selectFolder(folder.id);
-                      },
+                        (mailState.selectedFolderId == folder.id ||
+                            (mailState.currentFolderObject?.type ==
+                                    folder.type &&
+                                folder.type != FolderType.custom));
+                    return Tooltip(
+                      message: folder.name,
+                      child: _CompactIconTile(
+                        icon: _getFolderIcon(folder.type),
+                        isSelected: isSelected,
+                        onTap: () => _selectPrimaryFolder(mailState, folder),
+                      ),
                     );
                   }),
-
-                  const SizedBox(height: 14),
-
-                  // --- ACCOUNTS Section Header ---
-                  _SidebarSectionLabel(label: 'ACCOUNTS', palette: palette),
-                  const SizedBox(height: 4),
-                  if (mailState.accounts.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 6),
-                      child: TextField(
-                        controller: _folderSearchCtrl,
-                        onChanged: (v) =>
-                            setState(() => _folderSearchQuery = v),
-                        style: TextStyle(color: palette.text, fontSize: 11.5),
-                        decoration: InputDecoration(
-                          isDense: true,
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 6,
-                          ),
-                          hintText: 'Search folders…',
-                          hintStyle: TextStyle(
-                            color: palette.muted,
-                            fontSize: 11,
-                          ),
-                          prefixIcon: Icon(
-                            Icons.search_rounded,
-                            size: 14,
-                            color: palette.muted,
-                          ),
-                          prefixIconConstraints: const BoxConstraints(
-                            minWidth: 26,
-                            minHeight: 24,
-                          ),
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(6),
-                            borderSide: BorderSide(color: palette.border),
-                          ),
+                  if (widget.showRulesSection) ...[
+                    const Divider(height: 16),
+                    Tooltip(
+                      message: 'Rules',
+                      child: _CompactIconTile(
+                        icon: Icons.rule_folder_outlined,
+                        isSelected: false,
+                        onTap: () => showDialog<void>(
+                          context: context,
+                          barrierColor: Colors.black.withValues(alpha: 0.55),
+                          builder: (_) => const RulesDialog(),
                         ),
                       ),
                     ),
-
-                  if (mailState.accounts.isEmpty)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 6,
-                      ),
-                      child: Text(
-                        'No accounts connected',
-                        style: TextStyle(
-                          color: palette.muted,
-                          fontSize: 11,
-                          fontStyle: FontStyle.italic,
-                        ),
+                    Tooltip(
+                      message: 'Execution History',
+                      child: _CompactIconTile(
+                        icon: Icons.history_rounded,
+                        isSelected:
+                            navState.currentSection ==
+                            NavSection.executionHistory,
+                        onTap: () => ref
+                            .read(navigationProvider.notifier)
+                            .setSection(NavSection.executionHistory),
                       ),
                     ),
-
-                  ...mailState.accounts.map((acc) {
-                    final isExpanded = _expandedAccounts.contains(acc.id);
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        _AccountHeaderTile(
-                          account: acc,
-                          isExpanded: isExpanded,
-                          onToggle: () {
-                            setState(() {
-                              if (isExpanded) {
-                                _expandedAccounts.remove(acc.id);
-                              } else {
-                                _expandedAccounts.add(acc.id);
-                              }
-                            });
-                          },
-                        ),
-                        if (isExpanded)
-                          Padding(
-                            padding: const EdgeInsets.only(left: 16, bottom: 6),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Padding(
-                                  padding: const EdgeInsets.only(
-                                    left: 8,
-                                    bottom: 2,
-                                  ),
-                                  child: Text(
-                                    '${acc.emailAddress} · ${acc.providerLabel}',
-                                    style: TextStyle(
-                                      color: palette.muted,
-                                      fontSize: 10.5,
-                                    ),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                                if (acc.lastError != null &&
-                                    acc.lastError!.isNotEmpty)
-                                  Padding(
-                                    padding: const EdgeInsets.only(
-                                      left: 8,
-                                      bottom: 4,
-                                    ),
-                                    child: Text(
-                                      acc.syncState.label,
-                                      style: const TextStyle(
-                                        color: Colors.redAccent,
-                                        fontSize: 10,
-                                        fontWeight: FontWeight.w500,
-                                      ),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                  ),
-                                ..._buildFolderTree(
-                                  account: acc,
-                                  mailState: mailState,
-                                  navState: navState,
-                                  palette: palette,
-                                ),
-                              ],
-                            ),
-                          ),
-                      ],
-                    );
-                  }),
-
-                  // + Add account
-                  _AddAccountTile(
-                    onTap: () {
-                      _showAddAccountDialog(context);
-                    },
-                  ),
-
-                  const SizedBox(height: 14),
-
-                  // --- TAGS Section Header ---
-                  _SidebarSectionLabel(label: 'TAGS', palette: palette),
-                  const SizedBox(height: 2),
-
-                  ...mailState.tags.map((tag) {
-                    final isSelected =
-                        navState.currentSection == NavSection.mail &&
-                        mailState.selectedTagId == tag.id;
-                    return _TagItemTile(
-                      tag: tag,
-                      isSelected: isSelected,
-                      onTap: () {
-                        ref
-                            .read(navigationProvider.notifier)
-                            .setSection(NavSection.mail);
-                        ref.read(mailProvider.notifier).selectTag(tag.id);
-                      },
-                    );
-                  }),
-
-                  const SizedBox(height: 14),
-
-                  // --- PRODUCTIVITY Section Header ---
-                  _SidebarSectionLabel(label: 'PRODUCTIVITY', palette: palette),
-                  const SizedBox(height: 2),
-
-                  _SidebarItemTile(
-                    icon: Icons.contacts_outlined,
-                    label: 'Contacts',
-                    isSelected: navState.currentSection == NavSection.contacts,
-                    onTap: () {
-                      ref
+                  ],
+                  const Divider(height: 16),
+                  Tooltip(
+                    message: 'Contacts',
+                    child: _CompactIconTile(
+                      icon: Icons.contacts_outlined,
+                      isSelected:
+                          navState.currentSection == NavSection.contacts,
+                      onTap: () => ref
                           .read(navigationProvider.notifier)
-                          .setSection(NavSection.contacts);
-                    },
+                          .setSection(NavSection.contacts),
+                    ),
                   ),
-
-                  _SidebarItemTile(
-                    icon: Icons.calendar_today_outlined,
-                    label: 'Calendar',
-                    isSelected: navState.currentSection == NavSection.calendar,
-                    onTap: () {
-                      ref
+                  Tooltip(
+                    message: 'Calendar',
+                    child: _CompactIconTile(
+                      icon: Icons.calendar_today_outlined,
+                      isSelected:
+                          navState.currentSection == NavSection.calendar,
+                      onTap: () => ref
                           .read(navigationProvider.notifier)
-                          .setSection(NavSection.calendar);
-                    },
+                          .setSection(NavSection.calendar),
+                    ),
                   ),
-
-                  _SidebarItemTile(
-                    icon: Icons.check_circle_outline_rounded,
-                    label: 'Tasks',
-                    isSelected: navState.currentSection == NavSection.tasks,
-                    onTap: () {
-                      ref
+                  Tooltip(
+                    message: 'Tasks',
+                    child: _CompactIconTile(
+                      icon: Icons.check_circle_outline_rounded,
+                      isSelected: navState.currentSection == NavSection.tasks,
+                      onTap: () => ref
                           .read(navigationProvider.notifier)
-                          .setSection(NavSection.tasks);
-                    },
+                          .setSection(NavSection.tasks),
+                    ),
                   ),
                 ],
               ),
             ),
           ),
-
-          // Keep the local-save status in the sidebar footer.
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            padding: const EdgeInsets.symmetric(vertical: 8),
             decoration: BoxDecoration(
               border: Border(
                 top: BorderSide(color: palette.border, width: 1.0),
               ),
             ),
             child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                // All changes saved locally status indicator
-                Row(
-                  children: [
-                    Icon(
-                      Icons.check_circle_rounded,
-                      size: 13,
-                      color: palette.muted,
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        'All changes saved locally',
-                        style: TextStyle(color: palette.muted, fontSize: 10.5),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                  ],
+                Tooltip(
+                  message: 'Settings',
+                  child: _CompactIconTile(
+                    icon: Icons.settings_outlined,
+                    isSelected:
+                        navState.currentSection == NavSection.settings,
+                    onTap: () => ref
+                        .read(navigationProvider.notifier)
+                        .openSettings(tab: 'general'),
+                  ),
                 ),
               ],
             ),
@@ -826,17 +1097,9 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
   void _showAddAccountDialog(BuildContext context) {
     showDialog(
       context: context,
-      barrierColor: Colors.black.withValues(alpha: 0.65),
-      builder: (ctx) => const AddAccountDialog(),
+      barrierColor: Colors.black.withValues(alpha: 0.55),
+      builder: (ctx) => const AccountSetupDialog(),
     );
-  }
-
-  bool _showTotalCount(FolderType type) {
-    return type == FolderType.allMail ||
-        type == FolderType.starred ||
-        type == FolderType.important ||
-        type == FolderType.drafts ||
-        type == FolderType.scheduled;
   }
 
   IconData _getFolderIcon(FolderType type) {
@@ -866,29 +1129,6 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
       case FolderType.custom:
         return Icons.folder_outlined;
     }
-  }
-}
-
-class _SidebarSectionLabel extends StatelessWidget {
-  final String label;
-  final CelestialThemePalette palette;
-
-  const _SidebarSectionLabel({required this.label, required this.palette});
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-      child: Text(
-        label,
-        style: TextStyle(
-          color: palette.muted,
-          fontSize: 10.5,
-          fontWeight: FontWeight.w700,
-          letterSpacing: 1.1,
-        ),
-      ),
-    );
   }
 }
 
@@ -938,18 +1178,29 @@ class _SidebarItemTileState extends State<_SidebarItemTile> {
       onExit: (_) => setState(() => _isHovered = false),
       child: GestureDetector(
         onTap: widget.onTap,
-        child: Container(
-          height: 32,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
+          height: 31,
           margin: const EdgeInsets.symmetric(vertical: 1),
-          padding: const EdgeInsets.symmetric(horizontal: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 9),
           decoration: BoxDecoration(
             color: bgColor,
             borderRadius: BorderRadius.circular(8),
           ),
           child: Row(
             children: [
-              Icon(widget.icon, size: 16, color: iconColor),
-              const SizedBox(width: 10),
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 120),
+                width: 2.5,
+                height: widget.isSelected ? 14 : 0,
+                margin: EdgeInsets.only(right: widget.isSelected ? 7 : 0),
+                decoration: BoxDecoration(
+                  color: widget.isSelected ? palette.accent : Colors.transparent,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              Icon(widget.icon, size: 15.5, color: iconColor),
+              const SizedBox(width: 9),
               Expanded(
                 child: Text(
                   widget.label,
@@ -976,7 +1227,8 @@ class _SidebarItemTileState extends State<_SidebarItemTile> {
                     fontSize: 11.5,
                     fontWeight: widget.isSelected
                         ? FontWeight.w600
-                        : FontWeight.w400,
+                        : FontWeight.w500,
+                    fontFeatures: const [FontFeature.tabularFigures()],
                   ),
                 ),
             ],
@@ -1038,159 +1290,6 @@ class _CompactIconTileState extends State<_CompactIconTile> {
   }
 }
 
-class _AccountHeaderTile extends StatefulWidget {
-  final EmailAccount account;
-  final bool isExpanded;
-  final VoidCallback onToggle;
-
-  const _AccountHeaderTile({
-    required this.account,
-    required this.isExpanded,
-    required this.onToggle,
-  });
-
-  @override
-  State<_AccountHeaderTile> createState() => _AccountHeaderTileState();
-}
-
-class _AccountHeaderTileState extends State<_AccountHeaderTile> {
-  bool _isHovered = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = CelestialThemePalette.of(context);
-
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _isHovered = true),
-      onExit: (_) => setState(() => _isHovered = false),
-      child: GestureDetector(
-        onTap: widget.onToggle,
-        child: Container(
-          height: 30,
-          padding: const EdgeInsets.symmetric(horizontal: 6),
-          decoration: BoxDecoration(
-            color: _isHovered ? palette.hover : Colors.transparent,
-            borderRadius: BorderRadius.circular(6),
-          ),
-          child: Row(
-            children: [
-              Icon(
-                widget.isExpanded
-                    ? Icons.keyboard_arrow_down_rounded
-                    : Icons.keyboard_arrow_right_rounded,
-                size: 16,
-                color: palette.muted,
-              ),
-              const SizedBox(width: 4),
-              Expanded(
-                child: Text(
-                  widget.account.displayName,
-                  style: TextStyle(
-                    color: palette.text,
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w500,
-                  ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-              if (widget.account.unreadCount > 0) ...[
-                Text(
-                  '${widget.account.unreadCount}',
-                  style: TextStyle(color: palette.muted, fontSize: 11),
-                ),
-                const SizedBox(width: 6),
-              ],
-              // Account Sync / Connection Status Dot
-              Tooltip(
-                message:
-                    widget.account.lastError ?? widget.account.syncState.label,
-                child: Container(
-                  width: 7,
-                  height: 7,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: _accountDotColor(widget.account.syncState, palette),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 4),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Color _accountDotColor(
-    SyncConnectionState state,
-    CelestialThemePalette palette,
-  ) {
-    switch (state) {
-      case SyncConnectionState.upToDate:
-        return palette.statusOnline;
-      case SyncConnectionState.connecting:
-      case SyncConnectionState.synchronizing:
-      case SyncConnectionState.partiallySynchronized:
-        return Colors.amber;
-      case SyncConnectionState.authenticationRequired:
-      case SyncConnectionState.synchronizationFailed:
-        return Colors.redAccent;
-      case SyncConnectionState.notConnected:
-      case SyncConnectionState.offline:
-      case SyncConnectionState.syncPaused:
-      case SyncConnectionState.cancelled:
-        return palette.muted;
-    }
-  }
-}
-
-class _AddAccountTile extends StatefulWidget {
-  final VoidCallback onTap;
-
-  const _AddAccountTile({required this.onTap});
-
-  @override
-  State<_AddAccountTile> createState() => _AddAccountTileState();
-}
-
-class _AddAccountTileState extends State<_AddAccountTile> {
-  bool _isHovered = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = CelestialThemePalette.of(context);
-
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _isHovered = true),
-      onExit: (_) => setState(() => _isHovered = false),
-      child: GestureDetector(
-        onTap: widget.onTap,
-        child: Container(
-          height: 30,
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-          decoration: BoxDecoration(
-            color: _isHovered ? palette.hover : Colors.transparent,
-            borderRadius: BorderRadius.circular(6),
-          ),
-          child: Row(
-            children: [
-              Icon(Icons.add_rounded, size: 15, color: palette.muted),
-              const SizedBox(width: 8),
-              Text(
-                'Add account',
-                style: TextStyle(color: palette.muted, fontSize: 12),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 class _TagItemTile extends StatefulWidget {
   final EmailTag tag;
   final bool isSelected;
@@ -1231,9 +1330,8 @@ class _TagItemTileState extends State<_TagItemTile> {
           ),
           child: Row(
             children: [
-              // Diamond tag indicator
               Transform.rotate(
-                angle: 0.785398, // 45 deg to make diamond
+                angle: 0.785398,
                 child: Container(
                   width: 8,
                   height: 8,
@@ -1247,6 +1345,8 @@ class _TagItemTileState extends State<_TagItemTile> {
               Expanded(
                 child: Text(
                   widget.tag.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     color: widget.isSelected
                         ? (palette.isDark ? Colors.white : palette.accent)

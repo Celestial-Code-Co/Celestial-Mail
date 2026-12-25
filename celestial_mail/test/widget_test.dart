@@ -11,7 +11,7 @@ import 'package:celestial_mail/core/models/email_tag.dart';
 import 'package:celestial_mail/core/models/sync_status.dart';
 import 'package:celestial_mail/core/repositories/mail_repository.dart';
 import 'package:celestial_mail/core/rust/native_mail_service.dart';
-import 'package:celestial_mail/features/accounts/add_account_dialog.dart';
+import 'package:celestial_mail/features/accounts/account_setup_dialog.dart';
 import 'package:celestial_mail/features/calendar/calendar_provider.dart';
 import 'package:celestial_mail/features/calendar/calendar_view.dart';
 import 'package:celestial_mail/features/mail/mail_provider.dart';
@@ -19,7 +19,7 @@ import 'package:celestial_mail/features/settings/settings_view.dart';
 
 import 'helpers/mock_local_notifier_channel.dart';
 
-class _InMemoryTestMailRepository implements MailRepository {
+class _InMemoryTestMailRepository extends MailRepository {
   final List<EmailAccount> accounts;
   final List<EmailMessage> messages;
 
@@ -215,6 +215,10 @@ class _InMemoryTestMailRepository implements MailRepository {
     required String bodyText,
     String? bodyHtml,
     List<EmailAttachment> attachments = const [],
+    String? replyTo,
+    DateTime? scheduledAt,
+    String? identityName,
+    String? identityEmail,
   }) async {
     final msg = EmailMessage(
       id: 'msg_sent_${messages.length + 1}',
@@ -321,10 +325,72 @@ class _InMemoryTestMailRepository implements MailRepository {
   }) async => const {'evaluated': 0, 'matched': 0, 'actions_applied': 0};
 
   @override
-  Future<String?> getOAuthClientSecret(String key) async => null;
+  Future<String?> pickLocalFile() async => null;
 
   @override
-  Future<String?> pickLocalFile() async => null;
+  Future<Map<String, dynamic>> discoverAccountConfig({
+    required String email,
+    String preferredProtocol = 'imap',
+  }) async => {
+    'found': true,
+    'source': 'provider_preset',
+    'provider_name': 'Example Mail',
+    'note': 'Discovered preset for testing.',
+    'steps': [
+      {'stage': 'preset', 'status': 'matched', 'detail': 'Matched example.test'},
+    ],
+    'recommended_incoming': {
+      'protocol': 'imap',
+      'hostname': 'imap.example.test',
+      'port': 993,
+      'security': 'ssl_tls',
+      'auth_method': 'password',
+      'username': email,
+    },
+    'recommended_outgoing': {
+      'hostname': 'smtp.example.test',
+      'port': 465,
+      'security': 'ssl_tls',
+      'auth_method': 'password',
+      'username': email,
+    },
+    'incoming_options': [
+      {
+        'protocol': 'imap',
+        'hostname': 'imap.example.test',
+        'port': 993,
+        'security': 'ssl_tls',
+        'auth_method': 'password',
+        'username': email,
+      },
+      {
+        'protocol': 'pop3',
+        'hostname': 'pop.example.test',
+        'port': 995,
+        'security': 'ssl_tls',
+        'auth_method': 'password',
+        'username': email,
+      },
+    ],
+    'outgoing_options': [
+      {
+        'hostname': 'smtp.example.test',
+        'port': 465,
+        'security': 'ssl_tls',
+        'auth_method': 'password',
+        'username': email,
+      },
+    ],
+  };
+
+  @override
+  Future<Map<String, dynamic>> validateAccountConfig(
+    Map<String, dynamic> payload,
+  ) async => {
+    'overall_ok': true,
+    'incoming_ok': true,
+    'outgoing_ok': true,
+  };
 }
 
 void main() {
@@ -349,7 +415,7 @@ void main() {
       await tester.pumpAndSettle();
 
       // Verify Add Account dialog opens automatically when 0 accounts exist
-      expect(find.text('Connect Email Account'), findsOneWidget);
+      expect(find.text('Add Email Account'), findsOneWidget);
 
       // Close dialog to inspect empty workspace
       await tester.tap(find.text('Cancel'));
@@ -438,7 +504,7 @@ void main() {
   );
 
   testWidgets(
-    'Add account dialog uses IMAP/POP without Gmail tile, keeps Auto-detect, and avoids Gmail auto-switch',
+    'Account setup wizard progresses from welcome to email, credentials, detection, and manual config',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -451,70 +517,43 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [mailRepositoryProvider.overrideWithValue(emptyRepo)],
-          child: const MaterialApp(home: Scaffold(body: AddAccountDialog())),
+          child: const MaterialApp(home: Scaffold(body: AccountSetupDialog())),
         ),
       );
-      await tester.pump();
-
-      // No separate Gmail tile or Gmail-specific UI
-      expect(find.text('Gmail'), findsNothing);
-      expect(find.text('Google / Gmail'), findsNothing);
-      expect(find.text('Google OAuth 2.0 (Browser)'), findsNothing);
-      expect(find.text('Connect Google'), findsNothing);
-      expect(find.text('GMAIL APP PASSWORD'), findsNothing);
-      expect(find.text('App Passwords'), findsNothing);
-      expect(find.text('IMAP (993)'), findsNothing);
-      expect(find.text('POP3 (995)'), findsNothing);
-
-      // Expected 5 providers with renamed IMAP & POP options
-      expect(find.text('Outlook / Microsoft 365'), findsOneWidget);
-      expect(find.text('Apple iCloud'), findsOneWidget);
-      expect(find.text('Yahoo Mail'), findsOneWidget);
-      expect(find.text('IMAP'), findsOneWidget);
-      expect(find.text('POP'), findsOneWidget);
-      expect(
-        find.text('SSL/TLS · Incoming and outgoing mail'),
-        findsNWidgets(2),
-      );
-      expect(find.text('PASSWORD / APP PASSWORD'), findsOneWidget);
-
-      // Entering a Gmail address must not auto-switch provider
-      await tester.enterText(
-        find.widgetWithText(TextField, 'name@example.com'),
-        'user@gmail.com',
-      );
-      await tester.pump();
-      expect(find.text('PASSWORD / APP PASSWORD'), findsOneWidget);
-
-      // Expand Advanced Server Settings and run Auto-detect for IMAP
-      await tester.ensureVisible(
-        find.text('Show advanced server configuration'),
-      );
-      await tester.tap(find.text('Show advanced server configuration'));
-      await tester.pump();
-      expect(find.text('Auto-detect server settings'), findsOneWidget);
-
-      await tester.ensureVisible(find.text('Auto-detect server settings'));
-      await tester.tap(find.text('Auto-detect server settings'));
       await tester.pumpAndSettle();
-      expect(find.text('imap.gmail.com'), findsOneWidget);
-      expect(find.text('993'), findsAtLeastNWidgets(1));
-      expect(find.text('smtp.gmail.com'), findsOneWidget);
-      expect(find.text('465'), findsAtLeastNWidgets(1));
 
-      // Switch to POP manually and verify Auto-detect populates pop.gmail.com:995
-      await tester.ensureVisible(find.text('POP'));
-      await tester.tap(find.text('POP'));
-      await tester.pump();
-      await tester.ensureVisible(find.text('Auto-detect server settings'));
-      await tester.tap(find.text('Auto-detect server settings'));
+      // Welcome screen
+      expect(find.text('Add Email Account'), findsOneWidget);
+      await tester.tap(find.text('Get Started'));
       await tester.pumpAndSettle();
-      expect(find.text('pop.gmail.com'), findsOneWidget);
-      expect(find.text('995'), findsAtLeastNWidgets(1));
+
+      // Email screen
+      expect(find.text('Your Email Address'), findsOneWidget);
+      await tester.enterText(find.byType(TextField).first, 'user@example.test');
+      await tester.tap(find.text('Continue'));
+      await tester.pumpAndSettle();
+
+      // Display name & password screen
+      expect(find.text('Account Details'), findsOneWidget);
+      final fields = find.byType(TextField);
+      await tester.enterText(fields.at(0), 'Test User');
+      await tester.enterText(fields.at(1), 'super-secret-password');
+      await tester.tap(find.text('Detect Settings'));
+      await tester.pumpAndSettle();
+
+      // Detected screen backed by Rust discovery contract
+      expect(find.text('Server Settings Found'), findsOneWidget);
+      expect(find.textContaining('imap.example.test'), findsOneWidget);
+      expect(find.textContaining('smtp.example.test'), findsOneWidget);
+      expect(find.text('Edit Manually'), findsOneWidget);
+
+      await tester.tap(find.text('Edit Manually'));
+      await tester.pumpAndSettle();
+      expect(find.text('Manual Configuration'), findsOneWidget);
     },
   );
 
-  testWidgets('Accounts settings do not expose Google OAuth credentials', (
+  testWidgets('Accounts settings do not expose removed Google OAuth credentials card', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(1440, 1000);
@@ -540,13 +579,10 @@ void main() {
 
     expect(find.text('GOOGLE OAUTH CREDENTIALS'), findsNothing);
     expect(find.text('Google OAuth Client ID'), findsNothing);
-    expect(find.text('Google OAuth Client Secret'), findsNothing);
-    expect(find.text('Google / Gmail'), findsNothing);
-    expect(find.text('Microsoft OAuth Client ID'), findsNothing);
-    expect(find.text('Yahoo OAuth Client ID'), findsNothing);
+    expect(find.text('Connect an account'), findsOneWidget);
   });
 
-  testWidgets('Legacy Google accounts cannot reconnect or synchronize', (
+  testWidgets('Google Workspace OAuth accounts can sync, reconnect, and display Workspace badge', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(1440, 1000);
@@ -563,11 +599,18 @@ void main() {
             _InMemoryTestMailRepository(
               accounts: const [
                 EmailAccount(
-                  id: 'legacy_google',
-                  displayName: 'Legacy Google',
-                  emailAddress: 'user@gmail.com',
+                  id: 'gws_1',
+                  displayName: 'Divya CS',
+                  emailAddress: 'cs.gandhidham@divyashipping.com',
                   providerType: ProviderType.gmail,
                   authMode: AuthMode.oauth2,
+                  incomingProtocol: 'imap',
+                  imapHost: 'imap.gmail.com',
+                  imapPort: 993,
+                  imapSsl: true,
+                  smtpHost: 'smtp.gmail.com',
+                  smtpPort: 465,
+                  smtpSsl: true,
                   hasCredentials: true,
                 ),
               ],
@@ -581,17 +624,19 @@ void main() {
     await tester.tap(find.text('Accounts'));
     await tester.pumpAndSettle();
 
-    expect(find.text('Google integration disabled'), findsOneWidget);
-    expect(find.text('Google integration paused'), findsOneWidget);
-    expect(find.text('Reconnect Account'), findsNothing);
-    expect(find.text('Update Password'), findsNothing);
+    expect(find.text('Google integration disabled'), findsNothing);
+    expect(
+      find.text('Google Workspace · IMAP · Google Workspace OAuth 2.0'),
+      findsOneWidget,
+    );
+    expect(find.text('Sync Now'), findsOneWidget);
     final syncButton = tester.widget<TextButton>(
       find.ancestor(
-        of: find.text('Google integration disabled'),
+        of: find.text('Sync Now'),
         matching: find.byType(TextButton),
       ),
     );
-    expect(syncButton.onPressed, isNull);
+    expect(syncButton.onPressed, isNotNull);
   });
 
   testWidgets('Manual Gmail App Password account can sync and update password', (
@@ -731,7 +776,10 @@ void main() {
       final tempDir = Directory.systemTemp.createTempSync(
         'celestial_cal_widget_',
       );
-      addTearDown(() {
+      addTearDown(() async {
+        try {
+          await NativeMailService.instance.closeForTesting();
+        } catch (_) {}
         if (tempDir.existsSync()) {
           tempDir.deleteSync(recursive: true);
         }

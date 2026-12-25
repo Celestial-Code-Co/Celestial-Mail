@@ -17,6 +17,26 @@ import '../../core/rules/mail_rule.dart';
 export '../../core/repositories/mail_repository.dart'
     show mailRepositoryProvider;
 
+const List<String> builtInInboxCategories = [
+  'primary',
+  'promotions',
+  'social',
+  'purchases',
+  'updates',
+  'finance',
+  'travel',
+];
+
+String formatCategoryLabel(String category) {
+  final trimmed = category.trim();
+  if (trimmed.isEmpty) return 'Primary';
+  return trimmed
+      .split(RegExp(r'[_\s-]+'))
+      .where((w) => w.isNotEmpty)
+      .map((w) => '${w[0].toUpperCase()}${w.substring(1).toLowerCase()}')
+      .join(' ');
+}
+
 enum MessageFilter { all, unread }
 
 enum MessageSort { newest, oldest, sender, subject }
@@ -44,6 +64,21 @@ class ComposeDraftPrefill {
     this.subject = '',
     this.bodyText = '',
   });
+}
+
+final Expando<List<EmailMessage>> _filteredMessagesCache =
+    Expando<List<EmailMessage>>('filteredMessages');
+
+bool _sameProgressSnapshot(SyncProgressSnapshot a, SyncProgressSnapshot b) {
+  return a.isSyncing == b.isSyncing &&
+      a.phase == b.phase &&
+      a.messagesDownloaded == b.messagesDownloaded &&
+      a.messagesDiscovered == b.messagesDiscovered &&
+      a.cancellationRequested == b.cancellationRequested &&
+      a.errorMessage == b.errorMessage &&
+      a.accountId == b.accountId &&
+      (a.currentBytesPerSec ~/ 1024) == (b.currentBytesPerSec ~/ 1024) &&
+      (a.totalBytesDownloaded ~/ 4096) == (b.totalBytesDownloaded ~/ 4096);
 }
 
 class MailState {
@@ -88,6 +123,7 @@ class MailState {
   final bool isAdvancedSearchOpen;
   final bool isReadingPaneVisible;
   final String readingPaneLayout;
+  final bool isFocusedReadingOpen;
   final int previewMaxLines;
   final String defaultReplyBehavior;
   final int undoSendSeconds;
@@ -99,6 +135,31 @@ class MailState {
   final String syncIntervalSetting;
   final bool isSyncPaused;
   final bool hasMoreMessages;
+  final String selectedCategory;
+  final List<String> customCategories;
+  final bool groupByThread;
+  final String inboxDensity;
+  final String? loadingMessageBodyId;
+  final String? messageBodyError;
+
+  List<String> get availableCategories {
+    final seen = <String>{...builtInInboxCategories};
+    final out = <String>[...builtInInboxCategories];
+    void addIfCustom(String raw) {
+      final norm = raw.trim().toLowerCase();
+      if (norm.isNotEmpty && norm != 'all' && seen.add(norm)) {
+        out.add(norm);
+      }
+    }
+
+    for (final c in customCategories) {
+      addIfCustom(c);
+    }
+    for (final m in messages) {
+      addIfCustom(m.category);
+    }
+    return out;
+  }
 
   const MailState({
     this.isInitialLoadDone = false,
@@ -142,6 +203,7 @@ class MailState {
     this.isAdvancedSearchOpen = false,
     this.isReadingPaneVisible = true,
     this.readingPaneLayout = 'Right',
+    this.isFocusedReadingOpen = false,
     this.previewMaxLines = 2,
     this.defaultReplyBehavior = 'Reply',
     this.undoSendSeconds = 10,
@@ -153,6 +215,12 @@ class MailState {
     this.syncIntervalSetting = 'Every 5 minutes',
     this.isSyncPaused = false,
     this.hasMoreMessages = false,
+    this.selectedCategory = 'all',
+    this.customCategories = const [],
+    this.groupByThread = false,
+    this.inboxDensity = 'Default',
+    this.loadingMessageBodyId,
+    this.messageBodyError,
   });
 
   MailState copyWith({
@@ -197,6 +265,7 @@ class MailState {
     bool? isAdvancedSearchOpen,
     bool? isReadingPaneVisible,
     String? readingPaneLayout,
+    bool? isFocusedReadingOpen,
     int? previewMaxLines,
     String? defaultReplyBehavior,
     int? undoSendSeconds,
@@ -208,6 +277,12 @@ class MailState {
     String? syncIntervalSetting,
     bool? isSyncPaused,
     bool? hasMoreMessages,
+    String? selectedCategory,
+    List<String>? customCategories,
+    bool? groupByThread,
+    String? inboxDensity,
+    String? Function()? loadingMessageBodyId,
+    String? Function()? messageBodyError,
   }) {
     return MailState(
       isInitialLoadDone: isInitialLoadDone ?? this.isInitialLoadDone,
@@ -266,6 +341,7 @@ class MailState {
       isAdvancedSearchOpen: isAdvancedSearchOpen ?? this.isAdvancedSearchOpen,
       isReadingPaneVisible: isReadingPaneVisible ?? this.isReadingPaneVisible,
       readingPaneLayout: readingPaneLayout ?? this.readingPaneLayout,
+      isFocusedReadingOpen: isFocusedReadingOpen ?? this.isFocusedReadingOpen,
       previewMaxLines: previewMaxLines ?? this.previewMaxLines,
       defaultReplyBehavior: defaultReplyBehavior ?? this.defaultReplyBehavior,
       undoSendSeconds: undoSendSeconds ?? this.undoSendSeconds,
@@ -277,12 +353,24 @@ class MailState {
       syncIntervalSetting: syncIntervalSetting ?? this.syncIntervalSetting,
       isSyncPaused: isSyncPaused ?? this.isSyncPaused,
       hasMoreMessages: hasMoreMessages ?? this.hasMoreMessages,
+      selectedCategory: selectedCategory ?? this.selectedCategory,
+      customCategories: customCategories ?? this.customCategories,
+      groupByThread: groupByThread ?? this.groupByThread,
+      inboxDensity: inboxDensity ?? this.inboxDensity,
+      loadingMessageBodyId: loadingMessageBodyId != null
+          ? loadingMessageBodyId()
+          : this.loadingMessageBodyId,
+      messageBodyError: messageBodyError != null
+          ? messageBodyError()
+          : this.messageBodyError,
     );
   }
 
-  /// Filtered and sorted messages for display in the middle panel
+  /// Filtered and sorted messages for display in the middle panel (cached per immutable MailState).
   List<EmailMessage> get filteredMessages {
-    return messages.where((msg) {
+    final cached = _filteredMessagesCache[this];
+    if (cached != null) return cached;
+    final computed = messages.where((msg) {
       if (isSearchResultsActive) {
         if (filter == MessageFilter.unread && msg.isRead) return false;
         return true;
@@ -331,9 +419,20 @@ class MailState {
           if (!msg.isImportant) return false;
         } else if (fid == 'uf_scheduled') {
           if (!mfid.contains('scheduled')) return false;
+        } else if (fid == 'uf_snoozed') {
+          if (!msg.isSnoozed) return false;
         } else {
           if (mfid != fid) return false;
         }
+      }
+
+      if (selectedFolderId.toLowerCase() != 'uf_snoozed' && msg.isSnoozed) {
+        return false;
+      }
+
+      if (selectedCategory != 'all' &&
+          msg.category.toLowerCase() != selectedCategory.toLowerCase()) {
+        return false;
       }
 
       if (filter == MessageFilter.unread && msg.isRead) {
@@ -355,6 +454,9 @@ class MailState {
 
       return true;
     }).toList()..sort((a, b) {
+      if (a.isPinned != b.isPinned) {
+        return a.isPinned ? -1 : 1;
+      }
       if (inboxType == 'Unread first' && a.isRead != b.isRead) {
         return a.isRead ? 1 : -1;
       }
@@ -374,6 +476,8 @@ class MailState {
           return a.subject.toLowerCase().compareTo(b.subject.toLowerCase());
       }
     });
+    _filteredMessagesCache[this] = computed;
+    return computed;
   }
 
   EmailFolder? get currentFolderObject {
@@ -414,7 +518,12 @@ class MailState {
   int get currentFolderTotalCount {
     if (isSearchResultsActive ||
         selectedTagId != null ||
-        searchQuery.trim().isNotEmpty) {
+        searchQuery.trim().isNotEmpty ||
+        selectedCategory != 'all' ||
+        filter == MessageFilter.unread) {
+      return filteredMessages.length;
+    }
+    if (selectedAccountId != null && selectedFolderId.startsWith('uf_')) {
       return filteredMessages.length;
     }
     return currentFolderObject?.totalCount ?? filteredMessages.length;
@@ -423,7 +532,12 @@ class MailState {
   int get currentFolderUnreadCount {
     if (isSearchResultsActive ||
         selectedTagId != null ||
-        searchQuery.trim().isNotEmpty) {
+        searchQuery.trim().isNotEmpty ||
+        selectedCategory != 'all' ||
+        filter == MessageFilter.unread) {
+      return filteredMessages.where((m) => !m.isRead).length;
+    }
+    if (selectedAccountId != null && selectedFolderId.startsWith('uf_')) {
       return filteredMessages.where((m) => !m.isRead).length;
     }
     return currentFolderObject?.unreadCount ??
@@ -449,11 +563,11 @@ class MailNotifier extends Notifier<MailState> {
   static List<EmailFolder> _applyCountsToUnifiedFolders(MailboxCounts counts) {
     return [
       EmailFolder(
-        id: 'uf_unread',
-        name: 'Unread',
-        type: FolderType.unread,
-        unreadCount: counts.unreadTotal,
-        totalCount: counts.unreadTotal,
+        id: 'uf_inbox',
+        name: 'Inbox',
+        type: FolderType.inbox,
+        unreadCount: counts.unifiedInboxUnread,
+        totalCount: counts.unifiedInboxTotal,
       ),
       EmailFolder(
         id: 'uf_starred',
@@ -463,11 +577,29 @@ class MailNotifier extends Notifier<MailState> {
         totalCount: counts.starredTotal,
       ),
       EmailFolder(
-        id: 'uf_important',
-        name: 'Important',
-        type: FolderType.important,
-        unreadCount: counts.importantUnread,
-        totalCount: counts.importantTotal,
+        id: 'uf_sent',
+        name: 'Sent',
+        type: FolderType.sent,
+        totalCount: counts.sentTotal,
+      ),
+      EmailFolder(
+        id: 'uf_drafts',
+        name: 'Drafts',
+        type: FolderType.drafts,
+        totalCount: counts.draftsTotal,
+      ),
+      EmailFolder(
+        id: 'uf_archive',
+        name: 'Archive',
+        type: FolderType.archive,
+        unreadCount: counts.archiveUnread,
+        totalCount: counts.archiveTotal,
+      ),
+      EmailFolder(
+        id: 'uf_trash',
+        name: 'Trash',
+        type: FolderType.trash,
+        totalCount: counts.trashTotal,
       ),
     ];
   }
@@ -565,6 +697,7 @@ class MailNotifier extends Notifier<MailState> {
 
   @override
   MailState build() {
+    final repo = ref.read(mailRepositoryProvider);
     ref.onDispose(() {
       _autoSyncTimer?.cancel();
       _autoSyncTimer = null;
@@ -574,6 +707,7 @@ class MailNotifier extends Notifier<MailState> {
       _idlePollTimer = null;
       _startupDeferredTimer?.cancel();
       _startupDeferredTimer = null;
+      unawaited(repo.flushCst());
     });
     final initialUnified = EmailFolder.defaultUnifiedFolders();
     Future.microtask(() {
@@ -714,6 +848,15 @@ class MailNotifier extends Notifier<MailState> {
       case 'sync_paused':
         state = state.copyWith(isSyncPaused: value == 'true');
         applySyncIntervalSetting(state.syncIntervalSetting);
+        break;
+      case 'custom_categories':
+        final list = value
+            .split(',')
+            .map((e) => e.trim().toLowerCase())
+            .where((e) => e.isNotEmpty && !builtInInboxCategories.contains(e))
+            .toSet()
+            .toList();
+        state = state.copyWith(customCategories: list);
         break;
     }
   }
@@ -945,7 +1088,16 @@ class MailNotifier extends Notifier<MailState> {
               .where((a) => a.id == state.selectedAccountId)
               .firstOrNull ??
           activeAcc;
-      const globalViewIds = {'uf_unread', 'uf_starred', 'uf_important'};
+      const globalViewIds = {
+        'uf_inbox',
+        'uf_unread',
+        'uf_starred',
+        'uf_important',
+        'uf_sent',
+        'uf_drafts',
+        'uf_archive',
+        'uf_trash',
+      };
       final keepGlobalView =
           state.selectedAccountId == null &&
           globalViewIds.contains(state.selectedFolderId);
@@ -960,8 +1112,11 @@ class MailNotifier extends Notifier<MailState> {
           selectedAccount.folders.firstOrNull?.id ??
           'uf_unread';
 
-      final fetchLimit = initialStartupFastPath ? 150 : 2000;
-      final allMessages = await _repo.getMessages('ALL', limit: fetchLimit);
+      final fetchLimit = initialStartupFastPath ? 150 : 1000;
+      final allMessages = await _repo.getMessagesSummary(
+        'ALL',
+        limit: fetchLimit,
+      );
       if (!ref.mounted) return;
       final (connState, statusText, latestSync) = _deriveAggregateStatus(
         realAccounts,
@@ -1045,17 +1200,53 @@ class MailNotifier extends Notifier<MailState> {
     state = state.copyWith(activeAccount: account);
   }
 
-  void selectFolder(String folderId) {
+  void selectUnifiedScope() {
     state = state.copyWith(
-      selectedFolderId: folderId,
-      selectedTagId: () => null,
       selectedAccountId: () => null,
+      selectedTagId: () => null,
+      isFocusedReadingOpen: false,
+    );
+    _ensureValidSelection();
+  }
+
+  void selectAccountScope(EmailAccount account) {
+    final inboxId =
+        account.folders
+            .where((f) => f.type == FolderType.inbox)
+            .firstOrNull
+            ?.id ??
+        'uf_inbox';
+    state = state.copyWith(
+      activeAccount: account,
+      selectedAccountId: () => account.id,
+      selectedFolderId: inboxId,
+      selectedTagId: () => null,
       searchQuery: '',
       isSearchResultsActive: false,
       isAdvancedSearchOpen: false,
       isComposeOpen: false,
       composePrefill: () => null,
       multiSelectedIds: {},
+      isFocusedReadingOpen: false,
+      loadExternalImages: false,
+    );
+    _ensureValidSelection();
+  }
+
+  void selectFolder(String folderId, {bool preserveAccount = false}) {
+    state = state.copyWith(
+      selectedFolderId: folderId,
+      selectedTagId: () => null,
+      selectedAccountId: preserveAccount
+          ? () => state.selectedAccountId
+          : () => null,
+      searchQuery: '',
+      isSearchResultsActive: false,
+      isAdvancedSearchOpen: false,
+      isComposeOpen: false,
+      composePrefill: () => null,
+      multiSelectedIds: {},
+      isFocusedReadingOpen: false,
       loadExternalImages: false,
     );
     _ensureValidSelection();
@@ -1070,6 +1261,7 @@ class MailNotifier extends Notifier<MailState> {
       isComposeOpen: false,
       composePrefill: () => null,
       multiSelectedIds: {},
+      isFocusedReadingOpen: false,
       loadExternalImages: false,
     );
     _ensureValidSelection();
@@ -1088,9 +1280,19 @@ class MailNotifier extends Notifier<MailState> {
       isComposeOpen: false,
       composePrefill: () => null,
       multiSelectedIds: {},
+      isFocusedReadingOpen: false,
       loadExternalImages: false,
     );
     _ensureValidSelection();
+  }
+
+  void openFocusedReading(EmailMessage message) {
+    selectMessage(message);
+    state = state.copyWith(isFocusedReadingOpen: true);
+  }
+
+  void closeFocusedReading() {
+    state = state.copyWith(isFocusedReadingOpen: false);
   }
 
   Future<void> loadMoreMessages() async {
@@ -1132,15 +1334,18 @@ class MailNotifier extends Notifier<MailState> {
   }
 
   void selectMessage(EmailMessage? message) {
+    final isCurrentlyFetching =
+        message != null && _fetchingBodyIds.contains(message.id);
     state = state.copyWith(
       selectedMessage: () => message,
       loadExternalImages: false,
+      loadingMessageBodyId: () => isCurrentlyFetching ? message.id : null,
+      messageBodyError: () => null,
     );
     if (message != null && !message.isRead) {
       markAsRead(message.id, true);
     }
     if (message != null &&
-        message.id.startsWith('msg_') &&
         message.bodyText.trim().isEmpty &&
         (message.bodyHtml == null || message.bodyHtml!.trim().isEmpty) &&
         !_fetchingBodyIds.contains(message.id)) {
@@ -1148,9 +1353,49 @@ class MailNotifier extends Notifier<MailState> {
     }
   }
 
+  Future<void> retryFetchMessageBody(String messageId) async {
+    if (_fetchingBodyIds.contains(messageId)) return;
+    await _hydrateMessageBody(messageId);
+  }
+
   Future<void> _hydrateMessageBody(String messageId) async {
     _fetchingBodyIds.add(messageId);
     try {
+      // First load full body from local SQLite (<0.5ms, zero network) when list used summary mode.
+      final localDetail = await _repo.getMessageDetail(messageId);
+      if (localDetail != null &&
+          (localDetail.bodyText.trim().isNotEmpty ||
+              (localDetail.bodyHtml != null &&
+                  localDetail.bodyHtml!.trim().isNotEmpty))) {
+        final updatedList = state.messages
+            .map((m) => m.id == messageId ? localDetail : m)
+            .toList();
+        final selected = state.selectedMessage?.id == messageId
+            ? localDetail
+            : state.selectedMessage;
+        state = state.copyWith(
+          messages: updatedList,
+          selectedMessage: () => selected,
+          loadingMessageBodyId: () => state.loadingMessageBodyId == messageId
+              ? null
+              : state.loadingMessageBodyId,
+          messageBodyError: () => state.selectedMessage?.id == messageId
+              ? null
+              : state.messageBodyError,
+        );
+        return;
+      }
+
+      if (!messageId.startsWith('msg_')) {
+        return;
+      }
+
+      if (state.selectedMessage?.id == messageId) {
+        state = state.copyWith(
+          loadingMessageBodyId: () => messageId,
+          messageBodyError: () => null,
+        );
+      }
       final hydrated = await _repo.fetchMessageBody(messageId);
       final updatedList = state.messages
           .map((m) => m.id == messageId ? hydrated : m)
@@ -1161,11 +1406,22 @@ class MailNotifier extends Notifier<MailState> {
       state = state.copyWith(
         messages: updatedList,
         selectedMessage: () => selected,
+        loadingMessageBodyId: () =>
+            state.loadingMessageBodyId == messageId ? null : state.loadingMessageBodyId,
+        messageBodyError: () =>
+            state.selectedMessage?.id == messageId ? null : state.messageBodyError,
       );
     } catch (e) {
       debugPrint(
         '[MailNotifier] On-demand body fetch failed for $messageId: $e',
       );
+      if (state.selectedMessage?.id == messageId) {
+        state = state.copyWith(
+          loadingMessageBodyId: () => null,
+          messageBodyError: () =>
+              e.toString().replaceFirst('Exception: ', '').trim(),
+        );
+      }
     } finally {
       _fetchingBodyIds.remove(messageId);
     }
@@ -1501,7 +1757,7 @@ class MailNotifier extends Notifier<MailState> {
     _progressPollTimer?.cancel();
     _lastIncrementalRefreshDownloaded = 0;
     _lastIncrementalRefreshAt = DateTime.now();
-    _progressPollTimer = Timer.periodic(const Duration(milliseconds: 200), (_) {
+    _progressPollTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
       if (!ref.mounted) return;
       if (!state.isSyncing) return;
       final snap = _repo.getSyncProgress();
@@ -1514,27 +1770,63 @@ class MailNotifier extends Notifier<MailState> {
           ? '${snap.phase.label} · ${snap.messagesDownloaded}/${snap.messagesDiscovered} ($speedLabel)'
           : '${snap.phase.label}…';
 
-      state = state.copyWith(
-        syncProgress: snap,
-        syncStatus: liveStatus,
-        internetSpeedProbe: snap.internetSpeedTest != null
-            ? () => snap.internetSpeedTest
-            : null,
-      );
+      if (!_sameProgressSnapshot(state.syncProgress, snap) ||
+          state.syncStatus != liveStatus) {
+        state = state.copyWith(
+          syncProgress: snap,
+          syncStatus: liveStatus,
+          internetSpeedProbe: snap.internetSpeedTest != null
+              ? () => snap.internetSpeedTest
+              : null,
+        );
+      }
 
-      // Periodically surface newly committed batches without blocking sync or UI
+      // Periodically surface newly committed batches without reloading 2,000 full bodies
       final now = DateTime.now();
       if (!_isIncrementalRefreshing &&
-          snap.messagesDownloaded >= _lastIncrementalRefreshDownloaded + 25 &&
-          now.difference(_lastIncrementalRefreshAt).inMilliseconds >= 2500) {
+          snap.messagesDownloaded >= _lastIncrementalRefreshDownloaded + 50 &&
+          now.difference(_lastIncrementalRefreshAt).inMilliseconds >= 4000) {
         _isIncrementalRefreshing = true;
         _lastIncrementalRefreshDownloaded = snap.messagesDownloaded;
         _lastIncrementalRefreshAt = now;
-        loadPersistedData().whenComplete(() {
+        _refreshIncrementalCountsAndHeaders().whenComplete(() {
           _isIncrementalRefreshing = false;
         });
       }
     });
+  }
+
+  Future<void> _refreshIncrementalCountsAndHeaders() async {
+    try {
+      final results = await Future.wait<dynamic>([
+        _repo.getMailboxCounts(),
+        _repo.getMessagesSummary('ALL', limit: 200),
+      ]);
+      if (!ref.mounted) return;
+      final counts = results[0] as MailboxCounts;
+      final latest = results[1] as List<EmailMessage>;
+      final unified = _applyCountsToUnifiedFolders(counts);
+      // Merge newest 200 summaries with any already-loaded older/hydrated messages.
+      final byId = <String, EmailMessage>{
+        for (final m in state.messages) m.id: m,
+      };
+      for (final m in latest) {
+        final existing = byId[m.id];
+        if (existing != null &&
+            (existing.bodyText.isNotEmpty || existing.bodyHtml != null)) {
+          byId[m.id] = existing;
+        } else {
+          byId[m.id] = m;
+        }
+      }
+      final merged = byId.values.toList()
+        ..sort((a, b) => b.timestamp.compareTo(a.timestamp));
+      state = state.copyWith(
+        messages: merged,
+        mailboxCounts: counts,
+        unifiedFolders: unified,
+      );
+    } catch (_) {}
   }
 
   void _stopProgressPolling() {
@@ -1543,40 +1835,53 @@ class MailNotifier extends Notifier<MailState> {
   }
 
   /// Triggers real synchronization for the selected account (or all enabled accounts),
-  /// guarding against duplicate sync jobs and reporting real progress and outcomes.
+  /// guarding against duplicate sync jobs *per account* while allowing distinct accounts
+  /// to synchronize independently without false "already in progress" errors.
   Future<void> triggerSendReceive({
     String? accountId,
     bool allAccounts = false,
   }) async {
     if (!ref.mounted) return;
-    if (state.isSyncing || _activeSyncAccountIds.isNotEmpty) {
-      return;
-    }
 
     if (state.accounts.isEmpty) {
-      state = state.copyWith(
-        isSyncing: false,
-        syncConnectionState: SyncConnectionState.notConnected,
-        syncStatus: 'Not connected · Add an account to sync',
-      );
+      if (_activeSyncAccountIds.isEmpty) {
+        state = state.copyWith(
+          isSyncing: false,
+          syncConnectionState: SyncConnectionState.notConnected,
+          syncStatus: 'Not connected · Add an account to sync',
+        );
+      }
       return;
     }
 
     final targetId = allAccounts
         ? null
         : (accountId ?? state.selectedAccountId);
-    final targets = targetId != null
+    final requestedTargets = targetId != null
         ? state.accounts.where((a) => a.id == targetId).toList()
         : state.accounts.where((a) => a.isActive).toList();
 
-    if (targets.isEmpty) {
-      state = state.copyWith(
-        isSyncing: false,
-        syncConnectionState: SyncConnectionState.syncPaused,
-        syncStatus: 'Sync paused',
-      );
+    if (requestedTargets.isEmpty) {
+      if (_activeSyncAccountIds.isEmpty) {
+        state = state.copyWith(
+          isSyncing: false,
+          syncConnectionState: SyncConnectionState.syncPaused,
+          syncStatus: 'Sync paused',
+        );
+      }
       return;
     }
+
+    // Filter out only accounts that are genuinely already syncing right now.
+    final targets = requestedTargets
+        .where((a) => !_activeSyncAccountIds.contains(a.id))
+        .toList();
+    if (targets.isEmpty) {
+      return;
+    }
+
+    final reservedIds = targets.map((a) => a.id).toList();
+    _activeSyncAccountIds.addAll(reservedIds);
 
     state = state.copyWith(
       isSyncing: true,
@@ -1605,8 +1910,6 @@ class MailNotifier extends Notifier<MailState> {
     try {
       for (int i = 0; i < targets.length; i++) {
         final acc = targets[i];
-        if (_activeSyncAccountIds.contains(acc.id)) continue;
-        _activeSyncAccountIds.add(acc.id);
 
         state = state.copyWith(
           syncConnectionState: SyncConnectionState.synchronizing,
@@ -1628,6 +1931,19 @@ class MailNotifier extends Notifier<MailState> {
           }
         } catch (e) {
           final errStr = e.toString().replaceFirst('Exception: ', '');
+          final isAlreadyRunning = errStr.toLowerCase().contains(
+            'already in progress',
+          );
+          if (isAlreadyRunning) {
+            results.add(
+              AccountSyncResult(
+                accountId: acc.id,
+                state: SyncConnectionState.synchronizing,
+                message: 'Synchronization is already running for ${acc.displayName}.',
+              ),
+            );
+            continue;
+          }
           allErrors.add('${acc.displayName}: $errStr');
           results.add(
             AccountSyncResult(
@@ -1642,7 +1958,9 @@ class MailNotifier extends Notifier<MailState> {
         }
       }
 
-      _stopProgressPolling();
+      if (_activeSyncAccountIds.isEmpty) {
+        _stopProgressPolling();
+      }
       final finalProgress = _repo.getSyncProgress();
       final previousIds = state.messages.map((m) => m.id).toSet();
 
@@ -1695,6 +2013,9 @@ class MailNotifier extends Notifier<MailState> {
       final anyAuth = results.any(
         (r) => r.state == SyncConnectionState.authenticationRequired,
       );
+      final anyStillRunning = results.any(
+        (r) => r.state == SyncConnectionState.synchronizing,
+      );
       final allOffline =
           results.isNotEmpty &&
           results.every((r) => r.state == SyncConnectionState.offline);
@@ -1735,6 +2056,9 @@ class MailNotifier extends Notifier<MailState> {
       } else if (allOffline) {
         finalState = SyncConnectionState.offline;
         finalMessage = 'Offline · Unable to reach mail server';
+      } else if (anyStillRunning && allErrors.isEmpty) {
+        finalState = SyncConnectionState.synchronizing;
+        finalMessage = results.first.message;
       } else {
         finalState = SyncConnectionState.synchronizationFailed;
         finalMessage = allErrors.isNotEmpty
@@ -1743,10 +2067,14 @@ class MailNotifier extends Notifier<MailState> {
       }
 
       state = state.copyWith(
-        isSyncing: false,
+        isSyncing: _activeSyncAccountIds.isNotEmpty,
         syncConnectionState: finalState,
         syncStatus: finalMessage,
-        currentSyncAccountName: () => null,
+        currentSyncAccountName: _activeSyncAccountIds.isEmpty
+            ? () => null
+            : state.currentSyncAccountName != null
+                ? () => state.currentSyncAccountName
+                : null,
         syncRetrievedCount: totalRetrieved,
         syncUpdatedCount: totalUpdated,
         syncErrors: allErrors,
@@ -1754,19 +2082,26 @@ class MailNotifier extends Notifier<MailState> {
         syncProgress: finalProgress,
       );
     } catch (e) {
-      _stopProgressPolling();
+      if (_activeSyncAccountIds.isEmpty) {
+        _stopProgressPolling();
+      }
       if (!ref.mounted) return;
       state = state.copyWith(
-        isSyncing: false,
+        isSyncing: _activeSyncAccountIds.isNotEmpty,
         syncConnectionState: SyncConnectionState.synchronizationFailed,
         syncStatus:
             'Synchronization failed: ${e.toString().replaceFirst('Exception: ', '')}',
         currentSyncAccountName: () => null,
-        syncErrors: [e.toString()],
+        syncErrors: [e.toString().replaceFirst('Exception: ', '')],
         syncProgress: _repo.getSyncProgress(),
       );
     } finally {
-      _stopProgressPolling();
+      for (final id in reservedIds) {
+        _activeSyncAccountIds.remove(id);
+      }
+      if (_activeSyncAccountIds.isEmpty) {
+        _stopProgressPolling();
+      }
     }
   }
 
@@ -1786,6 +2121,10 @@ class MailNotifier extends Notifier<MailState> {
     List<EmailAttachment> attachments = const [],
     bool closeComposeOnSuccess = true,
     bool honorUndoSendDelay = false,
+    String? replyTo,
+    DateTime? scheduledAt,
+    String? identityName,
+    String? identityEmail,
   }) async {
     final undoSeconds = state.undoSendSeconds;
     if (honorUndoSendDelay && undoSeconds > 0) {
@@ -1821,6 +2160,10 @@ class MailNotifier extends Notifier<MailState> {
         bodyText: bodyText,
         bodyHtml: bodyHtml,
         attachments: attachments,
+        replyTo: replyTo,
+        scheduledAt: scheduledAt,
+        identityName: identityName,
+        identityEmail: identityEmail,
       );
 
       // Reload messages and DB counts so Sent folder and counts reflect SQLite
@@ -1877,7 +2220,27 @@ class MailNotifier extends Notifier<MailState> {
   }
 
   void toggleReadingPane() {
-    state = state.copyWith(isReadingPaneVisible: !state.isReadingPaneVisible);
+    if (!state.isReadingPaneVisible || state.readingPaneLayout == 'Hidden') {
+      final restored = state.readingPaneLayout == 'Hidden'
+          ? 'Right'
+          : state.readingPaneLayout;
+      state = state.copyWith(
+        isReadingPaneVisible: true,
+        readingPaneLayout: restored,
+      );
+      _repo.setSetting('reading_pane', restored);
+    } else {
+      state = state.copyWith(isReadingPaneVisible: false);
+    }
+  }
+
+  void setReadingPaneLayout(String layout) {
+    state = state.copyWith(
+      readingPaneLayout: layout,
+      isReadingPaneVisible: layout != 'Hidden',
+      isFocusedReadingOpen: false,
+    );
+    _repo.setSetting('reading_pane', layout);
   }
 
   void openAdvancedSearch() {
@@ -1961,6 +2324,69 @@ class MailNotifier extends Notifier<MailState> {
   Future<void> setAccountAutoSync(String accountId, bool enabled) async {
     await _repo.setSetting('account_auto_sync.$accountId', enabled.toString());
     await loadPersistedData();
+  }
+
+  void setCategoryFilter(String category) {
+    state = state.copyWith(selectedCategory: category.toLowerCase());
+    _ensureValidSelection();
+  }
+
+  void toggleThreadGrouping() {
+    state = state.copyWith(groupByThread: !state.groupByThread);
+  }
+
+  void setInboxDensity(String density) {
+    state = state.copyWith(inboxDensity: density);
+  }
+
+  Future<void> toggleMessagePinned(String messageId) async {
+    final target = state.messages.where((m) => m.id == messageId).firstOrNull;
+    if (target == null) return;
+    final next = !target.isPinned;
+    await _repo.setMessagePinned(messageId, next);
+    final updated = state.messages
+        .map((m) => m.id == messageId ? m.copyWith(isPinned: next) : m)
+        .toList();
+    _updateMessages(updated);
+  }
+
+  Future<void> snoozeMessage(String messageId, DateTime? until) async {
+    await _repo.setMessageSnoozed(messageId, until);
+    final updated = state.messages
+        .map(
+          (m) => m.id == messageId ? m.copyWith(snoozedUntil: () => until) : m,
+        )
+        .toList();
+    _updateMessages(updated);
+  }
+
+  Future<void> addCustomCategory(String rawCategory) async {
+    final norm = rawCategory.trim().toLowerCase().replaceAll(',', '');
+    if (norm.isEmpty ||
+        norm == 'all' ||
+        builtInInboxCategories.contains(norm)) {
+      return;
+    }
+    if (!state.customCategories.contains(norm)) {
+      final next = [...state.customCategories, norm];
+      state = state.copyWith(customCategories: next);
+      await _repo.setSetting('custom_categories', next.join(','));
+    }
+  }
+
+  Future<void> setMessageCategory(String messageId, String category) async {
+    final norm = category.trim().toLowerCase();
+    if (norm.isEmpty) return;
+    await addCustomCategory(norm);
+    await _repo.setMessageCategory(messageId, norm);
+    final updated = state.messages
+        .map(
+          (m) => m.id == messageId
+              ? m.copyWith(category: norm, categoryOverridden: true)
+              : m,
+        )
+        .toList();
+    _updateMessages(updated);
   }
 
   void _updateMessages(List<EmailMessage> updated) {

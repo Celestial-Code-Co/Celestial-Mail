@@ -5,6 +5,8 @@ class EmailAttachment {
   final String mimeType;
   final String? localPath;
   final bool isInline;
+  final String? contentId;
+  final bool isDownloaded;
 
   const EmailAttachment({
     required this.id,
@@ -13,6 +15,8 @@ class EmailAttachment {
     required this.mimeType,
     this.localPath,
     this.isInline = false,
+    this.contentId,
+    this.isDownloaded = true,
   });
 
   String get formattedSize {
@@ -45,6 +49,14 @@ class EmailMessage {
   final List<String> tagIds;
   final List<EmailAttachment> attachments;
   final bool hasExternalImages;
+  final String category;
+  final bool categoryOverridden;
+  final bool isPinned;
+  final DateTime? snoozedUntil;
+  final String? threadId;
+  final String? listId;
+  final String spamStatus;
+  final Map<String, String> inlineCids;
 
   const EmailMessage({
     required this.id,
@@ -67,9 +79,36 @@ class EmailMessage {
     this.tagIds = const [],
     this.attachments = const [],
     this.hasExternalImages = false,
+    this.category = 'primary',
+    this.categoryOverridden = false,
+    this.isPinned = false,
+    this.snoozedUntil,
+    this.threadId,
+    this.listId,
+    this.spamStatus = 'clean',
+    this.inlineCids = const {},
   });
 
   bool get hasAttachments => attachments.isNotEmpty;
+  bool get isSnoozed =>
+      snoozedUntil != null && snoozedUntil!.isAfter(DateTime.now());
+
+  String get normalizedThreadKey {
+    if (threadId != null && threadId!.trim().isNotEmpty) {
+      return threadId!.trim();
+    }
+    var s = subject.trim().toLowerCase();
+    while (s.startsWith('re:') || s.startsWith('fwd:') || s.startsWith('fw:')) {
+      if (s.startsWith('re:')) {
+        s = s.substring(3).trim();
+      } else if (s.startsWith('fwd:')) {
+        s = s.substring(4).trim();
+      } else if (s.startsWith('fw:')) {
+        s = s.substring(3).trim();
+      }
+    }
+    return s.isEmpty ? id : s;
+  }
 
   EmailMessage copyWith({
     bool? isRead,
@@ -78,6 +117,14 @@ class EmailMessage {
     bool? isDraft,
     List<String>? tagIds,
     String? folderId,
+    String? category,
+    bool? categoryOverridden,
+    bool? isPinned,
+    DateTime? Function()? snoozedUntil,
+    String? threadId,
+    String? listId,
+    String? spamStatus,
+    Map<String, String>? inlineCids,
   }) {
     return EmailMessage(
       id: id,
@@ -100,6 +147,14 @@ class EmailMessage {
       tagIds: tagIds ?? this.tagIds,
       attachments: attachments,
       hasExternalImages: hasExternalImages,
+      category: category ?? this.category,
+      categoryOverridden: categoryOverridden ?? this.categoryOverridden,
+      isPinned: isPinned ?? this.isPinned,
+      snoozedUntil: snoozedUntil != null ? snoozedUntil() : this.snoozedUntil,
+      threadId: threadId ?? this.threadId,
+      listId: listId ?? this.listId,
+      spamStatus: spamStatus ?? this.spamStatus,
+      inlineCids: inlineCids ?? this.inlineCids,
     );
   }
 }

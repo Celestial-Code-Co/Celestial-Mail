@@ -8,18 +8,18 @@ use std::time::Instant;
 
 use async_imap::Client;
 use futures::StreamExt;
-use native_tls::TlsConnector;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpStream;
-use tokio_native_tls::{TlsConnector as TokioTlsConnector, TlsStream};
+use tokio_native_tls::TlsStream;
 
+use crate::account_engine::tls::build_tls_connector;
 use crate::protocols::parse_mime_bytes_with_dir;
 use crate::protocols::{is_loopback_test_endpoint, validate_endpoint};
 use crate::storage::db::MailDatabase;
 use crate::storage::models::{AttachmentRecord, FolderRecord, MessageRecord, SyncStateRecord};
 use crate::synchronization::telemetry::{MeteredStream, SyncPhase, SyncTelemetryTracker};
 
-const IMAP_FETCH_CHUNK_SIZE: usize = 25;
+const IMAP_DEFAULT_FETCH_CHUNK_SIZE: usize = 100;
 
 pub struct ImapSessionConfig {
     pub host: String,
@@ -79,6 +79,33 @@ pub struct ImapSyncOptions {
     pub headers_only: bool,
     pub since_date_imap: Option<String>,
     pub retry_failed: bool,
+    pub chunk_size: usize,
+    pub retry_delay_ms: u64,
+    pub exponential_backoff: bool,
+    pub skip_attachments_disk: bool,
+}
+
+impl ImapSyncOptions {
+    pub fn effective_chunk_size(&self) -> usize {
+        if self.chunk_size == 0 {
+            IMAP_DEFAULT_FETCH_CHUNK_SIZE
+        } else {
+            self.chunk_size.clamp(25, 200)
+        }
+    }
+
+    pub fn retry_delay(&self, attempt: u32) -> std::time::Duration {
+        let base = if self.retry_delay_ms == 0 {
+            500
+        } else {
+            self.retry_delay_ms.clamp(100, 60_000)
+        };
+        if !self.exponential_backoff {
+            return std::time::Duration::from_millis(base);
+        }
+        let mult = 1u64.checked_shl(attempt.min(6)).unwrap_or(64);
+        std::time::Duration::from_millis(base.saturating_mul(mult).min(60_000))
+    }
 }
 
 #[derive(Debug)]
@@ -189,8 +216,15 @@ impl CelestialImapClient {
                     .to_string(),
             );
         }
-        if config.username.trim().is_empty() {
+        let username = config.username.trim();
+        if username.is_empty() {
             return Err("IMAP username is required".to_string());
+        }
+        if username.contains('\r') || username.contains('\n') {
+            return Err("IMAP username contains invalid line-break characters".to_string());
+        }
+        if config.password.contains('\r') || config.password.contains('\n') {
+            return Err("IMAP password contains invalid line-break characters".to_string());
         }
 
         if let Some(t) = telemetry {
@@ -217,10 +251,7 @@ impl CelestialImapClient {
         }
 
         let (stream, greeting_already_read) = if config.ssl {
-            let tls = TlsConnector::builder()
-                .build()
-                .map_err(|e| format!("TLS builder error: {}", e))?;
-            let tokio_tls = TokioTlsConnector::from(tls);
+            let tokio_tls = build_tls_connector()?;
 
             let tls_stream = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
@@ -277,10 +308,7 @@ impl CelestialImapClient {
             }
 
             let raw_tcp = reader.into_inner();
-            let tls = TlsConnector::builder()
-                .build()
-                .map_err(|e| format!("TLS builder error: {}", e))?;
-            let tokio_tls = TokioTlsConnector::from(tls);
+            let tokio_tls = build_tls_connector()?;
             let tls_stream = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
                 tokio_tls.connect(&config.host, raw_tcp),
@@ -301,9 +329,12 @@ impl CelestialImapClient {
         };
 
         let mut client = Client::new(stream);
+        let mut greeting_caps_text: Option<String> = None;
         if !greeting_already_read {
             match client.read_response().await {
-                Some(Ok(_)) => {}
+                Some(Ok(resp)) => {
+                    greeting_caps_text = Some(format!("{:?}", resp));
+                }
                 Some(Err(e)) => return Err(format!("Failed to read IMAP server greeting: {}", e)),
                 None => return Err("IMAP server closed connection before greeting".to_string()),
             }
@@ -317,8 +348,23 @@ impl CelestialImapClient {
         }
 
         let session = if config.use_oauth2 {
+            if config.password.trim().is_empty() {
+                return Err(format!(
+                    "IMAP XOAUTH2 access token is empty for {}",
+                    config.username
+                ));
+            }
+            if let Some(ref caps_dbg) = greeting_caps_text {
+                let upper_caps = caps_dbg.to_ascii_uppercase();
+                if upper_caps.contains("AUTH=") && !upper_caps.contains("XOAUTH2") {
+                    return Err(format!(
+                        "IMAP unsupported authentication mechanism: {} does not advertise AUTH=XOAUTH2",
+                        config.host
+                    ));
+                }
+            }
             let auth = XOAuth2Authenticator {
-                user: config.username.clone(),
+                user: username.to_string(),
                 access_token: config.password.clone(),
                 responded: false,
             };
@@ -326,16 +372,38 @@ impl CelestialImapClient {
                 .authenticate("XOAUTH2", auth)
                 .await
                 .map_err(|(e, _)| {
-                    format!(
-                        "IMAP XOAUTH2 authentication failed for {}: {}",
-                        config.username, e
-                    )
+                    let msg = crate::security::redact_secret_and_sensitive_text(
+                        &e.to_string(),
+                        &[&config.password],
+                    );
+                    let lower = msg.to_ascii_lowercase();
+                    if lower.contains("unsupported")
+                        || lower.contains("unknown mechanism")
+                        || lower.contains("unrecognized authentication")
+                        || lower.contains("auth=xoauth2")
+                    {
+                        format!(
+                            "IMAP unsupported authentication mechanism on {}: {}",
+                            config.host, msg
+                        )
+                    } else {
+                        format!(
+                            "IMAP XOAUTH2 authentication failed for {}: {}",
+                            username, msg
+                        )
+                    }
                 })?
         } else {
             client
-                .login(&config.username, &config.password)
+                .login(username, &config.password)
                 .await
-                .map_err(|(e, _)| format!("IMAP login failed for {}: {}", config.username, e))?
+                .map_err(|(e, _)| {
+                    let safe = crate::security::redact_secret_and_sensitive_text(
+                        &e.to_string(),
+                        &[&config.password],
+                    );
+                    format!("IMAP login failed for {}: {}", username, safe)
+                })?
         };
 
         Ok(session)
@@ -790,26 +858,46 @@ impl CelestialImapClient {
             prev_backfill
         };
 
-        let search_query = if effective_last_uid == 0 {
-            if let Some(ref since) = options.since_date_imap {
-                format!("SINCE {}", since)
-            } else {
-                "ALL".to_string()
-            }
+        let chunk_cap = options.effective_chunk_size();
+        let local_folder_count = db.folder_message_count(account_id, &folder.id).unwrap_or(0);
+        // Fast-path ONLY when server UIDNEXT proves no newer UID exists, no backfill remains,
+        // AND the local store already has at least as many messages as the server reports.
+        // Never blindly trust a checkpoint alone if messages may be missing locally.
+        let uid_next_unchanged = effective_last_uid > 0
+            && !uid_validity_changed
+            && next_backfill_cursor == 0
+            && local_folder_count >= mailbox.exists
+            && mailbox
+                .uid_next
+                .is_some_and(|next| next <= effective_last_uid.saturating_add(1));
+
+        let mut new_uids: Vec<u32> = if uid_next_unchanged {
+            Vec::new()
         } else {
-            format!("UID {}:*", effective_last_uid + 1)
+            let search_query = if effective_last_uid == 0 {
+                if let Some(ref since) = options.since_date_imap {
+                    format!("SINCE {}", since)
+                } else {
+                    "ALL".to_string()
+                }
+            } else {
+                format!("UID {}:*", effective_last_uid + 1)
+            };
+
+            let uids = session
+                .uid_search(&search_query)
+                .await
+                .map_err(|e| format!("UID SEARCH failed: {}", e))?;
+
+            let mut list: Vec<u32> = uids
+                .into_iter()
+                .filter(|&u| u > effective_last_uid)
+                .collect();
+            list.sort_unstable();
+            list
         };
-
-        let uids = session
-            .uid_search(&search_query)
-            .await
-            .map_err(|e| format!("UID SEARCH failed: {}", e))?;
-
-        let mut new_uids: Vec<u32> = uids
-            .into_iter()
-            .filter(|&u| u > effective_last_uid)
-            .collect();
-        new_uids.sort_unstable();
+        // Avoid unused mut lint on some builds
+        let _ = &mut new_uids;
 
         // Also gather any unfinished older backfill UIDs
         let mut older_uids: Vec<u32> = Vec::new();
@@ -860,9 +948,9 @@ impl CelestialImapClient {
                     let remaining_budget = if max_msgs > 0 {
                         (max_msgs - total_processed_this_folder) as usize
                     } else {
-                        IMAP_FETCH_CHUNK_SIZE
+                        chunk_cap
                     };
-                    let chunk_len = IMAP_FETCH_CHUNK_SIZE.min(remaining_budget.max(1));
+                    let chunk_len = chunk_cap.min(remaining_budget.max(1));
                     let start = idx.saturating_sub(chunk_len);
                     let chunk = &new_uids[start..idx];
                     let chunk_oldest_uid = chunk[0];
@@ -915,10 +1003,9 @@ impl CelestialImapClient {
                     let remaining_budget = if max_msgs > 0 {
                         (max_msgs - total_processed_this_folder) as usize
                     } else {
-                        IMAP_FETCH_CHUNK_SIZE
+                        chunk_cap
                     };
-                    let end = (pos + IMAP_FETCH_CHUNK_SIZE.min(remaining_budget.max(1)))
-                        .min(new_uids.len());
+                    let end = (pos + chunk_cap.min(remaining_budget.max(1))).min(new_uids.len());
                     let chunk = &new_uids[pos..end];
                     pos = end;
 
@@ -973,10 +1060,9 @@ impl CelestialImapClient {
                         let remaining_budget = if max_msgs > 0 {
                             (max_msgs - total_processed_this_folder) as usize
                         } else {
-                            IMAP_FETCH_CHUNK_SIZE
+                            chunk_cap
                         };
-                        let start =
-                            idx.saturating_sub(IMAP_FETCH_CHUNK_SIZE.min(remaining_budget.max(1)));
+                        let start = idx.saturating_sub(chunk_cap.min(remaining_budget.max(1)));
                         let chunk = &older_uids[start..idx];
                         let chunk_oldest_uid = chunk[0];
 
@@ -1068,6 +1154,11 @@ impl CelestialImapClient {
             "(FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])"
         };
 
+        let effective_att_dir = if options.skip_attachments_disk {
+            None
+        } else {
+            attachments_dir
+        };
         let first_err = match session.uid_fetch(&uid_set, fetch_attr).await {
             Ok(s) => {
                 return Self::process_imap_fetch_stream(
@@ -1075,7 +1166,7 @@ impl CelestialImapClient {
                     account_id,
                     folder_id,
                     chunk,
-                    attachments_dir,
+                    effective_att_dir,
                     db,
                     telemetry,
                 )
@@ -1085,6 +1176,7 @@ impl CelestialImapClient {
         };
 
         if options.retry_failed {
+            tokio::time::sleep(options.retry_delay(0)).await;
             let s = session
                 .uid_fetch(&uid_set, fetch_attr)
                 .await
@@ -1102,7 +1194,7 @@ impl CelestialImapClient {
                 account_id,
                 folder_id,
                 chunk,
-                attachments_dir,
+                effective_att_dir,
                 db,
                 telemetry,
             )
@@ -1184,9 +1276,11 @@ impl CelestialImapClient {
 
         tokio::task::spawn_blocking(move || -> Result<(u32, u32), String> {
             let mut records = Vec::with_capacity(raw_batch.len());
+            let mut cid_pairs: Vec<(String, String)> = Vec::new();
             for item in raw_batch {
                 let msg_id = format!("msg_{}_{}_{}", acc_id, fld_id, item.uid);
                 let parsed = parse_mime_bytes_with_dir(&item.body, &msg_id, att_dir.as_deref());
+                cid_pairs.extend(parsed.cid_attachments);
                 let body_len = item.body.len() as u32;
                 drop(item.body);
 
@@ -1228,6 +1322,9 @@ impl CelestialImapClient {
             let res = db_clone
                 .save_messages_batch(&records)
                 .map_err(|e| format!("SQLite save error: {}", e))?;
+            for (att_id, cid) in cid_pairs {
+                let _ = db_clone.set_attachment_cid_and_hash(&att_id, Some(&cid), true, None);
+            }
             if res.0 > 0 {
                 let _ = crate::storage::rules::apply_rules_to_messages(&db_clone, &records, true);
             }
@@ -1494,6 +1591,9 @@ impl CelestialImapClient {
         if !parsed.attachments.is_empty() {
             db.save_attachments_batch(&parsed.attachments)
                 .map_err(|e| format!("Failed to save attachments: {}", e))?;
+            for (att_id, cid) in parsed.cid_attachments {
+                let _ = db.set_attachment_cid_and_hash(&att_id, Some(&cid), true, None);
+            }
         }
 
         Ok(record)

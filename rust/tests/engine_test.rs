@@ -34,6 +34,14 @@ fn test_full_text_index_toggle_uses_indexed_and_broad_matching() {
         smtp_ssl: true,
         is_active: true,
         created_at: 1_700_000_000_000,
+
+        incoming_username: Some("search@example.org".to_string()),
+        incoming_security: "ssl_tls".to_string(),
+        smtp_username: Some("search@example.org".to_string()),
+        smtp_security: "ssl_tls".to_string(),
+        smtp_auth_mode: "password".to_string(),
+        leave_on_server: true,
+        oauth_config_json: None,
     })
     .unwrap();
     let folder_id = db
@@ -126,6 +134,14 @@ fn test_database_account_persistence_and_restart() {
             smtp_ssl: true,
             is_active: true,
             created_at: 1700000000000,
+
+            incoming_username: Some("test.user@example.org".to_string()),
+            incoming_security: "ssl_tls".to_string(),
+            smtp_username: Some("test.user@example.org".to_string()),
+            smtp_security: "ssl_tls".to_string(),
+            smtp_auth_mode: "password".to_string(),
+            leave_on_server: true,
+            oauth_config_json: None,
         };
         db.insert_account(&account).unwrap();
     }
@@ -188,6 +204,14 @@ fn test_sync_diagnostics_persist_exact_errors_and_cascade_with_account() {
             smtp_ssl: true,
             is_active: true,
             created_at: diagnostic.started_at_ms,
+
+            incoming_username: Some(diagnostic.account_email.clone()),
+            incoming_security: "ssl_tls".to_string(),
+            smtp_username: Some(diagnostic.account_email.clone()),
+            smtp_security: "ssl_tls".to_string(),
+            smtp_auth_mode: "password".to_string(),
+            leave_on_server: true,
+            oauth_config_json: None,
         })
         .unwrap();
         db.update_account_sync_status(&AccountSyncStatusRecord {
@@ -253,6 +277,14 @@ fn test_pagination_mailbox_counts_and_sent_no_collision() {
         smtp_ssl: true,
         is_active: true,
         created_at: 1700000000000,
+
+        incoming_username: Some("counts@example.org".to_string()),
+        incoming_security: "ssl_tls".to_string(),
+        smtp_username: Some("counts@example.org".to_string()),
+        smtp_security: "ssl_tls".to_string(),
+        smtp_auth_mode: "password".to_string(),
+        leave_on_server: true,
+        oauth_config_json: None,
     })
     .unwrap();
 
@@ -580,8 +612,10 @@ async fn test_controlled_imap_pop3_smtp_end_to_end() {
         host: "127.0.0.1".to_string(),
         port: pop_port,
         ssl: false,
+        starttls: false,
         username: "receiver@example.org".to_string(),
         password: "secret".to_string(),
+        use_oauth2: false,
         leave_on_server: true,
     };
     let pop_msgs =
@@ -1276,6 +1310,14 @@ fn test_rules_and_folder_management() {
         smtp_ssl: true,
         is_active: true,
         created_at: 1000,
+
+        incoming_username: Some("user@example.com".to_string()),
+        incoming_security: "ssl_tls".to_string(),
+        smtp_username: Some("user@example.com".to_string()),
+        smtp_security: "ssl_tls".to_string(),
+        smtp_auth_mode: "password".to_string(),
+        leave_on_server: true,
+        oauth_config_json: None,
     })
     .unwrap();
 
@@ -1337,13 +1379,18 @@ fn test_rules_and_folder_management() {
                 field: "sender_domain".to_string(),
                 operator: "equals".to_string(),
                 value: "acme.com".to_string(),
+                case_sensitive: false,
+                negate: false,
             },
             RuleCondition {
                 field: "has_attachment".to_string(),
                 operator: "equals".to_string(),
                 value: "true".to_string(),
+                case_sensitive: false,
+                negate: false,
             },
         ],
+        condition_groups: Vec::new(),
         actions: vec![
             RuleAction {
                 action_type: "star".to_string(),
@@ -1550,4 +1597,1190 @@ fn test_contacts_schema_migration_and_sync_fields() {
     assert_eq!(db.get_contacts().unwrap().len(), 1);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cst_storage_migration_deduplication_and_tamper_verification() {
+    use celestial_mail_engine::attachments::attachment_manager::AttachmentManager;
+    use celestial_mail_engine::storage::cst_format::{migrate_sqlite_to_cst, validate_cst_file};
+
+    let dir = std::env::temp_dir().join(format!("cst_mig_{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(dir.join("Data")).unwrap();
+    let db_path = dir.join("Data").join("celestial_mail.db");
+    let db = MailDatabase::new(&db_path).unwrap();
+
+    db.insert_account(&AccountRecord {
+        id: "acc_cst".to_string(),
+        email: "cst@example.test".to_string(),
+        display_name: "CST User".to_string(),
+        provider_type: "generic_imap".to_string(),
+        incoming_protocol: "imap".to_string(),
+        auth_mode: "password".to_string(),
+        imap_host: "imap.example.test".to_string(),
+        imap_port: 993,
+        imap_ssl: true,
+        smtp_host: "smtp.example.test".to_string(),
+        smtp_port: 465,
+        smtp_ssl: true,
+        is_active: true,
+        created_at: 1000,
+
+        incoming_username: Some("cst@example.test".to_string()),
+        incoming_security: "ssl_tls".to_string(),
+        smtp_username: Some("cst@example.test".to_string()),
+        smtp_security: "ssl_tls".to_string(),
+        smtp_auth_mode: "password".to_string(),
+        leave_on_server: true,
+        oauth_config_json: None,
+    })
+    .unwrap();
+    let inbox = db
+        .ensure_account_folder("acc_cst", "inbox", "Inbox", "INBOX")
+        .unwrap();
+
+    let payload_bytes = b"identical-invoice-pdf-bytes".to_vec();
+    let p1 =
+        AttachmentManager::save_attachment(&dir, "m1", "a1", "inv1.pdf", &payload_bytes).unwrap();
+    let p2 =
+        AttachmentManager::save_attachment(&dir, "m2", "a2", "inv2.pdf", &payload_bytes).unwrap();
+
+    let mk_msg = |id: &str, uid: u32, att_id: &str, path: String| MessageRecord {
+        id: id.to_string(),
+        account_id: "acc_cst".to_string(),
+        folder_id: inbox.clone(),
+        server_uid: uid,
+        server_uidl: None,
+        sender_name: "Billing".to_string(),
+        sender_address: "billing@vendor.test".to_string(),
+        to_recipients: vec!["cst@example.test".to_string()],
+        cc_recipients: vec![],
+        bcc_recipients: vec![],
+        subject: "Invoice #9921".to_string(),
+        snippet: "Order #9921".to_string(),
+        body_text: "Order #9921 total $49.00".to_string(),
+        body_html: None,
+        timestamp: 1000,
+        is_read: false,
+        is_starred: false,
+        is_important: false,
+        is_draft: false,
+        has_attachments: true,
+        size_bytes: 512,
+        attachments: vec![AttachmentRecord {
+            id: att_id.to_string(),
+            message_id: id.to_string(),
+            filename: "inv.pdf".to_string(),
+            content_type: "application/pdf".to_string(),
+            size_bytes: payload_bytes.len() as u64,
+            local_path: Some(path),
+            is_downloaded: true,
+        }],
+        tag_ids: vec![],
+    };
+
+    db.save_messages_batch(&[mk_msg("m1", 1, "a1", p1), mk_msg("m2", 2, "a2", p2)])
+        .unwrap();
+
+    // Simulate an interrupted/partial migration staging artifact left on disk
+    let cst_path = dir.join("Data").join("celestial_mail.cst");
+    let stale_tmp = dir.join("Data").join(".celestial_mail.cst.tmp-stale123");
+    std::fs::write(&stale_tmp, b"partial-corrupt-staging").unwrap();
+
+    let key = [7u8; 32];
+    let report = migrate_sqlite_to_cst(&db, &cst_path, &key, "test_key").unwrap();
+    assert!(report.verified);
+    assert!(report.source_preserved);
+    assert!(report.rollback_available);
+    assert!(
+        !stale_tmp.exists(),
+        "stale partial staging file should be cleaned"
+    );
+    assert_eq!(report.messages_migrated, 2);
+    assert_eq!(report.unique_blobs_written, 1);
+    assert_eq!(report.deduplicated_bytes_saved, payload_bytes.len() as u64);
+
+    // Repeated migration must succeed cleanly without losing data
+    let report2 = migrate_sqlite_to_cst(&db, &cst_path, &key, "test_key").unwrap();
+    assert!(report2.verified);
+    assert_eq!(report2.messages_migrated, 2);
+
+    let val = validate_cst_file(&cst_path, &key).unwrap();
+    assert!(val.valid);
+    assert!(db_path.is_file());
+
+    // Repeated / partial restore into existing DB (including UID collision with a different message id)
+    // must preserve existing data and never fail with UNIQUE constraint failed.
+    let restored =
+        celestial_mail_engine::storage::cst_format::restore_cst_to_db(&db, &cst_path, &key)
+            .unwrap();
+    assert_eq!(restored.message_count, 2);
+    assert_eq!(db.message_count().unwrap(), 2);
+
+    // Restore into a second DB that already holds UID 1 under a different id
+    let dir2 = std::env::temp_dir().join(format!("cst_restore_{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(dir2.join("Data")).unwrap();
+    let db2 = MailDatabase::new(dir2.join("Data").join("celestial_mail.db")).unwrap();
+    db2.insert_account(&AccountRecord {
+        id: "acc_cst".to_string(),
+        email: "cst@example.test".to_string(),
+        display_name: "CST User".to_string(),
+        provider_type: "generic_imap".to_string(),
+        incoming_protocol: "imap".to_string(),
+        auth_mode: "password".to_string(),
+        imap_host: "imap.example.test".to_string(),
+        imap_port: 993,
+        imap_ssl: true,
+        smtp_host: "smtp.example.test".to_string(),
+        smtp_port: 465,
+        smtp_ssl: true,
+        is_active: true,
+        created_at: 1000,
+
+        incoming_username: Some("cst@example.test".to_string()),
+        incoming_security: "ssl_tls".to_string(),
+        smtp_username: Some("cst@example.test".to_string()),
+        smtp_security: "ssl_tls".to_string(),
+        smtp_auth_mode: "password".to_string(),
+        leave_on_server: true,
+        oauth_config_json: None,
+    })
+    .unwrap();
+    let inbox2 = db2
+        .ensure_account_folder("acc_cst", "inbox", "Inbox", "INBOX")
+        .unwrap();
+    assert_eq!(inbox2, inbox);
+    db2.save_messages_batch(&[MessageRecord {
+        id: "existing_uid1_different_id".to_string(),
+        account_id: "acc_cst".to_string(),
+        folder_id: inbox2,
+        server_uid: 1,
+        server_uidl: None,
+        sender_name: "Existing".to_string(),
+        sender_address: "existing@vendor.test".to_string(),
+        to_recipients: vec![],
+        cc_recipients: vec![],
+        bcc_recipients: vec![],
+        subject: "Existing UID 1".to_string(),
+        snippet: "Keep me".to_string(),
+        body_text: "Keep me".to_string(),
+        body_html: None,
+        timestamp: 999,
+        is_read: true,
+        is_starred: false,
+        is_important: false,
+        is_draft: false,
+        has_attachments: false,
+        size_bytes: 10,
+        attachments: vec![],
+        tag_ids: vec![],
+    }])
+    .unwrap();
+    celestial_mail_engine::storage::cst_format::restore_cst_to_db(&db2, &cst_path, &key).unwrap();
+    assert_eq!(db2.message_count().unwrap(), 2);
+    assert!(db2.message_exists("existing_uid1_different_id").unwrap());
+    assert!(db2.message_exists("m2").unwrap());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn security_analysis_and_purchase_workflow_pipeline() {
+    use celestial_mail_engine::security::{analyze_email_security, redact_sensitive_text};
+    use celestial_mail_engine::storage::workflows::{builtin_workflow_templates, execute_workflow};
+
+    let redacted = redact_sensitive_text("Authorization: Bearer secret_tok_99\nOk: 1");
+    assert!(redacted.contains("[REDACTED]"));
+    assert!(!redacted.contains("secret_tok_99"));
+
+    let sec = analyze_email_security(
+        "support@phish.test",
+        "admin@bank.com",
+        "Verify your account immediately",
+        "Click now",
+        Some("<img width=\"1\" height=\"1\" src=\"https://track.test/p.gif\"><a href=\"http://192.168.1.50/login\">Verify</a>"),
+        &[("statement.pdf.exe".to_string(), "application/octet-stream".to_string())],
+    );
+    assert_eq!(sec.risk_level, "high");
+    assert_eq!(sec.tracking_pixels_detected, 1);
+    assert!(!sec.suspicious_links.is_empty());
+    assert!(!sec.suspicious_attachments.is_empty());
+
+    let dir = std::env::temp_dir().join(format!("wf_test_{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(dir.join("Data")).unwrap();
+    let db = MailDatabase::new(dir.join("Data").join("celestial_mail.db")).unwrap();
+    db.insert_account(&AccountRecord {
+        id: "acc_wf".to_string(),
+        email: "buyer@example.test".to_string(),
+        display_name: "Buyer".to_string(),
+        provider_type: "generic_imap".to_string(),
+        incoming_protocol: "imap".to_string(),
+        auth_mode: "password".to_string(),
+        imap_host: "imap.example.test".to_string(),
+        imap_port: 993,
+        imap_ssl: true,
+        smtp_host: "smtp.example.test".to_string(),
+        smtp_port: 465,
+        smtp_ssl: true,
+        is_active: true,
+        created_at: 1000,
+
+        incoming_username: Some("buyer@example.test".to_string()),
+        incoming_security: "ssl_tls".to_string(),
+        smtp_username: Some("buyer@example.test".to_string()),
+        smtp_security: "ssl_tls".to_string(),
+        smtp_auth_mode: "password".to_string(),
+        leave_on_server: true,
+        oauth_config_json: None,
+    })
+    .unwrap();
+    let inbox = db
+        .ensure_account_folder("acc_wf", "inbox", "Inbox", "INBOX")
+        .unwrap();
+    let msg = MessageRecord {
+        id: "msg_purchase_1".to_string(),
+        account_id: "acc_wf".to_string(),
+        folder_id: inbox,
+        server_uid: 10,
+        server_uidl: None,
+        sender_name: "Store".to_string(),
+        sender_address: "orders@store.test".to_string(),
+        to_recipients: vec!["buyer@example.test".to_string()],
+        cc_recipients: vec![],
+        bcc_recipients: vec![],
+        subject: "Your Order #AB-4412 Invoice".to_string(),
+        snippet: "Order #AB-4412 total $129.99".to_string(),
+        body_text: "Thank you for your order #AB-4412. Total paid: $129.99".to_string(),
+        body_html: None,
+        timestamp: 2000,
+        is_read: false,
+        is_starred: false,
+        is_important: false,
+        is_draft: false,
+        has_attachments: false,
+        size_bytes: 128,
+        attachments: vec![],
+        tag_ids: vec![],
+    };
+    db.save_messages_batch(std::slice::from_ref(&msg)).unwrap();
+
+    let purchase_tpl = builtin_workflow_templates()
+        .into_iter()
+        .find(|w| w.id == "tpl_purchase_invoice")
+        .unwrap();
+    let exec = execute_workflow(&db, &purchase_tpl, &msg, &dir.join("WorkflowExports")).unwrap();
+    assert_eq!(exec.status, "completed");
+    assert!(dir
+        .join("WorkflowExports")
+        .join("PurchaseRecords")
+        .join("msg_purchase_1.json")
+        .is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_rules_engine_complete_conditions_actions_priority_and_validation() {
+    use celestial_mail_engine::storage::rules::{
+        apply_rules_to_messages, detect_rule_conflicts, evaluate_rule_with_context,
+        test_rule_preview, validate_rule, MailRuleRecord, RuleAction, RuleCondition,
+        RuleConditionGroup, RuleEvalContext,
+    };
+
+    let temp_dir = temp_dir().join(format!("celestial_rules_full_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let db = MailDatabase::new(temp_dir.join("rules_full.db")).unwrap();
+
+    // Account 1: configured SMTP (allows forwarding)
+    db.insert_account(&AccountRecord {
+        id: "acc_work".to_string(),
+        email: "alex@company.com".to_string(),
+        display_name: "Alex Work".to_string(),
+        provider_type: "generic_imap".to_string(),
+        incoming_protocol: "imap".to_string(),
+        auth_mode: "password".to_string(),
+        imap_host: "imap.company.com".to_string(),
+        imap_port: 993,
+        imap_ssl: true,
+        smtp_host: "smtp.company.com".to_string(),
+        smtp_port: 465,
+        smtp_ssl: true,
+        is_active: true,
+        created_at: 1_000,
+
+        incoming_username: Some("alex@company.com".to_string()),
+        incoming_security: "ssl_tls".to_string(),
+        smtp_username: Some("alex@company.com".to_string()),
+        smtp_security: "ssl_tls".to_string(),
+        smtp_auth_mode: "password".to_string(),
+        leave_on_server: true,
+        oauth_config_json: None,
+    })
+    .unwrap();
+
+    // Account 2: missing SMTP (POP3-only / local archive, must refuse forward_to safely)
+    db.insert_account(&AccountRecord {
+        id: "acc_nosmtp".to_string(),
+        email: "local@offline.test".to_string(),
+        display_name: "Offline Box".to_string(),
+        provider_type: "local_archive".to_string(),
+        incoming_protocol: "pop3".to_string(),
+        auth_mode: "password".to_string(),
+        imap_host: String::new(),
+        imap_port: 0,
+        imap_ssl: false,
+        smtp_host: String::new(),
+        smtp_port: 0,
+        smtp_ssl: false,
+        is_active: true,
+        created_at: 1_000,
+
+        incoming_username: Some("local@offline.test".to_string()),
+        incoming_security: "starttls".to_string(),
+        smtp_username: Some("local@offline.test".to_string()),
+        smtp_security: "starttls".to_string(),
+        smtp_auth_mode: "password".to_string(),
+        leave_on_server: true,
+        oauth_config_json: None,
+    })
+    .unwrap();
+
+    let inbox_work = db
+        .ensure_account_folder("acc_work", "inbox", "Inbox", "INBOX")
+        .unwrap();
+    let archive_work = db
+        .ensure_account_folder("acc_work", "archive", "Archive", "Archive")
+        .unwrap();
+    let _trash_work = db
+        .ensure_account_folder("acc_work", "trash", "Trash", "Trash")
+        .unwrap();
+    let receipts_folder = FolderRecord {
+        id: "fld_work_receipts".to_string(),
+        account_id: "acc_work".to_string(),
+        name: "Receipts".to_string(),
+        server_path: "Receipts".to_string(),
+        folder_type: "custom".to_string(),
+        total_count: 0,
+        unread_count: 0,
+        parent_id: None,
+        is_favorite: false,
+        is_local_only: true,
+        sort_order: 10,
+    };
+    db.insert_folder(&receipts_folder).unwrap();
+
+    let inbox_nosmtp = db
+        .ensure_account_folder("acc_nosmtp", "inbox", "Inbox", "INBOX")
+        .unwrap();
+
+    db.save_tag(&TagRecord {
+        id: "tag_vip".to_string(),
+        name: "VIP".to_string(),
+        color: "#FF9F0A".to_string(),
+        is_system: false,
+    })
+    .unwrap();
+    db.save_tag(&TagRecord {
+        id: "tag_temp".to_string(),
+        name: "Temp".to_string(),
+        color: "#0A84FF".to_string(),
+        is_system: false,
+    })
+    .unwrap();
+
+    // 1. Validation tests
+    let empty_name_rule = MailRuleRecord {
+        id: "r_bad_name".to_string(),
+        name: "   ".to_string(),
+        enabled: true,
+        priority: 0,
+        match_mode: "all".to_string(),
+        conditions: vec![RuleCondition {
+            field: "sender_address".to_string(),
+            operator: "contains".to_string(),
+            value: "a@b.com".to_string(),
+            case_sensitive: false,
+            negate: false,
+        }],
+        condition_groups: Vec::new(),
+        actions: vec![RuleAction {
+            action_type: "star".to_string(),
+            value: String::new(),
+        }],
+        stop_processing: false,
+        created_at: 1000,
+        updated_at: 1000,
+    };
+    assert!(validate_rule(&empty_name_rule).is_err());
+
+    let bad_forward = MailRuleRecord {
+        name: "Bad Forward".to_string(),
+        actions: vec![RuleAction {
+            action_type: "forward_to".to_string(),
+            value: "not-an-email".to_string(),
+        }],
+        ..empty_name_rule.clone()
+    };
+    assert!(validate_rule(&bad_forward).is_err());
+
+    let bad_size = MailRuleRecord {
+        name: "Bad Size".to_string(),
+        conditions: vec![RuleCondition {
+            field: "message_size".to_string(),
+            operator: "gt".to_string(),
+            value: "abc".to_string(),
+            case_sensitive: false,
+            negate: false,
+        }],
+        ..empty_name_rule.clone()
+    };
+    assert!(validate_rule(&bad_size).is_err());
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let old_ms = now_ms - 15 * 86_400 * 1000;
+
+    let msg_rich = MessageRecord {
+        id: "m_rich".to_string(),
+        account_id: "acc_work".to_string(),
+        folder_id: inbox_work.clone(),
+        server_uid: 101,
+        server_uidl: None,
+        sender_name: "Billing Bot".to_string(),
+        sender_address: "billing@vendor.io".to_string(),
+        to_recipients: vec!["alex@company.com".to_string()],
+        cc_recipients: vec!["finance-cc@company.com".to_string()],
+        bcc_recipients: vec!["audit-bcc@company.com".to_string()],
+        subject: "Invoice #9921 Urgent Renewal".to_string(),
+        snippet: "Renewal PDF attached".to_string(),
+        body_text: "Exact Match Phrase Inside. Please click unsubscribe if unwanted.".to_string(),
+        body_html: Some("<p>Exact Match Phrase Inside</p>".to_string()),
+        timestamp: now_ms - 3_600_000,
+        is_read: false,
+        is_starred: false,
+        is_important: true,
+        is_draft: false,
+        has_attachments: true,
+        size_bytes: 256 * 1024,
+        attachments: vec![AttachmentRecord {
+            id: "att_inv_pdf".to_string(),
+            message_id: "m_rich".to_string(),
+            filename: "invoice_9921.pdf".to_string(),
+            content_type: "application/pdf".to_string(),
+            size_bytes: 120_000,
+            local_path: None,
+            is_downloaded: false,
+        }],
+        tag_ids: vec!["tag_temp".to_string()],
+    };
+    let msg_old_nosmtp = MessageRecord {
+        id: "m_nosmtp".to_string(),
+        account_id: "acc_nosmtp".to_string(),
+        folder_id: inbox_nosmtp.clone(),
+        server_uid: 102,
+        server_uidl: None,
+        sender_name: "Promo".to_string(),
+        sender_address: "deals@shop.test".to_string(),
+        to_recipients: vec!["local@offline.test".to_string()],
+        cc_recipients: vec![],
+        bcc_recipients: vec![],
+        subject: "50% Off Flash Sale".to_string(),
+        snippet: "Flash sale".to_string(),
+        body_text: "Big discounts today".to_string(),
+        body_html: None,
+        timestamp: old_ms,
+        is_read: true,
+        is_starred: true,
+        is_important: false,
+        is_draft: false,
+        has_attachments: false,
+        size_bytes: 2 * 1024,
+        attachments: vec![],
+        tag_ids: vec![],
+    };
+    let msg_manual_override = MessageRecord {
+        id: "m_override".to_string(),
+        account_id: "acc_work".to_string(),
+        folder_id: inbox_work.clone(),
+        server_uid: 103,
+        server_uidl: None,
+        sender_name: "Vendor".to_string(),
+        sender_address: "billing@vendor.io".to_string(),
+        to_recipients: vec!["alex@company.com".to_string()],
+        cc_recipients: vec![],
+        bcc_recipients: vec![],
+        subject: "Another vendor statement".to_string(),
+        snippet: "Statement".to_string(),
+        body_text: "Statement details".to_string(),
+        body_html: None,
+        timestamp: now_ms - 1_000,
+        is_read: false,
+        is_starred: false,
+        is_important: false,
+        is_draft: false,
+        has_attachments: false,
+        size_bytes: 4096,
+        attachments: vec![],
+        tag_ids: vec![],
+    };
+    db.save_messages_batch(&[
+        msg_rich.clone(),
+        msg_old_nosmtp.clone(),
+        msg_manual_override.clone(),
+    ])
+    .unwrap();
+    db.set_message_category_with_override("m_rich", "updates", false)
+        .unwrap();
+    db.set_message_headers_meta(
+        "m_rich",
+        Some("t1"),
+        None,
+        None,
+        Some("<billing.lists.vendor.io>"),
+        "clean",
+        Some("X-Priority: 1\r\nList-Unsubscribe: <mailto:unsub@vendor.io>"),
+    )
+    .unwrap();
+    // Simulate manual user category override on m_override
+    db.set_message_category_with_override("m_override", "vip_manual", true)
+        .unwrap();
+
+    // 2. Test every condition field directly with context + meta
+    let meta_rich = db.get_message_extended_meta("m_rich").unwrap();
+    let ctx_rich = RuleEvalContext {
+        folder_name: Some("Inbox".to_string()),
+        folder_type: Some("inbox".to_string()),
+        account_email: Some("alex@company.com".to_string()),
+        account_display_name: Some("Alex Work".to_string()),
+    };
+    let field_checks = vec![
+        ("sender_address", "equals", "billing@vendor.io", true),
+        ("sender_domain", "ends_with", "vendor.io", true),
+        ("recipient_address", "contains", "alex@company.com", true),
+        ("cc_address", "contains", "finance-cc@", true),
+        ("bcc_address", "contains", "audit-bcc@", true),
+        ("subject_contains", "regex", r"Invoice #\d+", true),
+        ("subject_not_contains", "not_contains", "spam", true),
+        ("body_contains", "contains", "unsubscribe", true),
+        ("exact_text", "contains", "exact match phrase inside", true),
+        ("has_attachment", "equals", "true", true),
+        ("attachment_filename", "starts_with", "invoice_", true),
+        ("attachment_type", "contains", "pdf", true),
+        ("message_size", "gt", "100", true),
+        ("received_date", "newer_than_days", "3", true),
+        ("received_date", "older_than_days", "5", false),
+        ("receiving_account", "equals", "alex@company.com", true),
+        ("folder", "equals", "Inbox", true),
+        ("category", "equals", "updates", true),
+        ("existing_label", "equals", "tag_temp", true),
+        ("importance", "equals", "high", true),
+        ("spam_status", "equals", "clean", true),
+        ("mailing_list", "equals", "true", true),
+        ("header_contains", "contains", "X-Priority: 1", true),
+    ];
+    for (field, operator, value, expected) in field_checks {
+        let single_rule = MailRuleRecord {
+            id: format!("chk_{field}"),
+            name: format!("Check {field}"),
+            enabled: true,
+            priority: 0,
+            match_mode: "all".to_string(),
+            conditions: vec![RuleCondition {
+                field: field.to_string(),
+                operator: operator.to_string(),
+                value: value.to_string(),
+                case_sensitive: false,
+                negate: false,
+            }],
+            condition_groups: Vec::new(),
+            actions: vec![],
+            stop_processing: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        assert_eq!(
+            evaluate_rule_with_context(
+                &single_rule,
+                &msg_rich,
+                meta_rich.as_ref(),
+                Some(&ctx_rich)
+            ),
+            expected,
+            "Condition mismatch for field={field} operator={operator} value={value}"
+        );
+    }
+
+    // Condition groups test: (top-level AND) + OR group + NOT group
+    let grouped_rule = MailRuleRecord {
+        id: "r_grouped".to_string(),
+        name: "Grouped Priority #1".to_string(),
+        enabled: true,
+        priority: 0,
+        match_mode: "all".to_string(),
+        conditions: vec![RuleCondition {
+            field: "sender_domain".to_string(),
+            operator: "equals".to_string(),
+            value: "vendor.io".to_string(),
+            case_sensitive: false,
+            negate: false,
+        }],
+        condition_groups: vec![
+            RuleConditionGroup {
+                match_mode: "any".to_string(),
+                conditions: vec![
+                    RuleCondition {
+                        field: "subject_contains".to_string(),
+                        operator: "contains".to_string(),
+                        value: "nonexistent".to_string(),
+                        case_sensitive: false,
+                        negate: false,
+                    },
+                    RuleCondition {
+                        field: "attachment_type".to_string(),
+                        operator: "equals".to_string(),
+                        value: "pdf".to_string(),
+                        case_sensitive: false,
+                        negate: false,
+                    },
+                ],
+            },
+            RuleConditionGroup {
+                match_mode: "none".to_string(),
+                conditions: vec![RuleCondition {
+                    field: "spam_status".to_string(),
+                    operator: "equals".to_string(),
+                    value: "spam".to_string(),
+                    case_sensitive: false,
+                    negate: false,
+                }],
+            },
+        ],
+        actions: vec![
+            RuleAction {
+                action_type: "apply_tag".to_string(),
+                value: "VIP".to_string(), // resolves by name!
+            },
+            RuleAction {
+                action_type: "remove_tag".to_string(),
+                value: "Temp".to_string(),
+            },
+            RuleAction {
+                action_type: "set_category".to_string(),
+                value: "finance_audit".to_string(), // custom category!
+            },
+            RuleAction {
+                action_type: "copy_to_folder".to_string(),
+                value: archive_work.clone(),
+            },
+            RuleAction {
+                action_type: "move_to_folder".to_string(),
+                value: receipts_folder.id.clone(),
+            },
+            RuleAction {
+                action_type: "mark_read".to_string(),
+                value: String::new(),
+            },
+            RuleAction {
+                action_type: "star".to_string(),
+                value: String::new(),
+            },
+            RuleAction {
+                action_type: "forward_to".to_string(),
+                value: "bookkeeping@partner.test".to_string(),
+            },
+        ],
+        stop_processing: true,
+        created_at: 1000,
+        updated_at: 1000,
+    };
+    validate_rule(&grouped_rule).unwrap();
+
+    // Lower priority rule that would mark_unread + delete if stop_processing did NOT halt on m_rich,
+    // AND acts on m_override (setting category must respect category_overridden=true)
+    let second_rule = MailRuleRecord {
+        id: "r_second".to_string(),
+        name: "Vendor Fallback #2".to_string(),
+        enabled: true,
+        priority: 1,
+        match_mode: "all".to_string(),
+        conditions: vec![RuleCondition {
+            field: "sender_domain".to_string(),
+            operator: "equals".to_string(),
+            value: "vendor.io".to_string(),
+            case_sensitive: false,
+            negate: false,
+        }],
+        condition_groups: Vec::new(),
+        actions: vec![
+            RuleAction {
+                action_type: "mark_unread".to_string(),
+                value: String::new(),
+            },
+            RuleAction {
+                action_type: "set_category".to_string(),
+                value: "updates".to_string(),
+            },
+            RuleAction {
+                action_type: "mark_important".to_string(),
+                value: String::new(),
+            },
+        ],
+        stop_processing: false,
+        created_at: 1001,
+        updated_at: 1001,
+    };
+
+    // Unsafe forward test on account without SMTP + auto_reply safeguard on m_nosmtp
+    let nosmtp_forward_rule = MailRuleRecord {
+        id: "r_nosmtp".to_string(),
+        name: "NoSMTP Forward + Star + AutoReply".to_string(),
+        enabled: true,
+        priority: 2,
+        match_mode: "all".to_string(),
+        conditions: vec![RuleCondition {
+            field: "received_date".to_string(),
+            operator: "older_than_days".to_string(),
+            value: "7".to_string(),
+            case_sensitive: false,
+            negate: false,
+        }],
+        condition_groups: Vec::new(),
+        actions: vec![
+            RuleAction {
+                action_type: "unstar".to_string(),
+                value: String::new(),
+            },
+            RuleAction {
+                action_type: "forward_to".to_string(),
+                value: "someone@external.test".to_string(),
+            },
+            RuleAction {
+                action_type: "auto_reply".to_string(),
+                value: "Received your note".to_string(),
+            },
+        ],
+        stop_processing: false,
+        created_at: 1002,
+        updated_at: 1002,
+    };
+
+    db.save_mail_rule(&second_rule).unwrap();
+    db.save_mail_rule(&grouped_rule).unwrap();
+    db.save_mail_rule(&nosmtp_forward_rule).unwrap();
+
+    // Preview before applying
+    let preview = test_rule_preview(
+        &db,
+        &grouped_rule,
+        &[msg_rich.clone(), msg_old_nosmtp.clone()],
+    );
+    assert_eq!(preview.matched_count, 1);
+    assert_eq!(preview.matches[0].message_id, "m_rich");
+
+    // Conflict detection: second_rule uses same destination or lower priority behind stop_processing? Let's test explicit conflict pair too.
+    let conflicts = detect_rule_conflicts(&[
+        grouped_rule.clone(),
+        MailRuleRecord {
+            id: "r_conflict".to_string(),
+            name: "Conflicting Dest".to_string(),
+            actions: vec![RuleAction {
+                action_type: "archive".to_string(),
+                value: String::new(),
+            }],
+            ..second_rule.clone()
+        },
+    ]);
+    assert!(!conflicts.is_empty());
+
+    // Apply all rules in priority order
+    let apply1 = apply_rules_to_messages(
+        &db,
+        &[
+            msg_rich.clone(),
+            msg_old_nosmtp.clone(),
+            msg_manual_override.clone(),
+        ],
+        false,
+    )
+    .unwrap();
+    assert_eq!(apply1.matched, 3);
+    // m_nosmtp had no SMTP configured, so forward_to recorded a clear safety note without enqueueing
+    assert!(apply1
+        .notes
+        .iter()
+        .any(|n| n.contains("outgoing SMTP is not configured or disabled")));
+
+    // Verify m_rich results + stop_processing prevented second_rule's mark_unread
+    let rich_after = db.get_message_by_id("m_rich").unwrap().unwrap();
+    assert_eq!(rich_after.folder_id, receipts_folder.id);
+    assert!(rich_after.is_read);
+    assert!(rich_after.is_starred);
+    assert!(rich_after.tag_ids.contains(&"tag_vip".to_string()));
+    assert!(!rich_after.tag_ids.contains(&"tag_temp".to_string()));
+    let rich_meta_after = db.get_message_extended_meta("m_rich").unwrap().unwrap();
+    assert_eq!(rich_meta_after.category, "finance_audit");
+    assert!(!rich_meta_after.category_overridden);
+
+    // Outbox contains ONLY m_rich's forward (1 message); m_nosmtp's forward failed safely and
+    // auto_reply had no SMTP either -> refused without enqueueing fake outbox rows.
+    let pending_outbox = db.get_pending_outbox().unwrap();
+    assert_eq!(pending_outbox.len(), 1);
+    assert_eq!(
+        pending_outbox[0].to_recipients,
+        vec!["bookkeeping@partner.test"]
+    );
+    assert!(pending_outbox[0].subject.starts_with("Fwd:"));
+
+    // m_override kept its manual category override despite second_rule's set_category
+    let override_meta = db.get_message_extended_meta("m_override").unwrap().unwrap();
+    assert_eq!(override_meta.category, "vip_manual");
+    assert!(override_meta.category_overridden);
+    let override_after = db.get_message_by_id("m_override").unwrap().unwrap();
+    assert!(override_after.is_important);
+
+    // Re-running rules manually (skip_already_applied=false) must NOT duplicate copy_to_folder or forward_to
+    let msg_count_before = db.message_count().unwrap();
+    let rich_refreshed = db.get_message_by_id("m_rich").unwrap().unwrap();
+    let _apply2 = apply_rules_to_messages(&db, &[rich_refreshed], false).unwrap();
+    assert_eq!(db.message_count().unwrap(), msg_count_before);
+    assert_eq!(db.get_pending_outbox().unwrap().len(), 1);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn test_rules_persist_across_restart_and_run_on_incoming_sync() {
+    use celestial_mail_engine::storage::rules::{MailRuleRecord, RuleAction, RuleCondition};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    tokio::spawn(async move {
+        let raw_msg = concat!(
+            "From: Alerts <alerts@bank.example>\r\n",
+            "To: user@example.org\r\n",
+            "Subject: Wire Transfer Alert\r\n",
+            "Date: Tue, 17 Dec 2026 09:00:00 +0000\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "Your wire transfer was processed.\r\n"
+        );
+        let Ok((socket, _)) = listener.accept().await else {
+            return;
+        };
+        let (r, mut w) = tokio::io::split(socket);
+        let mut lines = BufReader::new(r).lines();
+        let _ = w
+            .write_all(b"* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] Mock IMAP\r\n")
+            .await;
+        while let Ok(Some(line)) = lines.next_line().await {
+            let mut parts = line.splitn(3, ' ');
+            let tag = parts.next().unwrap_or("");
+            let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+            match cmd.as_str() {
+                "CAPABILITY" => {
+                    let _ = w.write_all(b"* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n").await;
+                    let _ = w.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                }
+                "LOGIN" => {
+                    let _ = w
+                        .write_all(format!("{tag} OK Logged in\r\n").as_bytes())
+                        .await;
+                }
+                "EXAMINE" | "SELECT" => {
+                    let _ = w
+                        .write_all(b"* 1 EXISTS\r\n* OK [UIDVALIDITY 77]\r\n* OK [UIDNEXT 2]\r\n")
+                        .await;
+                    let _ = w
+                        .write_all(format!("{tag} OK [READ-ONLY] Selected\r\n").as_bytes())
+                        .await;
+                }
+                "UID" => {
+                    let rest = parts.next().unwrap_or("").to_ascii_uppercase();
+                    if rest.starts_with("SEARCH") {
+                        let _ = w.write_all(b"* SEARCH 1\r\n").await;
+                    } else if rest.starts_with("FETCH") {
+                        let hdr = format!(
+                            "* 1 FETCH (UID 1 FLAGS () RFC822.SIZE {} BODY[] {{{}}}\r\n",
+                            raw_msg.len(),
+                            raw_msg.len()
+                        );
+                        let _ = w.write_all(hdr.as_bytes()).await;
+                        let _ = w.write_all(raw_msg.as_bytes()).await;
+                        let _ = w.write_all(b")\r\n").await;
+                    }
+                    let _ = w.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                }
+                "LOGOUT" => {
+                    let _ = w.write_all(b"* BYE\r\n").await;
+                    let _ = w.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                    break;
+                }
+                _ => {
+                    let _ = w.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                }
+            }
+        }
+    });
+
+    let dir = temp_dir().join(format!("celestial_rules_sync_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("rules_sync.db");
+    let inbox_id: String;
+
+    // Session 1: Create account, tag, folder, and persistent rule, then close DB
+    {
+        let db = MailDatabase::new(&db_path).unwrap();
+        db.insert_account(&AccountRecord {
+            id: "acc_sync_rule".to_string(),
+            email: "user@example.org".to_string(),
+            display_name: "Sync User".to_string(),
+            provider_type: "generic_imap".to_string(),
+            incoming_protocol: "imap".to_string(),
+            auth_mode: "password".to_string(),
+            imap_host: "127.0.0.1".to_string(),
+            imap_port: port,
+            imap_ssl: false,
+            smtp_host: "smtp.example.org".to_string(),
+            smtp_port: 465,
+            smtp_ssl: true,
+            is_active: true,
+            created_at: 1_000,
+
+            incoming_username: Some("user@example.org".to_string()),
+            incoming_security: "starttls".to_string(),
+            smtp_username: Some("user@example.org".to_string()),
+            smtp_security: "ssl_tls".to_string(),
+            smtp_auth_mode: "password".to_string(),
+            leave_on_server: true,
+            oauth_config_json: None,
+        })
+        .unwrap();
+        inbox_id = db
+            .ensure_account_folder("acc_sync_rule", "inbox", "Inbox", "INBOX")
+            .unwrap();
+        db.save_tag(&TagRecord {
+            id: "tag_bank".to_string(),
+            name: "Banking".to_string(),
+            color: "#30D158".to_string(),
+            is_system: false,
+        })
+        .unwrap();
+        db.save_mail_rule(&MailRuleRecord {
+            id: "rule_sync_auto".to_string(),
+            name: "Auto Tag Bank Wire".to_string(),
+            enabled: true,
+            priority: 0,
+            match_mode: "all".to_string(),
+            conditions: vec![RuleCondition {
+                field: "sender_domain".to_string(),
+                operator: "equals".to_string(),
+                value: "bank.example".to_string(),
+                case_sensitive: false,
+                negate: false,
+            }],
+            condition_groups: Vec::new(),
+            actions: vec![
+                RuleAction {
+                    action_type: "apply_tag".to_string(),
+                    value: "tag_bank".to_string(),
+                },
+                RuleAction {
+                    action_type: "star".to_string(),
+                    value: String::new(),
+                },
+                RuleAction {
+                    action_type: "set_category".to_string(),
+                    value: "finance".to_string(),
+                },
+            ],
+            stop_processing: false,
+            created_at: 1_000,
+            updated_at: 1_000,
+        })
+        .unwrap();
+    }
+
+    // Session 2: Simulate app restart -> reopen DB & verify rule + condition_groups persisted
+    let db = Arc::new(MailDatabase::new(&db_path).unwrap());
+    let persisted_rules = db.get_mail_rules().unwrap();
+    assert_eq!(persisted_rules.len(), 1);
+    assert_eq!(persisted_rules[0].id, "rule_sync_auto");
+
+    let cfg = ImapSessionConfig {
+        host: "127.0.0.1".to_string(),
+        port,
+        ssl: false,
+        username: "user@example.org".to_string(),
+        password: "secret".to_string(),
+        use_oauth2: false,
+    };
+    let mut session = CelestialImapClient::connect_with_telemetry(&cfg, None)
+        .await
+        .unwrap();
+    let inbox_folder = FolderRecord {
+        id: inbox_id.clone(),
+        account_id: "acc_sync_rule".to_string(),
+        name: "Inbox".to_string(),
+        server_path: "INBOX".to_string(),
+        folder_type: "inbox".to_string(),
+        total_count: 0,
+        unread_count: 0,
+        parent_id: None,
+        is_favorite: false,
+        is_local_only: false,
+        sort_order: 0,
+    };
+    let summary = CelestialImapClient::sync_folder_streaming_on_session(
+        &mut session,
+        "acc_sync_rule",
+        &inbox_folder,
+        None,
+        Some(&dir),
+        &db,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary.messages_downloaded, 1);
+
+    // Unified folder scope must resolve uf_inbox cleanly
+    let unified_msgs = db
+        .get_messages_for_rules_scope("folder", Some("uf_inbox"), None, &[])
+        .unwrap();
+    assert_eq!(unified_msgs.len(), 1);
+    let synced_msg = &unified_msgs[0];
+    assert!(
+        synced_msg.is_starred,
+        "Incoming sync should execute enabled rule actions automatically"
+    );
+    assert!(synced_msg.tag_ids.contains(&"tag_bank".to_string()));
+    let meta = db
+        .get_message_extended_meta(&synced_msg.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta.category, "finance");
+
+    let logs = db.get_rule_execution_logs(20).unwrap();
+    assert!(logs
+        .iter()
+        .any(|l| l.rule_id == "rule_sync_auto" && l.matched));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_pop3_xoauth2_never_downgrades_and_revocation_works() {
+    let expected_sasl = "user=cs.gandhidham@divyashipping.com\x01auth=Bearer gws-tok-1\x01\x01";
+    let expected_b64 = base64_encode(expected_sasl.as_bytes());
+
+    // 1. Controlled POP3 server supporting CAPA SASL XOAUTH2
+    let pop_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pop_port = pop_listener.local_addr().unwrap().port();
+    let pop_b64 = expected_b64.clone();
+    tokio::spawn(async move {
+        if let Ok((socket, _)) = pop_listener.accept().await {
+            let (r, mut w) = socket.into_split();
+            let mut reader = BufReader::new(r);
+            let _ = w.write_all(b"+OK Controlled POP3 XOAUTH2 Ready\r\n").await;
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                let upper = trimmed.to_uppercase();
+                if upper == "CAPA" {
+                    let _ = w
+                        .write_all(b"+OK Capability list follows\r\nUSER\r\nSASL XOAUTH2\r\n.\r\n")
+                        .await;
+                } else if trimmed == format!("AUTH XOAUTH2 {}", pop_b64) {
+                    let _ = w.write_all(b"+OK Authenticated\r\n").await;
+                } else if upper.starts_with("AUTH XOAUTH2") {
+                    let _ = w.write_all(b"-ERR Invalid XOAUTH2 token\r\n").await;
+                } else if upper.starts_with("USER ") {
+                    panic!("POP3 XOAUTH2 must NEVER downgrade silently to USER/PASS!");
+                } else if upper == "QUIT" {
+                    let _ = w.write_all(b"+OK Bye\r\n").await;
+                    break;
+                }
+                line.clear();
+            }
+        }
+    });
+
+    let pop_cfg = Pop3SessionConfig {
+        host: "127.0.0.1".to_string(),
+        port: pop_port,
+        ssl: false,
+        starttls: false,
+        username: "cs.gandhidham@divyashipping.com".to_string(),
+        password: "gws-tok-1".to_string(),
+        use_oauth2: true,
+        leave_on_server: true,
+    };
+    CelestialPop3Client::test_connection(&pop_cfg)
+        .await
+        .expect("POP3 XOAUTH2 authentication should succeed");
+
+    // 2. Controlled POP3 server WITHOUT XOAUTH2 must fail with unsupported auth and never issue USER
+    let pop_plain_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pop_plain_port = pop_plain_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((socket, _)) = pop_plain_listener.accept().await {
+            let (r, mut w) = socket.into_split();
+            let mut reader = BufReader::new(r);
+            let _ = w.write_all(b"+OK Plain POP3 Only\r\n").await;
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let upper = line.trim().to_uppercase();
+                if upper == "CAPA" {
+                    let _ = w
+                        .write_all(b"+OK Capability list follows\r\nUSER\r\nSASL PLAIN\r\n.\r\n")
+                        .await;
+                } else if upper.starts_with("USER ") {
+                    panic!("Must not downgrade OAuth2 to USER/PASS!");
+                }
+                line.clear();
+            }
+        }
+    });
+
+    let unsupported_cfg = Pop3SessionConfig {
+        host: "127.0.0.1".to_string(),
+        port: pop_plain_port,
+        ssl: false,
+        starttls: false,
+        username: "cs.gandhidham@divyashipping.com".to_string(),
+        password: "gws-tok-1".to_string(),
+        use_oauth2: true,
+        leave_on_server: true,
+    };
+    let err = CelestialPop3Client::test_connection(&unsupported_cfg)
+        .await
+        .expect_err("Server lacking XOAUTH2 must be rejected cleanly");
+    assert!(err.contains("unsupported authentication mechanism"));
+
+    // 3. OAuth token revocation endpoint test
+    let revoke_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let revoke_port = revoke_listener.local_addr().unwrap().port();
+    let revoked_payload = Arc::new(Mutex::new(String::new()));
+    let revoked_payload_clone = revoked_payload.clone();
+    tokio::spawn(async move {
+        if let Ok((mut socket, _)) = revoke_listener.accept().await {
+            use tokio::io::AsyncReadExt;
+            let mut buf = [0u8; 2048];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            *revoked_payload_clone.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await;
+        }
+    });
+    OAuthTokenManager::revoke_token(
+        &format!("http://127.0.0.1:{}/revoke", revoke_port),
+        "rev-tok-999",
+    )
+    .await
+    .unwrap();
+    assert!(revoked_payload
+        .lock()
+        .unwrap()
+        .contains("token=rev-tok-999"));
 }

@@ -10,3 +10,21 @@
 
 # Generated analysis report
 /celestial_mail/analyze_report.txt
+
+# Generated repository export
+/repomix-output.xml
+
+# Flutter generated Windows files
+/celestial_mail/windows/flutter/ephemeral/
+
+# Private local mail storage
+*.cst
+
+# Local environment and secret files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx

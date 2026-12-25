@@ -18,6 +18,7 @@ class ImportWizardDialog extends ConsumerStatefulWidget {
 
 class _ImportWizardDialogState extends ConsumerState<ImportWizardDialog> {
   final List<MailClientImporter> _importers = UniversalImportKind.values
+      .where((k) => k != UniversalImportKind.emClient)
       .map(UniversalMailImporter.new)
       .toList();
   late MailClientImporter _selectedImporter = _importers.first;

@@ -46,13 +46,12 @@ class EmailFolder {
 
   static List<EmailFolder> defaultUnifiedFolders() {
     return const [
-      EmailFolder(id: 'uf_unread', name: 'Unread', type: FolderType.unread),
+      EmailFolder(id: 'uf_inbox', name: 'Inbox', type: FolderType.inbox),
       EmailFolder(id: 'uf_starred', name: 'Starred', type: FolderType.starred),
-      EmailFolder(
-        id: 'uf_important',
-        name: 'Important',
-        type: FolderType.important,
-      ),
+      EmailFolder(id: 'uf_sent', name: 'Sent', type: FolderType.sent),
+      EmailFolder(id: 'uf_drafts', name: 'Drafts', type: FolderType.drafts),
+      EmailFolder(id: 'uf_archive', name: 'Archive', type: FolderType.archive),
+      EmailFolder(id: 'uf_trash', name: 'Trash', type: FolderType.trash),
     ];
   }
 
