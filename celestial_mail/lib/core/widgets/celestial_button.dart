@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../theme/celestial_colors.dart';
 
 enum CelestialButtonStyle {
@@ -51,11 +51,11 @@ class _CelestialButtonState extends State<CelestialButton> {
     switch (widget.style) {
       case CelestialButtonStyle.primary:
         if (!isEnabled) {
-          backgroundColor = palette.line.withOpacity(0.3);
+          backgroundColor = palette.line.withValues(alpha: 0.3);
           foregroundColor = palette.muted;
         } else if (_isPressed) {
           backgroundColor = palette.isDark
-              ? CelestialColors.darkAccent.withOpacity(0.7)
+              ? CelestialColors.darkAccent.withValues(alpha: 0.7)
               : CelestialColors.lightAccentHover;
           foregroundColor = palette.actionText;
         } else if (_isHovered) {
@@ -70,7 +70,7 @@ class _CelestialButtonState extends State<CelestialButton> {
         break;
 
       case CelestialButtonStyle.danger:
-        backgroundColor = _isHovered ? palette.danger.withOpacity(0.9) : palette.danger;
+        backgroundColor = _isHovered ? palette.danger.withValues(alpha: 0.9) : palette.danger;
         foregroundColor = Colors.white;
         break;
 
@@ -79,15 +79,15 @@ class _CelestialButtonState extends State<CelestialButton> {
         if (widget.isSelected) {
           backgroundColor = palette.selectedNav;
           foregroundColor = palette.text;
-          border = Border.all(color: palette.accent.withOpacity(0.5));
+          border = Border.all(color: palette.accent.withValues(alpha: 0.5));
         } else if (_isHovered) {
           backgroundColor = palette.hover;
           foregroundColor = palette.text;
           border = Border.all(color: palette.border);
         } else {
-          backgroundColor = palette.glassTint.withOpacity(0.5);
+          backgroundColor = palette.glassTint.withValues(alpha: 0.5);
           foregroundColor = palette.text;
-          border = Border.all(color: palette.border.withOpacity(0.5));
+          border = Border.all(color: palette.border.withValues(alpha: 0.5));
         }
         break;
 

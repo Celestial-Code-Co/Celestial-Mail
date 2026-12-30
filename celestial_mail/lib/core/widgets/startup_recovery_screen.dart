@@ -1,14 +1,13 @@
 import 'dart:ffi';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../recovery/native_engine_inspector.dart';
 import '../recovery/storage_inspector.dart';
 import '../rust/native_mail_service.dart';
-import '../theme/celestial_colors.dart';
 
 enum StartupFailureCategory {
   nativeEngineLoading,

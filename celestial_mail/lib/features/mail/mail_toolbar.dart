@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/theme/celestial_colors.dart';
@@ -48,7 +48,7 @@ class MailToolbar extends ConsumerWidget {
             child: Container(
               width: 1,
               height: 24,
-              color: palette.line.withOpacity(0.4),
+              color: palette.line.withValues(alpha: 0.4),
             ),
           ),
 
@@ -163,8 +163,8 @@ class MailToolbar extends ConsumerWidget {
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(8),
-                color: palette.glassTint.withOpacity(0.5),
-                border: Border.all(color: palette.border.withOpacity(0.5)),
+                color: palette.glassTint.withValues(alpha: 0.5),
+                border: Border.all(color: palette.border.withValues(alpha: 0.5)),
               ),
               child: Row(
                 children: [
@@ -253,8 +253,8 @@ class MailToolbar extends ConsumerWidget {
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(8),
-                color: palette.glassTint.withOpacity(0.5),
-                border: Border.all(color: palette.border.withOpacity(0.5)),
+                color: palette.glassTint.withValues(alpha: 0.5),
+                border: Border.all(color: palette.border.withValues(alpha: 0.5)),
               ),
               child: Row(
                 children: [

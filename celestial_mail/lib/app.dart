@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:window_manager/window_manager.dart';
@@ -10,7 +10,9 @@ import 'package:window_manager/window_manager.dart';
 import 'core/notifications/notification_service.dart';
 import 'core/shortcuts/shortcut_registry.dart';
 import 'core/theme/celestial_colors.dart';
+import 'core/theme/celestial_motion.dart';
 import 'core/theme/theme_provider.dart';
+import 'core/updates/update_service.dart';
 import 'core/widgets/wallpaper_scrim.dart';
 import 'core/widgets/custom_title_bar.dart';
 import 'core/widgets/startup_screen.dart';
@@ -28,9 +30,6 @@ import 'features/mail/mail_provider.dart';
 import 'features/mail/rules_dialog.dart';
 import 'features/mail/sync_monitor_panel.dart';
 import 'features/accounts/account_setup_dialog.dart';
-import 'features/calendar/calendar_view.dart';
-import 'features/contacts/contacts_view.dart';
-import 'features/tasks/tasks_view.dart';
 import 'features/settings/settings_view.dart';
 
 class CelestialMailApp extends ConsumerWidget {
@@ -45,6 +44,8 @@ class CelestialMailApp extends ConsumerWidget {
       title: 'CELESTIAL Mail',
       debugShowCheckedModeBanner: false,
       themeMode: themeSettings.themeMode,
+      themeAnimationDuration: CelestialMotion.theme,
+      themeAnimationCurve: CelestialMotion.enter,
       theme: ThemeData(
         useMaterial3: true,
         brightness: Brightness.light,
@@ -56,12 +57,36 @@ class CelestialMailApp extends ConsumerWidget {
         ).copyWith(surface: CelestialColors.lightContent),
         cardColor: CelestialColors.lightContent,
         dividerColor: CelestialColors.lightBorder,
+        dividerTheme: const DividerThemeData(
+          color: CelestialColors.lightBorder,
+          thickness: 1,
+        ),
         dialogTheme: DialogThemeData(
           backgroundColor: CelestialColors.lightContent,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(14),
             side: const BorderSide(color: CelestialColors.lightBorder),
           ),
+        ),
+        popupMenuTheme: PopupMenuThemeData(
+          color: CelestialColors.lightContent,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: const BorderSide(color: CelestialColors.lightBorder),
+          ),
+        ),
+        tooltipTheme: TooltipThemeData(
+          decoration: BoxDecoration(
+            color: const Color(0xFF1F2937),
+            borderRadius: BorderRadius.circular(6),
+          ),
+          textStyle: const TextStyle(color: Colors.white, fontSize: 11.5),
+        ),
+        snackBarTheme: SnackBarThemeData(
+          behavior: SnackBarBehavior.floating,
+          backgroundColor: const Color(0xFF18191D),
+          contentTextStyle: const TextStyle(color: Colors.white, fontSize: 12.5),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
         ),
         inputDecorationTheme: InputDecorationTheme(
           filled: true,
@@ -92,41 +117,104 @@ class CelestialMailApp extends ConsumerWidget {
         useMaterial3: true,
         brightness: Brightness.dark,
         scaffoldBackgroundColor: themeSettings.isAmoledBlack
-            ? const Color(0xFF000000)
+            ? CelestialThemePalette.amoled.page
             : Colors.transparent,
         fontFamily: 'Segoe UI',
-        colorScheme:
-            ColorScheme.fromSeed(
-              seedColor: CelestialColors.darkAccent,
-              brightness: Brightness.dark,
-            ).copyWith(
-              surface: themeSettings.isAmoledBlack
-                  ? const Color(0xFF080808)
-                  : CelestialColors.darkSurface,
-            ),
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: CelestialColors.darkAccent,
+          brightness: Brightness.dark,
+        ).copyWith(
+          surface: themeSettings.isAmoledBlack
+              ? CelestialThemePalette.amoled.soft
+              : CelestialColors.darkSurface,
+        ),
         cardColor: themeSettings.isAmoledBlack
-            ? const Color(0xFF080808)
+            ? CelestialThemePalette.amoled.soft
             : CelestialColors.darkSurface,
+        dividerColor: themeSettings.isAmoledBlack
+            ? CelestialThemePalette.amoled.border
+            : CelestialColors.darkBorder,
+        dividerTheme: DividerThemeData(
+          color: themeSettings.isAmoledBlack
+              ? CelestialThemePalette.amoled.border
+              : CelestialColors.darkBorder,
+          thickness: 1,
+        ),
         dialogTheme: DialogThemeData(
           backgroundColor: themeSettings.isAmoledBlack
-              ? const Color(0xFF0A0A0C)
+              ? const Color(0xFF0A0A0D)
               : CelestialColors.darkContent,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(16),
+            side: BorderSide(
+              color: themeSettings.isAmoledBlack
+                  ? const Color(0xFF24242C)
+                  : CelestialColors.darkBorder,
+            ),
+          ),
+        ),
+        popupMenuTheme: PopupMenuThemeData(
+          color: themeSettings.isAmoledBlack
+              ? const Color(0xFF0A0A0D)
+              : CelestialColors.darkContent,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(
+              color: themeSettings.isAmoledBlack
+                  ? const Color(0xFF24242C)
+                  : CelestialColors.darkBorder,
+            ),
+          ),
+        ),
+        tooltipTheme: TooltipThemeData(
+          decoration: BoxDecoration(
+            color: themeSettings.isAmoledBlack
+                ? const Color(0xFF141418)
+                : const Color(0xFF2A2D36),
+            borderRadius: BorderRadius.circular(6),
+            border: Border.all(
+              color: themeSettings.isAmoledBlack
+                  ? const Color(0xFF282830)
+                  : Colors.transparent,
+            ),
+          ),
+          textStyle: const TextStyle(color: Colors.white, fontSize: 11.5),
+        ),
+        snackBarTheme: SnackBarThemeData(
+          behavior: SnackBarBehavior.floating,
+          backgroundColor: themeSettings.isAmoledBlack
+              ? const Color(0xFF121216)
+              : const Color(0xFF23252E),
+          contentTextStyle: const TextStyle(color: Colors.white, fontSize: 12.5),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+            side: BorderSide(
+              color: themeSettings.isAmoledBlack
+                  ? const Color(0xFF26262E)
+                  : CelestialColors.darkBorder,
+            ),
           ),
         ),
         inputDecorationTheme: InputDecorationTheme(
           filled: true,
           fillColor: themeSettings.isAmoledBlack
-              ? const Color(0xFF0E0E11)
+              ? CelestialThemePalette.amoled.search
               : CelestialColors.darkSearch,
           border: OutlineInputBorder(
             borderRadius: BorderRadius.circular(10),
-            borderSide: const BorderSide(color: CelestialColors.darkBorder),
+            borderSide: BorderSide(
+              color: themeSettings.isAmoledBlack
+                  ? CelestialThemePalette.amoled.searchBorder
+                  : CelestialColors.darkBorder,
+            ),
           ),
           enabledBorder: OutlineInputBorder(
             borderRadius: BorderRadius.circular(10),
-            borderSide: const BorderSide(color: CelestialColors.darkBorder),
+            borderSide: BorderSide(
+              color: themeSettings.isAmoledBlack
+                  ? CelestialThemePalette.amoled.searchBorder
+                  : CelestialColors.darkBorder,
+            ),
           ),
           focusedBorder: OutlineInputBorder(
             borderRadius: BorderRadius.circular(10),
@@ -205,8 +293,8 @@ class _CelestialMainScaffoldState extends ConsumerState<CelestialMainScaffold> {
   Future<void> _createNewLocalProfile() async {
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: const Color(0xFF080808),
+      builder: (dialogCtx) => AlertDialog(
+        backgroundColor: CelestialThemePalette.of(dialogCtx).content,
         title: const Text('Create a new local profile?'),
         content: const Text(
           'A separate, empty storage directory and database will be created. Your current mail profile and credentials will not be deleted or overwritten.',
@@ -256,7 +344,7 @@ class _CelestialMainScaffoldState extends ConsumerState<CelestialMainScaffold> {
           ? await registry.readAsLines()
           : <String>[];
       final paths = <String>{
-        if (currentPath != null) currentPath,
+        ?currentPath,
         ...existing,
         profileDirectory.absolute.path,
       };
@@ -388,39 +476,34 @@ class _CelestialMainScaffoldState extends ConsumerState<CelestialMainScaffold> {
     }
 
     Widget contentBody;
+    Object contentKey;
     switch (navState.currentSection) {
       case NavSection.mail:
         if (mailState.isComposeOpen) {
           contentBody = const ComposeView();
+          contentKey = 'mail-compose';
         } else if (mailState.isAdvancedSearchOpen) {
           contentBody = const AdvancedSearchView();
+          contentKey = 'mail-search';
         } else {
           contentBody = const _MailPanelsLayout();
+          contentKey = 'mail-main';
         }
-        break;
-
-      case NavSection.calendar:
-        contentBody = const CalendarView();
-        break;
-
-      case NavSection.contacts:
-        contentBody = const ContactsView();
-        break;
-
-      case NavSection.tasks:
-        contentBody = const TasksView();
         break;
 
       case NavSection.rules:
         contentBody = const RulesWorkspaceView();
+        contentKey = 'rules';
         break;
 
       case NavSection.executionHistory:
         contentBody = const ExecutionHistoryView();
+        contentKey = 'history';
         break;
 
       case NavSection.settings:
         contentBody = const SettingsView();
+        contentKey = 'settings';
         break;
     }
 
@@ -535,16 +618,18 @@ class _CelestialMainScaffoldState extends ConsumerState<CelestialMainScaffold> {
             onInvoke: (_) {
               if (isEditingText()) return null;
               final msg = ref.read(mailProvider).selectedMessage;
-              if (msg != null)
+              if (msg != null) {
                 ref.read(mailProvider.notifier).deleteMessage(msg.id);
+              }
               return null;
             },
           ),
           ArchiveMessageIntent: CallbackAction<ArchiveMessageIntent>(
             onInvoke: (_) {
               final msg = ref.read(mailProvider).selectedMessage;
-              if (msg != null)
+              if (msg != null) {
                 ref.read(mailProvider.notifier).archiveMessage(msg.id);
+              }
               return null;
             },
           ),
@@ -579,16 +664,18 @@ class _CelestialMainScaffoldState extends ConsumerState<CelestialMainScaffold> {
           ToggleReadIntent: CallbackAction<ToggleReadIntent>(
             onInvoke: (_) {
               final msg = ref.read(mailProvider).selectedMessage;
-              if (msg != null)
+              if (msg != null) {
                 ref.read(mailProvider.notifier).markAsRead(msg.id, !msg.isRead);
+              }
               return null;
             },
           ),
           ToggleStarIntent: CallbackAction<ToggleStarIntent>(
             onInvoke: (_) {
               final msg = ref.read(mailProvider).selectedMessage;
-              if (msg != null)
+              if (msg != null) {
                 ref.read(mailProvider.notifier).toggleStar(msg.id);
+              }
               return null;
             },
           ),
@@ -617,6 +704,9 @@ class _CelestialMainScaffoldState extends ConsumerState<CelestialMainScaffold> {
                   // 1. Unified Compact Header (Brand icon, Search, Sync, Layout, Filter, Notifications & Window Controls)
                   const ActionHeaderBar(),
 
+                  // 1b. Non-intrusive signed OTA update notification banner
+                  const _UpdateNotificationBanner(),
+
                   // 2. Main Three-Pane Workspace (Left Sidebar + Right Workspace Column)
                   Expanded(
                     child: Row(
@@ -625,7 +715,12 @@ class _CelestialMainScaffoldState extends ConsumerState<CelestialMainScaffold> {
                         const SidebarNavigation(),
 
                         // Right Workspace Column
-                        Expanded(child: contentBody),
+                        Expanded(
+                          child: CelestialPageTransition(
+                            transitionKey: contentKey,
+                            child: contentBody,
+                          ),
+                        ),
                       ],
                     ),
                   ),
@@ -669,6 +764,115 @@ class _CelestialMainScaffoldState extends ConsumerState<CelestialMainScaffold> {
       case ShortcutActionId.toggleStar:
         return const ToggleStarIntent();
     }
+  }
+}
+
+class _UpdateNotificationBanner extends ConsumerWidget {
+  const _UpdateNotificationBanner();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final updateState = ref.watch(updateServiceProvider);
+    final show = updateState.showBanner;
+    final st = updateState.status;
+    final palette = CelestialThemePalette.of(context);
+    final notifier = ref.read(updateServiceProvider.notifier);
+
+    return AnimatedSize(
+      duration: CelestialMotion.resolve(context, CelestialMotion.normal),
+      curve: CelestialMotion.enter,
+      alignment: Alignment.topCenter,
+      child: show
+          ? Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+              decoration: BoxDecoration(
+                color: palette.isAmoled
+                    ? const Color(0xFF0A0F1A)
+                    : palette.accent.withValues(alpha: 0.12),
+                border: Border(
+                  bottom: BorderSide(
+                    color: palette.accent.withValues(alpha: 0.35),
+                  ),
+                ),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    st.phase == 'install_failed'
+                        ? Icons.error_outline_rounded
+                        : st.isReadyToInstall
+                        ? Icons.verified_rounded
+                        : Icons.system_update_alt_rounded,
+                    size: 16,
+                    color: st.phase == 'install_failed'
+                        ? const Color(0xFFEF4444)
+                        : palette.accent,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      st.phase == 'install_failed'
+                          ? 'Previous update failed: ${st.lastError ?? st.message}'
+                          : st.isReadyToInstall
+                          ? 'CELESTIAL Mail ${st.availableVersion ?? ''} is verified and ready to install.'
+                          : 'CELESTIAL Mail ${st.availableVersion ?? ''} is available on the ${st.channel} channel.',
+                      style: TextStyle(
+                        color: palette.text,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: notifier.deferUpdate,
+                    child: Text(
+                      'Later',
+                      style: TextStyle(
+                        color: palette.textSecondary,
+                        fontSize: 11.5,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  FilledButton(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: st.phase == 'install_failed'
+                          ? const Color(0xFFEF4444)
+                          : palette.accent,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 4,
+                      ),
+                      minimumSize: const Size(0, 26),
+                    ),
+                    onPressed: st.phase == 'install_failed'
+                        ? notifier.checkForUpdates
+                        : st.isReadyToInstall
+                        ? () => notifier.installUpdate(restartAfter: true)
+                        : notifier.downloadUpdate,
+                    child: Text(
+                      st.phase == 'install_failed'
+                          ? 'Retry Check'
+                          : st.isReadyToInstall
+                          ? 'Install & Restart'
+                          : 'Download',
+                      style: const TextStyle(fontSize: 11.5),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  IconButton(
+                    iconSize: 15,
+                    splashRadius: 14,
+                    tooltip: 'Dismiss',
+                    onPressed: notifier.dismissBanner,
+                    icon: Icon(Icons.close_rounded, color: palette.muted),
+                  ),
+                ],
+              ),
+            )
+          : const SizedBox.shrink(),
+    );
   }
 }
 

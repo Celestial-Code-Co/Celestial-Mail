@@ -1,6 +1,6 @@
 import 'dart:io';
 import 'package:desktop_drop/desktop_drop.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/theme/celestial_colors.dart';
 import '../../core/theme/celestial_glass.dart';
@@ -162,7 +162,7 @@ class _ComposeDialogState extends ConsumerState<ComposeDialog> {
                   decoration: BoxDecoration(
                     color: palette.glassContent,
                     borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
-                    border: Border(bottom: BorderSide(color: palette.line.withOpacity(0.3))),
+                    border: Border(bottom: BorderSide(color: palette.line.withValues(alpha: 0.3))),
                   ),
                   child: Row(
                     children: [
@@ -230,7 +230,7 @@ class _ComposeDialogState extends ConsumerState<ComposeDialog> {
                     ],
                   ),
                 ),
-                Divider(color: palette.line.withOpacity(0.25), height: 1),
+                Divider(color: palette.line.withValues(alpha: 0.25), height: 1),
 
                 // To Field
                 Padding(
@@ -250,7 +250,7 @@ class _ComposeDialogState extends ConsumerState<ComposeDialog> {
                           style: TextStyle(fontSize: 13, color: palette.text),
                           decoration: InputDecoration(
                             hintText: 'Recipient email addresses (separated by commas)',
-                            hintStyle: TextStyle(fontSize: 12, color: palette.muted.withOpacity(0.6)),
+                            hintStyle: TextStyle(fontSize: 12, color: palette.muted.withValues(alpha: 0.6)),
                             border: InputBorder.none,
                             isDense: true,
                           ),
@@ -259,7 +259,7 @@ class _ComposeDialogState extends ConsumerState<ComposeDialog> {
                     ],
                   ),
                 ),
-                Divider(color: palette.line.withOpacity(0.25), height: 1),
+                Divider(color: palette.line.withValues(alpha: 0.25), height: 1),
 
                 // Cc Field (optional)
                 if (_showCc) ...[
@@ -285,7 +285,7 @@ class _ComposeDialogState extends ConsumerState<ComposeDialog> {
                       ],
                     ),
                   ),
-                  Divider(color: palette.line.withOpacity(0.25), height: 1),
+                  Divider(color: palette.line.withValues(alpha: 0.25), height: 1),
                 ],
 
                 // Bcc Field (optional)
@@ -312,7 +312,7 @@ class _ComposeDialogState extends ConsumerState<ComposeDialog> {
                       ],
                     ),
                   ),
-                  Divider(color: palette.line.withOpacity(0.25), height: 1),
+                  Divider(color: palette.line.withValues(alpha: 0.25), height: 1),
                 ],
 
                 // Subject Field
@@ -333,7 +333,7 @@ class _ComposeDialogState extends ConsumerState<ComposeDialog> {
                           style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: palette.text),
                           decoration: InputDecoration(
                             hintText: 'Subject line',
-                            hintStyle: TextStyle(fontSize: 12, fontWeight: FontWeight.normal, color: palette.muted.withOpacity(0.6)),
+                            hintStyle: TextStyle(fontSize: 12, fontWeight: FontWeight.normal, color: palette.muted.withValues(alpha: 0.6)),
                             border: InputBorder.none,
                             isDense: true,
                           ),
@@ -342,12 +342,12 @@ class _ComposeDialogState extends ConsumerState<ComposeDialog> {
                     ],
                   ),
                 ),
-                Divider(color: palette.line.withOpacity(0.35), height: 1),
+                Divider(color: palette.line.withValues(alpha: 0.35), height: 1),
 
                 // Formatting Toolbar
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                  color: palette.glassContent.withOpacity(0.3),
+                  color: palette.glassContent.withValues(alpha: 0.3),
                   child: Row(
                     children: [
                       _FormatIconButton(icon: Icons.format_bold_rounded, tooltip: 'Bold', onPressed: () {}),
@@ -365,13 +365,13 @@ class _ComposeDialogState extends ConsumerState<ComposeDialog> {
                     ],
                   ),
                 ),
-                Divider(color: palette.line.withOpacity(0.25), height: 1),
+                Divider(color: palette.line.withValues(alpha: 0.25), height: 1),
 
                 // Attachments Chips Tray (if any)
                 if (_attachments.isNotEmpty)
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-                    color: palette.surface.withOpacity(0.5),
+                    color: palette.surface.withValues(alpha: 0.5),
                     child: Wrap(
                       spacing: 8,
                       children: _attachments.map((att) {
@@ -400,14 +400,14 @@ class _ComposeDialogState extends ConsumerState<ComposeDialog> {
                       style: TextStyle(fontSize: 13, height: 1.5, color: palette.text),
                       decoration: InputDecoration(
                         hintText: 'Compose your email here…',
-                        hintStyle: TextStyle(fontSize: 13, color: palette.muted.withOpacity(0.6)),
+                        hintStyle: TextStyle(fontSize: 13, color: palette.muted.withValues(alpha: 0.6)),
                         border: InputBorder.none,
                       ),
                     ),
                   ),
                 ),
 
-                Divider(color: palette.line.withOpacity(0.35), height: 1),
+                Divider(color: palette.line.withValues(alpha: 0.35), height: 1),
 
                 // Bottom Action Buttons
                 Container(

@@ -8,5 +8,6 @@ pub mod providers;
 pub mod security;
 pub mod storage;
 pub mod synchronization;
+pub mod updates;
 
 pub use api::*;

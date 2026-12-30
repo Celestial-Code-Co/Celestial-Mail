@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/email_account.dart';
@@ -128,6 +128,8 @@ abstract class MailRepository {
   Future<bool> toggleMessageTag(String messageId, String tagId);
   Future<Map<String, String>> getSettings();
   Future<void> setSetting(String key, String value);
+  Future<String?> getOAuthClientSecret(String key) async => null;
+  Future<void> setOAuthClientSecret(String key, String secret) async {}
   Future<Map<String, dynamic>> discoverAccountConfig({
     required String email,
     String preferredProtocol = 'imap',
@@ -346,6 +348,14 @@ class NativeMailRepository implements MailRepository {
 
   @override
   Future<void> initialize() => _service.init();
+
+  @override
+  Future<String?> getOAuthClientSecret(String key) =>
+      _service.getOAuthClientSecret(key);
+
+  @override
+  Future<void> setOAuthClientSecret(String key, String secret) =>
+      _service.setOAuthClientSecret(key, secret);
 
   @override
   Future<List<EmailAccount>> getAccounts() => _service.getAccounts();

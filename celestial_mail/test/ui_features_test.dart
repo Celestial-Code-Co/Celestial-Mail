@@ -14,7 +14,7 @@ import 'package:celestial_mail/features/mail/rules_dialog.dart';
 import 'package:celestial_mail/features/navigation/navigation_provider.dart';
 import 'package:celestial_mail/features/navigation/sidebar_navigation.dart';
 import 'package:celestial_mail/features/settings/settings_view.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -539,17 +539,17 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('Rules'), findsOneWidget);
+    expect(find.text('RULES'), findsOneWidget);
+    expect(find.text('Manage Rules'), findsOneWidget);
     expect(find.text('RULE MAKER'), findsOneWidget);
     expect(find.text('Filters & Rules'), findsOneWidget);
 
     final container = ProviderScope.containerOf(
       tester.element(find.byType(SidebarNavigation)),
     );
-    await tester.tap(find.text('Rules'));
+    await tester.tap(find.text('Manage Rules'));
     await tester.pumpAndSettle();
-    // Rules opens as a Gmail-style popup dialog without navigating away from Mail.
-    expect(find.byType(Dialog), findsOneWidget);
-    expect(container.read(navigationProvider).currentSection, NavSection.mail);
+    // Clicking Manage Rules opens the full Rules workspace section.
+    expect(container.read(navigationProvider).currentSection, NavSection.rules);
   });
 }

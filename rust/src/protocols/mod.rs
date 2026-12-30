@@ -108,78 +108,291 @@ mod endpoint_tests {
     #[test]
     fn loopback_detection_handles_hostnames_and_ip_addresses() {
         assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("LOCALHOST"));
         assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("127.0.0.2"));
         assert!(is_loopback_host("[::1]"));
         assert!(!is_loopback_host("mail.example.com"));
+        assert!(!is_loopback_host("localhost.evil.com"));
+        assert!(!is_loopback_host("127.0.0.1.nip.io"));
+        assert!(!is_loopback_host("[::ffff:127.0.0.1]"));
         assert!(is_loopback_test_endpoint("127.0.0.1", 49_152));
         assert!(!is_loopback_test_endpoint("127.0.0.1", 1_143));
+    }
+
+    #[test]
+    fn mime_attachment_downloads_preserve_exact_bytes_across_formats_and_encodings() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+        let tmp = std::env::temp_dir().join(format!(
+            "celestial_mime_att_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let png_bytes: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0,
+            0, 0, 2, 0, 0, 0, 2, 8, 2, 0, 0, 0, 0xFD, 0xD4, 0x9A, 0x73,
+        ];
+        let jpeg_bytes: Vec<u8> = vec![
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0xFF, 0xD9,
+        ];
+        let gif_bytes: Vec<u8> = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xFF\xFF\xFF!\xF9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;".to_vec();
+        let webp_bytes: Vec<u8> =
+            b"RIFF\x14\x00\x00\x00WEBPVP8 \x08\x00\x00\x00\x30\x01\x00\x9D\x01\x2A\x01\x00"
+                .to_vec();
+        let qp_text = "Hello=20world=21=0D=0ASecond=20line=20with=20=3D=20sign";
+
+        // Intentionally mislabel PNG as image/jpeg and omit extension on "photo".
+        let raw = format!(
+            "From: sender@example.org\r\n\
+             To: user@example.org\r\n\
+             Subject: Multi Image Attachment Test\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=\"B123\"\r\n\
+             \r\n\
+             --B123\r\n\
+             Content-Type: text/plain; charset=utf-8\r\n\
+             \r\n\
+             See attached original images.\r\n\
+             --B123\r\n\
+             Content-Type: image/jpeg; name=\"photo\"\r\n\
+             Content-Disposition: attachment; filename=\"photo\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             \r\n\
+             {}\r\n\
+             --B123\r\n\
+             Content-Type: image/jpeg; name=\"orig.jpg\"\r\n\
+             Content-Disposition: attachment; filename=\"orig.jpg\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             \r\n\
+             {}\r\n\
+             --B123\r\n\
+             Content-Type: image/gif; name=\"anim.gif\"\r\n\
+             Content-Disposition: attachment; filename=\"anim.gif\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             \r\n\
+             {}\r\n\
+             --B123\r\n\
+             Content-Type: image/webp; name=\"pic.webp\"\r\n\
+             Content-Disposition: attachment; filename=\"pic.webp\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             \r\n\
+             {}\r\n\
+             --B123\r\n\
+             Content-Type: text/plain; name=\"notes.txt\"\r\n\
+             Content-Disposition: attachment; filename=\"notes.txt\"\r\n\
+             Content-Transfer-Encoding: quoted-printable\r\n\
+             \r\n\
+             {}\r\n\
+             --B123--\r\n",
+            B64.encode(&png_bytes),
+            B64.encode(&jpeg_bytes),
+            B64.encode(&gif_bytes),
+            B64.encode(&webp_bytes),
+            qp_text,
+        );
+
+        let parsed = super::parse_mime_bytes_with_options(
+            raw.as_bytes(),
+            "msg_multi_img",
+            Some(&tmp),
+            false,
+        );
+        assert_eq!(parsed.attachments.len(), 5);
+
+        let a_png = parsed
+            .attachments
+            .iter()
+            .find(|a| a.filename == "photo.png")
+            .expect("mislabeled PNG must keep bytes and get .png");
+        assert!(a_png.is_downloaded);
+        assert_eq!(a_png.content_type, "image/png");
+        assert_eq!(
+            std::fs::read(a_png.local_path.as_ref().unwrap()).unwrap(),
+            png_bytes
+        );
+
+        let a_jpg = parsed
+            .attachments
+            .iter()
+            .find(|a| a.filename == "orig.jpg")
+            .unwrap();
+        assert_eq!(
+            std::fs::read(a_jpg.local_path.as_ref().unwrap()).unwrap(),
+            jpeg_bytes
+        );
+
+        let a_gif = parsed
+            .attachments
+            .iter()
+            .find(|a| a.filename == "anim.gif")
+            .unwrap();
+        assert_eq!(
+            std::fs::read(a_gif.local_path.as_ref().unwrap()).unwrap(),
+            gif_bytes
+        );
+
+        let a_webp = parsed
+            .attachments
+            .iter()
+            .find(|a| a.filename == "pic.webp")
+            .unwrap();
+        assert_eq!(
+            std::fs::read(a_webp.local_path.as_ref().unwrap()).unwrap(),
+            webp_bytes
+        );
+
+        let a_txt = parsed
+            .attachments
+            .iter()
+            .find(|a| a.filename == "notes.txt")
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(a_txt.local_path.as_ref().unwrap()).unwrap(),
+            "Hello world!\r\nSecond line with = sign"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sync_interval_60_minutes_is_preserved_in_rust() {
+        let cfg = crate::synchronization::performance::SyncPerformanceConfig {
+            sync_interval_minutes: 60,
+            ..Default::default()
+        }
+        .sanitize();
+        assert_eq!(cfg.sync_interval_minutes, 60);
     }
 }
 
 /// Converts HTML email bodies to readable plain text when a text/plain part is absent.
+/// Single-pass UTF-8-safe scan with inline HTML entity decoding (no full-body lowercase or replace copies).
 pub fn html_to_plain_text(html: &str) -> String {
-    let mut out = String::with_capacity(html.len() / 2);
-    let mut in_tag = false;
-    let mut skip_block = false;
-    let lower = html.to_lowercase();
-    let bytes = html.as_bytes();
-    let lower_bytes = lower.as_bytes();
-    let mut i = 0;
-
-    while i < bytes.len() {
-        if !in_tag && lower_bytes[i..].starts_with(b"<style") {
-            skip_block = true;
-            in_tag = true;
-        } else if !in_tag && lower_bytes[i..].starts_with(b"<script") {
-            skip_block = true;
-            in_tag = true;
-        } else if skip_block
-            && (lower_bytes[i..].starts_with(b"</style>")
-                || lower_bytes[i..].starts_with(b"</script>"))
-        {
-            skip_block = false;
-            in_tag = true;
-        }
-
-        let ch = html[i..].chars().next().unwrap();
-        let ch_len = ch.len_utf8();
-
-        if ch == '<' {
-            if !skip_block
-                && (lower_bytes[i..].starts_with(b"<br")
-                    || lower_bytes[i..].starts_with(b"</p>")
-                    || lower_bytes[i..].starts_with(b"</div>")
-                    || lower_bytes[i..].starts_with(b"</tr>")
-                    || lower_bytes[i..].starts_with(b"</li>"))
-            {
-                if !out.ends_with('\n') {
-                    out.push('\n');
-                }
-            }
-            in_tag = true;
-        } else if ch == '>' {
-            in_tag = false;
-        } else if !in_tag && !skip_block {
-            out.push(ch);
-        }
-
-        i += ch_len;
+    #[inline]
+    fn starts_with_ascii_ic(hay: &[u8], needle_lower: &[u8]) -> bool {
+        hay.len() >= needle_lower.len()
+            && hay[..needle_lower.len()].eq_ignore_ascii_case(needle_lower)
     }
 
-    let decoded = out
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'");
+    #[inline]
+    fn push_newline(out: &mut String) {
+        if !out.ends_with('\n') && !out.is_empty() {
+            out.push('\n');
+        }
+    }
 
-    decoded
-        .lines()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut raw = String::with_capacity(len / 2);
+    let mut in_tag = false;
+    let mut skip_block = false;
+    let mut i = 0;
+
+    while i < len {
+        if in_tag {
+            match bytes[i..].iter().position(|&b| b == b'>') {
+                Some(offset) => {
+                    i += offset + 1;
+                    in_tag = false;
+                }
+                None => break,
+            }
+            continue;
+        }
+
+        if bytes[i] == b'<' {
+            let rest = &bytes[i..];
+            if starts_with_ascii_ic(rest, b"<style") || starts_with_ascii_ic(rest, b"<script") {
+                skip_block = true;
+            } else if skip_block
+                && (starts_with_ascii_ic(rest, b"</style>")
+                    || starts_with_ascii_ic(rest, b"</script>"))
+            {
+                skip_block = false;
+            } else if !skip_block
+                && (starts_with_ascii_ic(rest, b"<br")
+                    || starts_with_ascii_ic(rest, b"</p>")
+                    || starts_with_ascii_ic(rest, b"</div>")
+                    || starts_with_ascii_ic(rest, b"</tr>")
+                    || starts_with_ascii_ic(rest, b"</li>"))
+            {
+                push_newline(&mut raw);
+            }
+            in_tag = true;
+            i += 1;
+            continue;
+        }
+
+        if skip_block {
+            if let Some(offset) = bytes[i..].iter().position(|&b| b == b'<') {
+                let tag_start = i + offset;
+                let rest = &bytes[tag_start..];
+                if starts_with_ascii_ic(rest, b"</style>")
+                    || starts_with_ascii_ic(rest, b"</script>")
+                {
+                    skip_block = false;
+                }
+                in_tag = true;
+                i = tag_start + 1;
+            } else {
+                break;
+            }
+            continue;
+        }
+
+        if bytes[i] == b'&' {
+            let rest = &bytes[i..];
+            if rest.starts_with(b"&nbsp;") {
+                raw.push(' ');
+                i += 6;
+                continue;
+            } else if rest.starts_with(b"&amp;") {
+                raw.push('&');
+                i += 5;
+                continue;
+            } else if rest.starts_with(b"&lt;") {
+                raw.push('<');
+                i += 4;
+                continue;
+            } else if rest.starts_with(b"&gt;") {
+                raw.push('>');
+                i += 4;
+                continue;
+            } else if rest.starts_with(b"&quot;") {
+                raw.push('"');
+                i += 6;
+                continue;
+            } else if rest.starts_with(b"&#39;") {
+                raw.push('\'');
+                i += 5;
+                continue;
+            }
+            raw.push('&');
+            i += 1;
+            continue;
+        }
+
+        // Copy contiguous plain-text slice up to next '<' or '&' (both ASCII < 0x80, UTF-8 safe).
+        let next_delim = bytes[i..]
+            .iter()
+            .position(|&b| b == b'<' || b == b'&')
+            .unwrap_or(len - i);
+        raw.push_str(&html[i..i + next_delim]);
+        i += next_delim;
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(trimmed);
+        }
+    }
+    out
 }
 
 /// Shared RFC 822 / MIME message parser for IMAP and POP3.
@@ -193,6 +406,17 @@ pub fn parse_mime_bytes_with_dir(
     raw_body: &[u8],
     message_id: &str,
     attachments_dir: Option<&Path>,
+) -> ParsedEmailContent {
+    parse_mime_bytes_with_options(raw_body, message_id, attachments_dir, true)
+}
+
+/// Parses RFC 822 / MIME bytes with explicit control over whether attachment payload bytes
+/// are copied into memory when `attachments_dir` is `None`.
+pub fn parse_mime_bytes_with_options(
+    raw_body: &[u8],
+    message_id: &str,
+    attachments_dir: Option<&Path>,
+    collect_payloads: bool,
 ) -> ParsedEmailContent {
     let parser = mail_parser::MessageParser::default();
     let Some(m) = parser.parse(raw_body) else {
@@ -282,12 +506,33 @@ pub fn parse_mime_bytes_with_dir(
         })
         .unwrap_or_default();
 
-    let single_line: String = body_text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let snippet = if single_line.chars().count() > 120 {
-        format!("{}…", single_line.chars().take(120).collect::<String>())
-    } else {
-        single_line
-    };
+    let mut snippet = String::with_capacity(128);
+    let mut snippet_chars = 0usize;
+    let mut truncated = false;
+    for word in body_text.split_whitespace() {
+        if snippet_chars > 0 {
+            if snippet_chars >= 120 {
+                truncated = true;
+                break;
+            }
+            snippet.push(' ');
+            snippet_chars += 1;
+        }
+        for ch in word.chars() {
+            if snippet_chars >= 120 {
+                truncated = true;
+                break;
+            }
+            snippet.push(ch);
+            snippet_chars += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated {
+        snippet.push('…');
+    }
 
     let date_millis = m.date().map(|d| d.to_timestamp() * 1000);
 
@@ -304,29 +549,49 @@ pub fn parse_mime_bytes_with_dir(
         if let Some(ref clean_cid) = cid {
             cid_attachments.push((att_id.clone(), clean_cid.clone()));
         }
-        let filename = att
+        let raw_filename = att
             .attachment_name()
             .map(|s| s.to_string())
             .or_else(|| cid.as_ref().map(|c| format!("cid_{c}")))
             .unwrap_or_else(|| "attachment".to_string());
         let parsed_ct = att
             .content_type()
-            .map(|c| c.ctype().to_string())
+            .map(|c| match c.subtype() {
+                Some(sub) if !sub.is_empty() => {
+                    format!("{}/{}", c.ctype(), sub).to_ascii_lowercase()
+                }
+                _ => c.ctype().to_ascii_lowercase(),
+            })
             .unwrap_or_else(|| "application/octet-stream".to_string());
-        let content_type = if parsed_ct == "application/octet-stream" {
-            AttachmentManager::detect_mime_type(&filename, contents)
-        } else {
-            parsed_ct
-        };
+        // Trust magic bytes over potentially mislabeled Content-Type headers so valid PNG/JPEG/GIF/WebP
+        // attachments are never silently discarded.
+        let content_type =
+            if let Some(magic_ct) = AttachmentManager::detect_magic_mime_type(contents) {
+                if parsed_ct == "application/octet-stream"
+                    || parsed_ct.starts_with("image")
+                    || parsed_ct == "application"
+                {
+                    magic_ct.to_string()
+                } else {
+                    parsed_ct
+                }
+            } else if parsed_ct == "application/octet-stream" || parsed_ct == "application" {
+                AttachmentManager::detect_mime_type(&raw_filename, contents)
+            } else {
+                parsed_ct
+            };
+        let filename = AttachmentManager::ensure_filename_extension(&raw_filename, &content_type);
         let size_bytes = contents.len() as u64;
 
         if let Some(base_dir) = attachments_dir {
             let mut local_path = None;
             let mut is_downloaded = false;
-            let is_valid = !content_type.starts_with("image/")
-                || AttachmentManager::validate_bytes(&content_type, contents).is_ok();
+            let is_valid = !contents.is_empty()
+                && (!content_type.starts_with("image/")
+                    || AttachmentManager::detect_magic_mime_type(contents).is_some()
+                    || AttachmentManager::validate_bytes(&content_type, contents).is_ok());
             if is_valid {
-                if let Ok(saved_path) = AttachmentManager::save_attachment(
+                if let Ok(saved_path) = AttachmentManager::save_attachment_fast(
                     base_dir, message_id, &att_id, &filename, contents,
                 ) {
                     local_path = Some(saved_path);
@@ -352,11 +617,15 @@ pub fn parse_mime_bytes_with_dir(
                 local_path: None,
                 is_downloaded: false,
             };
-            attachments.push(record.clone());
-            attachment_payloads.push(ParsedAttachment {
-                record,
-                bytes: contents.to_vec(),
-            });
+            if collect_payloads {
+                attachments.push(record.clone());
+                attachment_payloads.push(ParsedAttachment {
+                    record,
+                    bytes: contents.to_vec(),
+                });
+            } else {
+                attachments.push(record);
+            }
         }
     }
 

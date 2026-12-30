@@ -10,7 +10,7 @@ import 'package:celestial_mail/features/mail/message_list_view.dart';
 import 'package:celestial_mail/features/mail/reading_pane_view.dart';
 import 'package:celestial_mail/features/navigation/navigation_provider.dart';
 import 'package:celestial_mail/features/navigation/sidebar_navigation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 

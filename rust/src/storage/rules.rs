@@ -966,68 +966,85 @@ fn evaluate_condition_inner(
     }
 }
 
-/// Deterministic category classifier (runs independently of AI).
+#[inline]
+fn contains_ascii_ic(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Deterministic category classifier (runs independently of AI, zero heap allocations).
 pub fn categorize_message_deterministic(
     msg: &MessageRecord,
     meta: Option<&MessageExtendedMeta>,
 ) -> &'static str {
-    let sender = msg.sender_address.to_ascii_lowercase();
-    let subj = msg.subject.to_ascii_lowercase();
-    let body = msg.body_text.to_ascii_lowercase();
-    let combined = format!("{subj} {body}");
+    let sender = msg.sender_address.as_str();
+    let subj = msg.subject.as_str();
+    let body = msg.body_text.as_str();
 
-    if sender.contains("bank")
-        || sender.contains("stripe")
-        || sender.contains("paypal")
-        || subj.contains("statement")
-        || subj.contains("wire transfer")
-        || subj.contains("tax")
-        || combined.contains("account balance")
-        || combined.contains("routing number")
+    if contains_ascii_ic(sender, "bank")
+        || contains_ascii_ic(sender, "stripe")
+        || contains_ascii_ic(sender, "paypal")
+        || contains_ascii_ic(subj, "statement")
+        || contains_ascii_ic(subj, "wire transfer")
+        || contains_ascii_ic(subj, "tax")
+        || contains_ascii_ic(subj, "account balance")
+        || contains_ascii_ic(body, "account balance")
+        || contains_ascii_ic(subj, "routing number")
+        || contains_ascii_ic(body, "routing number")
     {
         return "finance";
     }
-    if subj.contains("boarding pass")
-        || subj.contains("itinerary")
-        || subj.contains("flight")
-        || subj.contains("hotel reservation")
-        || combined.contains("check-in")
-        || combined.contains("confirmation code")
+    if contains_ascii_ic(subj, "boarding pass")
+        || contains_ascii_ic(subj, "itinerary")
+        || contains_ascii_ic(subj, "flight")
+        || contains_ascii_ic(subj, "hotel reservation")
+        || contains_ascii_ic(subj, "check-in")
+        || contains_ascii_ic(body, "check-in")
+        || contains_ascii_ic(subj, "confirmation code")
+        || contains_ascii_ic(body, "confirmation code")
     {
         return "travel";
     }
-    if subj.contains("order #")
-        || subj.contains("your order")
-        || subj.contains("receipt")
-        || subj.contains("invoice")
-        || subj.contains("shipped")
-        || subj.contains("tracking number")
-        || combined.contains("order confirmation")
+    if contains_ascii_ic(subj, "order #")
+        || contains_ascii_ic(subj, "your order")
+        || contains_ascii_ic(subj, "receipt")
+        || contains_ascii_ic(subj, "invoice")
+        || contains_ascii_ic(subj, "shipped")
+        || contains_ascii_ic(subj, "tracking number")
+        || contains_ascii_ic(subj, "order confirmation")
+        || contains_ascii_ic(body, "order confirmation")
     {
         return "purchases";
     }
-    if sender.contains("facebook")
-        || sender.contains("twitter")
-        || sender.contains("x.com")
-        || sender.contains("linkedin")
-        || sender.contains("instagram")
-        || sender.contains("discord")
-        || sender.contains("github.com")
+    if contains_ascii_ic(sender, "facebook")
+        || contains_ascii_ic(sender, "twitter")
+        || contains_ascii_ic(sender, "x.com")
+        || contains_ascii_ic(sender, "linkedin")
+        || contains_ascii_ic(sender, "instagram")
+        || contains_ascii_ic(sender, "discord")
+        || contains_ascii_ic(sender, "github.com")
     {
         return "social";
     }
-    if body.contains("unsubscribe")
-        || subj.contains("% off")
-        || subj.contains("sale")
-        || subj.contains("newsletter")
-        || subj.contains("promo")
+    if contains_ascii_ic(body, "unsubscribe")
+        || contains_ascii_ic(subj, "% off")
+        || contains_ascii_ic(subj, "sale")
+        || contains_ascii_ic(subj, "newsletter")
+        || contains_ascii_ic(subj, "promo")
     {
         return "promotions";
     }
     let is_list = meta.and_then(|m| m.list_id.as_ref()).is_some()
-        || sender.contains("noreply")
-        || sender.contains("no-reply")
-        || sender.contains("notifications@");
+        || contains_ascii_ic(sender, "noreply")
+        || contains_ascii_ic(sender, "no-reply")
+        || contains_ascii_ic(sender, "notifications@");
     if is_list {
         return "updates";
     }

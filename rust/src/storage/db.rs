@@ -3358,9 +3358,29 @@ impl MailDatabase {
     /// Saves messages using upsert so existing attachments/tags are preserved (no CASCADE deletes)
     /// and returns `(inserted_count, updated_count)`.
     pub fn save_messages_batch(&self, messages: &[MessageRecord]) -> Result<(u32, u32)> {
+        self.save_messages_batch_with_meta(messages, &[], &[])
+    }
+
+    /// Saves messages, inline attachment Content-IDs, and deterministic auto-categories in a
+    /// single SQLite transaction to eliminate per-row autocommit overhead during bulk sync.
+    pub fn save_messages_batch_with_meta(
+        &self,
+        messages: &[MessageRecord],
+        inline_cids: &[(String, String)],
+        auto_categories: &[(String, String)],
+    ) -> Result<(u32, u32)> {
         if messages.is_empty() {
             return Ok((0, 0));
         }
+
+        let cid_map: HashMap<&str, &str> = if inline_cids.is_empty() {
+            HashMap::new()
+        } else {
+            inline_cids
+                .iter()
+                .map(|(att_id, cid)| (att_id.as_str(), cid.as_str()))
+                .collect()
+        };
 
         let (inserted, updated) = {
             let mut conn = self.conn.lock().unwrap();
@@ -3370,46 +3390,59 @@ impl MailDatabase {
             let mut updated: u32 = 0;
 
             {
-                let mut exists_stmt = tx.prepare_cached("SELECT 1 FROM messages WHERE id = ?1")?;
-                let mut upsert_stmt = tx.prepare_cached(
+                let mut insert_stmt = tx.prepare_cached(
                     "INSERT INTO messages (
                         id, account_id, folder_id, server_uid, server_uidl, sender_name, sender_address,
                         to_recipients, cc_recipients, bcc_recipients, subject, snippet,
                         body_text, body_html, timestamp, is_read, is_starred, is_important,
                         is_draft, has_attachments, size_bytes
                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
-                    ON CONFLICT(id) DO UPDATE SET
-                        folder_id = excluded.folder_id,
-                        server_uid = CASE WHEN excluded.server_uid > 0 THEN excluded.server_uid ELSE messages.server_uid END,
-                        server_uidl = COALESCE(excluded.server_uidl, messages.server_uidl),
-                        sender_name = excluded.sender_name,
-                        sender_address = excluded.sender_address,
-                        to_recipients = excluded.to_recipients,
-                        cc_recipients = excluded.cc_recipients,
-                        bcc_recipients = excluded.bcc_recipients,
-                        subject = excluded.subject,
-                        snippet = excluded.snippet,
-                        body_text = excluded.body_text,
-                        body_html = excluded.body_html,
-                        timestamp = excluded.timestamp,
-                        is_read = excluded.is_read,
-                        is_starred = excluded.is_starred,
-                        is_important = excluded.is_important,
-                        is_draft = excluded.is_draft,
-                        has_attachments = excluded.has_attachments,
-                        size_bytes = excluded.size_bytes"
+                    ON CONFLICT(id) DO NOTHING"
+                )?;
+                let mut update_stmt = tx.prepare_cached(
+                    "UPDATE messages SET
+                        folder_id = ?2,
+                        server_uid = CASE WHEN ?3 > 0 THEN ?3 ELSE server_uid END,
+                        server_uidl = COALESCE(?4, server_uidl),
+                        sender_name = ?5,
+                        sender_address = ?6,
+                        to_recipients = ?7,
+                        cc_recipients = ?8,
+                        bcc_recipients = ?9,
+                        subject = ?10,
+                        snippet = ?11,
+                        body_text = ?12,
+                        body_html = ?13,
+                        timestamp = ?14,
+                        is_read = ?15,
+                        is_starred = ?16,
+                        is_important = ?17,
+                        is_draft = ?18,
+                        has_attachments = ?19,
+                        size_bytes = ?20
+                     WHERE id = ?1",
                 )?;
 
                 let mut att_stmt = tx.prepare_cached(
-                    "INSERT INTO attachments (id, message_id, filename, content_type, size_bytes, local_path, is_downloaded)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    "INSERT INTO attachments (id, message_id, filename, content_type, size_bytes, local_path, is_downloaded, content_id, is_inline)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                      ON CONFLICT(id) DO UPDATE SET
                         filename = excluded.filename,
                         content_type = excluded.content_type,
                         size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE attachments.size_bytes END,
                         local_path = COALESCE(excluded.local_path, attachments.local_path),
-                        is_downloaded = MAX(attachments.is_downloaded, excluded.is_downloaded)"
+                        is_downloaded = MAX(attachments.is_downloaded, excluded.is_downloaded),
+                        content_id = COALESCE(excluded.content_id, attachments.content_id),
+                        is_inline = MAX(attachments.is_inline, excluded.is_inline)"
                 )?;
+
+                let mut cat_stmt = if auto_categories.is_empty() {
+                    None
+                } else {
+                    Some(tx.prepare_cached(
+                        "UPDATE messages SET category = ?1 WHERE id = ?2 AND COALESCE(category_overridden, 0) = 0",
+                    )?)
+                };
 
                 let mut fts_del = tx.prepare_cached("DELETE FROM messages_fts WHERE id = ?1")?;
                 let mut fts_ins = tx.prepare_cached(
@@ -3417,13 +3450,23 @@ impl MailDatabase {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
                 )?;
 
-                for msg in messages {
-                    let already_exists = exists_stmt.exists(params![msg.id])?;
-                    let to_json = serde_json::to_string(&msg.to_recipients).unwrap_or_default();
-                    let cc_json = serde_json::to_string(&msg.cc_recipients).unwrap_or_default();
-                    let bcc_json = serde_json::to_string(&msg.bcc_recipients).unwrap_or_default();
+                #[inline]
+                fn encode_recipients(list: &[String]) -> std::borrow::Cow<'static, str> {
+                    if list.is_empty() {
+                        std::borrow::Cow::Borrowed("[]")
+                    } else {
+                        std::borrow::Cow::Owned(
+                            serde_json::to_string(list).unwrap_or_else(|_| "[]".to_string()),
+                        )
+                    }
+                }
 
-                    upsert_stmt.execute(params![
+                for msg in messages {
+                    let to_json = encode_recipients(&msg.to_recipients);
+                    let cc_json = encode_recipients(&msg.cc_recipients);
+                    let bcc_json = encode_recipients(&msg.bcc_recipients);
+
+                    let inserted_now = insert_stmt.execute(params![
                         msg.id,
                         msg.account_id,
                         msg.folder_id,
@@ -3431,9 +3474,9 @@ impl MailDatabase {
                         msg.server_uidl,
                         msg.sender_name,
                         msg.sender_address,
-                        to_json,
-                        cc_json,
-                        bcc_json,
+                        to_json.as_ref(),
+                        cc_json.as_ref(),
+                        bcc_json.as_ref(),
                         msg.subject,
                         msg.snippet,
                         msg.body_text,
@@ -3445,9 +3488,37 @@ impl MailDatabase {
                         msg.is_draft as i32,
                         msg.has_attachments as i32,
                         msg.size_bytes as i64
-                    ])?;
+                    ])? == 1;
+
+                    let already_exists = !inserted_now;
+                    if already_exists {
+                        update_stmt.execute(params![
+                            msg.id,
+                            msg.folder_id,
+                            msg.server_uid,
+                            msg.server_uidl,
+                            msg.sender_name,
+                            msg.sender_address,
+                            to_json.as_ref(),
+                            cc_json.as_ref(),
+                            bcc_json.as_ref(),
+                            msg.subject,
+                            msg.snippet,
+                            msg.body_text,
+                            msg.body_html,
+                            msg.timestamp,
+                            msg.is_read as i32,
+                            msg.is_starred as i32,
+                            msg.is_important as i32,
+                            msg.is_draft as i32,
+                            msg.has_attachments as i32,
+                            msg.size_bytes as i64
+                        ])?;
+                    }
 
                     for att in &msg.attachments {
+                        let cid = cid_map.get(att.id.as_str()).copied();
+                        let is_inline = cid.is_some() as i32;
                         att_stmt.execute(params![
                             att.id,
                             att.message_id,
@@ -3455,7 +3526,9 @@ impl MailDatabase {
                             att.content_type,
                             att.size_bytes as i64,
                             att.local_path,
-                            att.is_downloaded as i32
+                            att.is_downloaded as i32,
+                            cid,
+                            is_inline
                         ])?;
                     }
 
@@ -3474,6 +3547,12 @@ impl MailDatabase {
                         msg.sender_address
                     ]);
                 }
+
+                if let Some(ref mut stmt) = cat_stmt {
+                    for (msg_id, category) in auto_categories {
+                        let _ = stmt.execute(params![category, msg_id]);
+                    }
+                }
             }
 
             tx.commit()?;
@@ -3489,6 +3568,30 @@ impl MailDatabase {
             let _ = self.flush_cst();
         }
         Ok((inserted, updated))
+    }
+
+    pub fn has_enabled_mail_rules(&self) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM mail_rules WHERE enabled = 1)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        Ok(exists)
+    }
+
+    pub fn has_enabled_workflows(&self) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM workflows WHERE enabled = 1)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        Ok(exists)
     }
 
     pub fn save_attachments_batch(&self, attachments: &[AttachmentRecord]) -> Result<()> {
@@ -3532,6 +3635,21 @@ impl MailDatabase {
             uidls.push(item?);
         }
         Ok(uidls)
+    }
+
+    pub fn get_folder_imap_server_uids(
+        &self,
+        account_id: &str,
+        folder_id: &str,
+    ) -> Result<HashSet<u32>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT server_uid FROM messages
+             WHERE account_id = ?1 AND folder_id = ?2 AND server_uid > 0
+               AND (server_uidl IS NULL OR server_uidl = '')",
+        )?;
+        let iter = stmt.query_map(params![account_id, folder_id], |row| row.get::<_, u32>(0))?;
+        iter.collect()
     }
 
     fn hydrate_attachments_and_tags(

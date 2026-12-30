@@ -1,6 +1,5 @@
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:local_notifier/local_notifier.dart';
 
@@ -57,8 +56,9 @@ class NotificationPreferences {
     if (parts.length != 2) return null;
     final h = int.tryParse(parts[0]);
     final m = int.tryParse(parts[1]);
-    if (h == null || m == null || h < 0 || h > 23 || m < 0 || m > 59)
+    if (h == null || m == null || h < 0 || h > 23 || m < 0 || m > 59) {
       return null;
+    }
     return h * 60 + m;
   }
 

@@ -1,7 +1,7 @@
 import 'dart:io';
 import 'dart:ui';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../theme/celestial_colors.dart';
@@ -124,24 +124,30 @@ class WallpaperCanvas extends StatelessWidget {
           null,
           FileImage(file),
         );
-        return Transform.scale(
-          scale: settings.wallpaperZoom.clamp(1.0, 2.2),
-          alignment: Alignment.center,
-          child: Image(
-            image: provider,
-            fit: _boxFitFor(settings.wallpaperPosition),
-            repeat: settings.wallpaperPosition == WallpaperPosition.tile
-                ? ImageRepeat.repeat
-                : ImageRepeat.noRepeat,
+        return ClipRect(
+          child: Transform.scale(
+            scale: settings.wallpaperZoom.clamp(1.0, 2.2),
             alignment: Alignment(
               settings.wallpaperFocusX.clamp(-1.0, 1.0),
               settings.wallpaperFocusY.clamp(-1.0, 1.0),
             ),
-            width: double.infinity,
-            height: double.infinity,
-            filterQuality: FilterQuality.medium,
-            errorBuilder: (_, _, _) =>
-                _buildPresetLayer(CelestialWallpaper.aurora),
+            child: Image(
+              image: provider,
+              fit: _boxFitFor(settings.wallpaperPosition),
+              repeat: settings.wallpaperPosition == WallpaperPosition.tile
+                  ? ImageRepeat.repeat
+                  : ImageRepeat.noRepeat,
+              alignment: Alignment(
+                settings.wallpaperFocusX.clamp(-1.0, 1.0),
+                settings.wallpaperFocusY.clamp(-1.0, 1.0),
+              ),
+              width: double.infinity,
+              height: double.infinity,
+              filterQuality: FilterQuality.medium,
+              gaplessPlayback: true,
+              errorBuilder: (_, _, _) =>
+                  _buildPresetLayer(CelestialWallpaper.aurora),
+            ),
           ),
         );
       }

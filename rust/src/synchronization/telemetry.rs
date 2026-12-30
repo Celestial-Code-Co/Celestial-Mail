@@ -282,6 +282,8 @@ struct TelemetryInner {
     messages_discovered: u32,
     messages_downloaded: u32,
     failed_messages: u32,
+    retried_messages: u32,
+    network_request_duration_ms: u64,
     estimated_total_bytes: Option<u64>,
     meter: RollingSpeedMeter,
     download_phase_started_at: Option<Instant>,
@@ -304,6 +306,8 @@ impl Default for TelemetryInner {
             messages_discovered: 0,
             messages_downloaded: 0,
             failed_messages: 0,
+            retried_messages: 0,
+            network_request_duration_ms: 0,
             estimated_total_bytes: None,
             meter: RollingSpeedMeter::new(),
             download_phase_started_at: None,
@@ -375,6 +379,8 @@ impl SyncTelemetryTracker {
         g.messages_discovered = 0;
         g.messages_downloaded = 0;
         g.failed_messages = 0;
+        g.retried_messages = 0;
+        g.network_request_duration_ms = 0;
         g.estimated_total_bytes = None;
         g.meter.reset();
         g.download_phase_started_at = None;
@@ -447,6 +453,10 @@ impl SyncTelemetryTracker {
         self.download_speed_limit.load(Ordering::Relaxed)
     }
 
+    pub fn speed_limit_atomic(&self) -> Arc<AtomicU64> {
+        self.download_speed_limit.clone()
+    }
+
     pub fn get_speed_limiter(&self) -> Arc<Mutex<TokenBucketLimiter>> {
         self.speed_limiter.clone()
     }
@@ -454,6 +464,16 @@ impl SyncTelemetryTracker {
     pub fn increment_failed(&self, count: u32) {
         let mut g = self.inner.lock().unwrap();
         g.failed_messages = g.failed_messages.saturating_add(count);
+    }
+
+    pub fn increment_retried(&self, count: u32) {
+        let mut g = self.inner.lock().unwrap();
+        g.retried_messages = g.retried_messages.saturating_add(count);
+    }
+
+    pub fn set_network_request_duration_ms(&self, duration_ms: u64) {
+        let mut g = self.inner.lock().unwrap();
+        g.network_request_duration_ms = duration_ms;
     }
 
     pub fn record_error(&self, error: impl Into<String>) {
@@ -498,6 +518,20 @@ impl SyncTelemetryTracker {
         let average_bps = g.meter.average_bytes_per_sec();
         let elapsed_ms = g.meter.elapsed_ms();
         let total_bytes = g.meter.total_bytes();
+        let remaining_bytes = g
+            .estimated_total_bytes
+            .map(|estimated| estimated.saturating_sub(total_bytes));
+        let messages_per_second = g
+            .download_phase_started_at
+            .map(|started| {
+                let seconds = started.elapsed().as_secs_f64();
+                if seconds > 0.0 {
+                    g.messages_downloaded as f64 / seconds
+                } else {
+                    0.0
+                }
+            })
+            .unwrap_or(0.0);
 
         // Only calculate ETA when enough samples are available (>= 3 downloaded messages & >= 300ms active download)
         let estimated_remaining_ms = if g.is_syncing && g.messages_downloaded >= 3 && remaining > 0
@@ -556,10 +590,14 @@ impl SyncTelemetryTracker {
             messages_downloaded: g.messages_downloaded,
             messages_remaining: remaining,
             failed_messages: g.failed_messages,
+            retried_messages: g.retried_messages,
             total_bytes_downloaded: total_bytes,
+            remaining_bytes,
             current_bytes_per_sec: current_bps,
             average_bytes_per_sec: average_bps,
             mail_download_mbps,
+            messages_per_second,
+            network_request_duration_ms: g.network_request_duration_ms,
             elapsed_ms,
             estimated_remaining_ms,
             mail_latency_ms: g.mail_latency_ms,
@@ -579,7 +617,7 @@ impl SyncTelemetryTracker {
 pub struct MeteredStream<S> {
     inner: S,
     tracker: Option<SyncTelemetryTracker>,
-    limiter: Option<Arc<Mutex<TokenBucketLimiter>>>,
+    speed_limit_bytes_per_sec: Option<Arc<AtomicU64>>,
     delay: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
@@ -588,7 +626,6 @@ impl<S: std::fmt::Debug> std::fmt::Debug for MeteredStream<S> {
         f.debug_struct("MeteredStream")
             .field("inner", &self.inner)
             .field("has_tracker", &self.tracker.is_some())
-            .field("has_limiter", &self.limiter.is_some())
             .field("has_delay", &self.delay.is_some())
             .finish()
     }
@@ -596,11 +633,11 @@ impl<S: std::fmt::Debug> std::fmt::Debug for MeteredStream<S> {
 
 impl<S> MeteredStream<S> {
     pub fn new(inner: S, tracker: Option<SyncTelemetryTracker>) -> Self {
-        let limiter = tracker.as_ref().map(|t| t.get_speed_limiter());
+        let speed_limit_bytes_per_sec = tracker.as_ref().map(|t| t.speed_limit_atomic());
         Self {
             inner,
             tracker,
-            limiter,
+            speed_limit_bytes_per_sec,
             delay: None,
         }
     }
@@ -639,18 +676,15 @@ impl<S: AsyncRead + Unpin> AsyncRead for MeteredStream<S> {
                     tracker.record_bytes(delta as u64);
                 }
 
-                // Apply rate limit: delay before next read proportional to bytes consumed
-                if let Some(ref limiter) = this.limiter {
-                    if let Ok(lim) = limiter.lock() {
-                        let rate = lim.rate_bytes_per_sec;
-                        if rate > 0 {
-                            let delay_secs = delta as f64 / rate as f64;
-                            if delay_secs > 0.001 {
-                                drop(lim);
-                                this.delay = Some(Box::pin(tokio::time::sleep(
-                                    Duration::from_secs_f64(delay_secs),
-                                )));
-                            }
+                // Apply rate limit only when a positive cap is active (lock-free fast path otherwise).
+                if let Some(ref limit_atomic) = this.speed_limit_bytes_per_sec {
+                    let rate = limit_atomic.load(Ordering::Relaxed);
+                    if rate > 0 {
+                        let delay_secs = delta as f64 / rate as f64;
+                        if delay_secs > 0.001 {
+                            this.delay = Some(Box::pin(tokio::time::sleep(
+                                Duration::from_secs_f64(delay_secs),
+                            )));
                         }
                     }
                 }

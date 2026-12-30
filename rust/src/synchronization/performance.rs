@@ -165,12 +165,13 @@ impl SyncPerformanceConfig {
             .clamp(MIN_ATTACHMENT_BATCH_SIZE, MAX_ATTACHMENT_BATCH_SIZE);
         self.max_concurrency = self.max_concurrency.clamp(MIN_CONCURRENCY, MAX_CONCURRENCY);
         self.sync_interval_minutes = match self.sync_interval_minutes {
-            0 | 1 | 5 | 10 | 15 | 30 => self.sync_interval_minutes,
+            0 | 1 | 5 | 10 | 15 | 30 | 60 => self.sync_interval_minutes,
             x if x < 3 => 1,
             x if x < 8 => 5,
             x if x < 13 => 10,
             x if x < 23 => 15,
-            _ => 30,
+            x if x < 45 => 30,
+            _ => 60,
         };
         self.retry_delay_ms = self
             .retry_delay_ms
@@ -270,6 +271,7 @@ impl SyncPerformanceStore {
             10 => "Every 10 minutes",
             15 => "Every 15 minutes",
             30 => "Every 30 minutes",
+            60 => "Every 60 minutes",
             _ => "Every 5 minutes",
         };
         let _ = db.set_setting("sync_interval", interval_label);

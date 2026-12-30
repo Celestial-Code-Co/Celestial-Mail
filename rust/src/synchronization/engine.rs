@@ -540,6 +540,13 @@ impl SyncEngine {
 
             let known_uidls = self.db.get_pop3_known_uidls(account_id).unwrap_or_default();
             let is_initial_pop = known_uidls.is_empty();
+            let max_pipeline_depth = match perf.speed_mode {
+                SyncSpeedMode::Economy => 4,
+                SyncSpeedMode::Balanced => 8,
+                SyncSpeedMode::Fast => 16,
+                SyncSpeedMode::Maximum => 24,
+                SyncSpeedMode::Custom => ((perf.max_concurrency as usize) * 4).clamp(4, 24),
+            };
             let pop_options = Pop3SyncOptions {
                 max_messages: max_messages_per_sync,
                 delete_after_download: pop3_delete_after_download,
@@ -548,6 +555,10 @@ impl SyncEngine {
                 queue_depth: perf.queue_depth(),
                 retry_delay_ms: perf.retry_delay_ms,
                 exponential_backoff: perf.exponential_backoff,
+                max_concurrency: (perf.max_concurrency as usize).clamp(1, 4),
+                enable_pipelining: true,
+                max_pipeline_depth,
+                allow_parallel_connections: self.get_download_speed_limit() == 0,
             };
 
             match CelestialPop3Client::sync_messages_streaming_with_options(

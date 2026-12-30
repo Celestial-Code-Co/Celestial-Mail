@@ -1,10 +1,13 @@
 import 'dart:io';
+import 'dart:ui' as ui;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../core/models/email_message.dart';
 import '../../../core/rust/native_mail_service.dart';
 import '../../../core/theme/celestial_colors.dart';
+import '../../../core/theme/celestial_motion.dart';
+import '../../../core/widgets/celestial_popup.dart';
 
 /// Reusable attachment card component for the reading view and compose previews.
 class CelestialAttachmentCard extends StatefulWidget {
@@ -38,6 +41,21 @@ class _CelestialAttachmentCardState extends State<CelestialAttachmentCard> {
         lower.endsWith('.webp');
   }
 
+  Future<({int width, int height})?> _readImageDimensions(File file) async {
+    try {
+      final bytes = await file.readAsBytes();
+      final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+      final descriptor = await ui.ImageDescriptor.encoded(buffer);
+      final w = descriptor.width;
+      final h = descriptor.height;
+      descriptor.dispose();
+      buffer.dispose();
+      return (width: w, height: h);
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> _handleAttachmentTap(
     BuildContext context,
     EmailAttachment att,
@@ -46,12 +64,19 @@ class _CelestialAttachmentCardState extends State<CelestialAttachmentCard> {
     if (path != null && path.isNotEmpty && await File(path).exists()) {
       if (_isImageAttachment(att) && context.mounted) {
         final palette = CelestialThemePalette.of(context);
+        final file = File(path);
+        final dimsFuture = _readImageDimensions(file);
         await showDialog<void>(
           context: context,
+          barrierColor: Colors.black.withValues(alpha: 0.72),
           builder: (ctx) => Dialog(
             backgroundColor: palette.content,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+              side: BorderSide(color: palette.border),
+            ),
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 760, maxHeight: 620),
+              constraints: const BoxConstraints(maxWidth: 880, maxHeight: 700),
               child: Padding(
                 padding: const EdgeInsets.all(16),
                 child: Column(
@@ -60,46 +85,92 @@ class _CelestialAttachmentCardState extends State<CelestialAttachmentCard> {
                     Row(
                       children: [
                         Expanded(
-                          child: Text(
-                            '${att.fileName} · ${att.formattedSize}',
-                            style: TextStyle(
-                              color: palette.text,
-                              fontWeight: FontWeight.w600,
-                            ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                att.fileName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: palette.text,
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: 13.5,
+                                ),
+                              ),
+                              FutureBuilder<({int width, int height})?>(
+                                future: dimsFuture,
+                                builder: (_, snap) {
+                                  final dims = snap.data;
+                                  final meta = [
+                                    att.formattedSize,
+                                    att.mimeType,
+                                    if (dims != null)
+                                      '${dims.width} × ${dims.height} px',
+                                  ].join(' · ');
+                                  return Text(
+                                    meta,
+                                    style: TextStyle(
+                                      color: palette.muted,
+                                      fontSize: 11.2,
+                                    ),
+                                  );
+                                },
+                              ),
+                            ],
                           ),
                         ),
-                        TextButton(
+                        const SizedBox(width: 8),
+                        OutlinedButton.icon(
                           onPressed: () {
                             Navigator.pop(ctx);
                             widget.onSaveAs?.call();
                           },
-                          child: const Text('Save as…'),
+                          icon: const Icon(Icons.download_outlined, size: 15),
+                          label: const Text('Save original…'),
                         ),
+                        const SizedBox(width: 4),
                         IconButton(
                           icon: Icon(Icons.close, color: palette.muted),
                           onPressed: () => Navigator.pop(ctx),
                         ),
                       ],
                     ),
-                    const SizedBox(height: 10),
+                    const SizedBox(height: 12),
                     Flexible(
-                      child: Image.file(
-                        File(path),
-                        fit: BoxFit.contain,
-                        errorBuilder: (_, _, _) => Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.broken_image_outlined,
-                              size: 48,
-                              color: palette.muted,
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(10),
+                        child: ColoredBox(
+                          color: palette.isAmoled
+                              ? const Color(0xFF000000)
+                              : palette.soft,
+                          child: InteractiveViewer(
+                            minScale: 0.5,
+                            maxScale: 5.0,
+                            child: Image.file(
+                              file,
+                              fit: BoxFit.contain,
+                              filterQuality: FilterQuality.high,
+                              errorBuilder: (_, _, _) => Padding(
+                                padding: const EdgeInsets.all(24),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.broken_image_outlined,
+                                      size: 48,
+                                      color: palette.muted,
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Text(
+                                      'Image file could not be decoded or is corrupted.',
+                                      style: TextStyle(color: palette.muted),
+                                    ),
+                                  ],
+                                ),
+                              ),
                             ),
-                            const SizedBox(height: 8),
-                            Text(
-                              'Image file could not be decoded or is corrupted.',
-                              style: TextStyle(color: palette.muted),
-                            ),
-                          ],
+                          ),
                         ),
                       ),
                     ),
@@ -144,20 +215,24 @@ class _CelestialAttachmentCardState extends State<CelestialAttachmentCard> {
       child: GestureDetector(
         onTap: () => _handleAttachmentTap(context, att),
         onSecondaryTapDown: (details) async {
-          final action = await showMenu<String>(
+          final action = await showCelestialContextMenu<String>(
             context: context,
-            position: RelativeRect.fromLTRB(
-              details.globalPosition.dx,
-              details.globalPosition.dy,
-              details.globalPosition.dx,
-              details.globalPosition.dy,
-            ),
+            position: details.globalPosition,
             items: const [
-              PopupMenuItem(value: 'open', child: Text('Open')),
-              PopupMenuItem(value: 'save', child: Text('Save as…')),
-              PopupMenuItem(
+              CelestialMenuItem(
+                value: 'open',
+                label: 'Open',
+                icon: Icons.open_in_new_rounded,
+              ),
+              CelestialMenuItem(
+                value: 'save',
+                label: 'Save original as…',
+                icon: Icons.download_outlined,
+              ),
+              CelestialMenuItem(
                 value: 'copy',
-                child: Text('Copy file to clipboard'),
+                label: 'Copy file to clipboard',
+                icon: Icons.copy_rounded,
               ),
             ],
           );
@@ -173,7 +248,9 @@ class _CelestialAttachmentCardState extends State<CelestialAttachmentCard> {
           message: isAvailable
               ? 'Open ${att.fileName}'
               : 'Not yet saved locally',
-          child: Container(
+          child: AnimatedContainer(
+            duration: CelestialMotion.resolve(context, CelestialMotion.fast),
+            curve: CelestialMotion.enter,
             width: 248,
             padding: const EdgeInsets.all(11),
             decoration: BoxDecoration(
@@ -204,7 +281,9 @@ class _CelestialAttachmentCardState extends State<CelestialAttachmentCard> {
                           File(att.localPath!),
                           width: 36,
                           height: 36,
+                          cacheWidth: 108,
                           fit: BoxFit.cover,
+                          filterQuality: FilterQuality.medium,
                           errorBuilder: (_, _, _) => Icon(
                             Icons.broken_image_outlined,
                             size: 19,

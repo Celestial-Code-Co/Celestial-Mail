@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
@@ -170,7 +170,7 @@ class _SyncDiagnosticsDialogState extends ConsumerState<SyncDiagnosticsDialog> {
               Padding(
                 padding: const EdgeInsets.only(bottom: 12),
                 child: DropdownButtonFormField<String>(
-                  value: _selectedAccountId,
+                  initialValue: _selectedAccountId,
                   decoration: const InputDecoration(labelText: 'Account'),
                   items: widget.accounts
                       .map(
@@ -234,7 +234,7 @@ class _SyncDiagnosticsDialogState extends ConsumerState<SyncDiagnosticsDialog> {
                   : ListView.separated(
                       shrinkWrap: true,
                       itemCount: _records.length,
-                      separatorBuilder: (_, __) => const SizedBox(height: 10),
+                      separatorBuilder: (_, _) => const SizedBox(height: 10),
                       itemBuilder: (context, index) {
                         final record = _records[index];
                         final hasFailure =

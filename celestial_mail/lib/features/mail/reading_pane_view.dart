@@ -3,7 +3,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_html/flutter_html.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -367,49 +367,144 @@ class _ReadingPaneViewState extends ConsumerState<ReadingPaneView> {
         .setSetting('remote_image_allowlist', jsonEncode(updated.toList()));
   }
 
-  Future<void> _saveAttachmentAs(EmailAttachment att) async {
+  String _safeAttachmentFilename(String rawName, String mimeType) {
+    final cleaned = rawName
+        .replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1F]'), '_')
+        .trim()
+        .replaceAll(RegExp(r'^\.+|\.+$'), '');
+    final base = cleaned.isEmpty ? 'attachment' : cleaned;
+    final dot = base.lastIndexOf('.');
+    final hasExt = dot > 0 && base.length - dot - 1 <= 8;
+    if (hasExt) return base;
+    final ext = switch (mimeType.trim().toLowerCase()) {
+      'image/jpeg' || 'image/jpg' => 'jpg',
+      'image/png' => 'png',
+      'image/gif' => 'gif',
+      'image/webp' => 'webp',
+      'application/pdf' => 'pdf',
+      'application/zip' => 'zip',
+      'text/calendar' => 'ics',
+      'text/plain' => 'txt',
+      _ => null,
+    };
+    return ext != null ? '$base.$ext' : base;
+  }
+
+  Future<String> _uniqueDestPath(String destDir, String fileName) async {
+    var candidate = '$destDir${Platform.pathSeparator}$fileName';
+    if (!await File(candidate).exists()) return candidate;
+    final dot = fileName.lastIndexOf('.');
+    final stem = dot > 0 ? fileName.substring(0, dot) : fileName;
+    final ext = dot > 0 ? fileName.substring(dot) : '';
+    for (var i = 1; i < 1000; i++) {
+      candidate = '$destDir${Platform.pathSeparator}$stem ($i)$ext';
+      if (!await File(candidate).exists()) return candidate;
+    }
+    return candidate;
+  }
+
+  Future<String?> _writeAttachmentOriginalToDir(
+    EmailAttachment att,
+    String destDir,
+  ) async {
+    final safeName = _safeAttachmentFilename(att.fileName, att.mimeType);
+    final destPath = await _uniqueDestPath(destDir, safeName);
     final srcPath = att.localPath;
-    if (srcPath == null || srcPath.isEmpty || !await File(srcPath).exists()) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              'Attachment "${att.fileName}" is not downloaded yet.',
-            ),
-          ),
+
+    if (srcPath != null && srcPath.isNotEmpty && await File(srcPath).exists()) {
+      final srcFile = File(srcPath);
+      final srcLen = await srcFile.length();
+      if (srcLen == 0) {
+        throw StateError('Attachment "${att.fileName}" is empty on disk.');
+      }
+      await srcFile.copy(destPath);
+      final outLen = await File(destPath).length();
+      if (outLen != srcLen) {
+        await File(destPath).delete().catchError((_) => File(destPath));
+        throw StateError(
+          'Integrity mismatch saving "${att.fileName}" (expected $srcLen bytes, wrote $outLen bytes).',
         );
       }
-      return;
+      return destPath;
     }
-    final targetDir = await ref.read(mailRepositoryProvider).pickLocalFile();
-    final destDir = targetDir != null
-        ? File(targetDir).parent.path
-        : '${Platform.environment['USERPROFILE'] ?? Directory.current.path}\\Downloads';
-    final destPath = '$destDir${Platform.pathSeparator}${att.fileName}';
-    await File(srcPath).copy(destPath);
-    if (mounted) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('Saved to $destPath')));
+
+    // Fallback to encrypted .cst blob store when loose file path is missing.
+    final blob = await NativeMailService.instance.readCstAttachment(att.id);
+    final b64 = blob['data_base64'] as String? ?? '';
+    final bytes = base64Decode(b64);
+    if (bytes.isEmpty) {
+      throw StateError('Attachment "${att.fileName}" contains no bytes.');
+    }
+    final resolvedMime = (blob['content_type'] as String?) ?? att.mimeType;
+    final finalPath = destPath ==
+            '$destDir${Platform.pathSeparator}$safeName'
+        ? await _uniqueDestPath(
+            destDir,
+            _safeAttachmentFilename(att.fileName, resolvedMime),
+          )
+        : destPath;
+    final outFile = File(finalPath);
+    await outFile.writeAsBytes(bytes, flush: true);
+    final outLen = await outFile.length();
+    if (outLen != bytes.length) {
+      await outFile.delete().catchError((_) => outFile);
+      throw StateError(
+        'Integrity mismatch saving "${att.fileName}" (expected ${bytes.length} bytes, wrote $outLen bytes).',
+      );
+    }
+    return finalPath;
+  }
+
+  Future<void> _saveAttachmentAs(EmailAttachment att) async {
+    try {
+      final pickedDir = await NativeMailService.instance.pickLocalDirectory();
+      final destDir = (pickedDir != null && pickedDir.trim().isNotEmpty)
+          ? pickedDir.trim()
+          : '${Platform.environment['USERPROFILE'] ?? Directory.current.path}${Platform.pathSeparator}Downloads';
+      await Directory(destDir).create(recursive: true);
+      final savedPath = await _writeAttachmentOriginalToDir(att, destDir);
+      if (mounted && savedPath != null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Saved original to $savedPath')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not save "${att.fileName}": $e')),
+        );
+      }
     }
   }
 
   Future<void> _saveAllAttachments(List<EmailAttachment> atts) async {
+    final pickedDir = await NativeMailService.instance.pickLocalDirectory();
     final storageRoot = NativeMailService.instance.storageRoot;
-    final baseDir = (storageRoot != null && storageRoot.trim().isNotEmpty)
-        ? '$storageRoot\\Downloads\\Attachments'
-        : '${Platform.environment['USERPROFILE'] ?? Directory.current.path}\\Downloads\\CelestialAttachments';
+    final baseDir = (pickedDir != null && pickedDir.trim().isNotEmpty)
+        ? pickedDir.trim()
+        : ((storageRoot != null && storageRoot.trim().isNotEmpty)
+              ? '$storageRoot${Platform.pathSeparator}Downloads${Platform.pathSeparator}Attachments'
+              : '${Platform.environment['USERPROFILE'] ?? Directory.current.path}${Platform.pathSeparator}Downloads${Platform.pathSeparator}CelestialAttachments');
     await Directory(baseDir).create(recursive: true);
     int saved = 0;
+    int failed = 0;
     for (final att in atts) {
-      final p = att.localPath;
-      if (p != null && p.isNotEmpty && await File(p).exists()) {
-        await File(p).copy('$baseDir${Platform.pathSeparator}${att.fileName}');
-        saved++;
+      try {
+        final path = await _writeAttachmentOriginalToDir(att, baseDir);
+        if (path != null) saved++;
+      } catch (_) {
+        failed++;
       }
     }
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Saved $saved attachment(s) to $baseDir')),
+        SnackBar(
+          content: Text(
+            failed == 0
+                ? 'Saved $saved attachment(s) to $baseDir'
+                : 'Saved $saved attachment(s) to $baseDir ($failed failed)',
+          ),
+        ),
       );
     }
   }

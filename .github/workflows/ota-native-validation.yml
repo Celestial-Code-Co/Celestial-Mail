@@ -1,0 +1,75 @@
+name: OTA Native Platform Validation
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "rust/Cargo.toml"
+      - "rust/Cargo.lock"
+      - "rust/src/updates/**"
+      - "rust/tests/ota_update_test.rs"
+      - "scripts/ota/**"
+      - "celestial_mail/lib/core/updates/**"
+      - "celestial_mail/test/ota_update_test.dart"
+      - ".github/workflows/ota-native-validation.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  windows-native-ota:
+    name: Windows x64 (Credential Manager / DPAPI)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Rust formatting and OTA unit/integration tests
+        run: |
+          cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+          cargo test --manifest-path rust/Cargo.toml --lib updates::
+          cargo test --manifest-path rust/Cargo.toml --test ota_update_test
+
+      - name: Live Windows Credential Manager round-trip
+        run: cargo test --manifest-path rust/Cargo.toml --test ota_update_test live_os_keyring_anchor_trust_store_roundtrip -- --ignored --nocapture
+
+      - name: Flutter analyze and OTA widget/unit tests
+        working-directory: celestial_mail
+        run: |
+          flutter pub get
+          flutter analyze --no-pub
+          flutter test --no-pub test/ota_update_test.dart
+
+  linux-native-ota:
+    name: Linux x64 (Secret Service / D-Bus)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Linux dependencies (Secret Service test harness)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libsqlite3-dev dbus-x11 gnome-keyring
+
+      - name: Compile and run OTA tests (no D-Bus -> unauthenticated_local degradation)
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --lib
+          cargo test --manifest-path rust/Cargo.toml --lib updates::
+          cargo test --manifest-path rust/Cargo.toml --test ota_update_test
+
+      - name: Live Linux Secret Service round-trip (unlocked gnome-keyring-daemon)
+        run: |
+          dbus-run-session -- bash -c '
+            printf "ci-test-pass\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            cargo test --manifest-path rust/Cargo.toml --test ota_update_test live_os_keyring_anchor_trust_store_roundtrip -- --ignored --nocapture
+          '

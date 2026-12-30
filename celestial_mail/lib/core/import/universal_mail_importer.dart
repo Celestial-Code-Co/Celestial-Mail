@@ -618,8 +618,9 @@ class UniversalMailImporter implements MailClientImporter {
   String _folderNameFor(String filePath, String root, String extension) {
     final relativeDirectory = _relativePath(root, File(filePath).parent.path);
     if (extension == '.eml' || extension == '.emlx') {
-      if (relativeDirectory.isEmpty || relativeDirectory == '.')
+      if (relativeDirectory.isEmpty || relativeDirectory == '.') {
         return 'Imported Mail';
+      }
       final segments = relativeDirectory.split(Platform.pathSeparator);
       if (segments.last.toLowerCase() == 'messages') segments.removeLast();
       for (var index = 0; index < segments.length; index++) {

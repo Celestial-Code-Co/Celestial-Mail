@@ -1,7 +1,9 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/models/receiving_config.dart';
 import '../../core/theme/celestial_colors.dart';
+import '../../core/widgets/celestial_popup.dart';
 import '../mail/mail_provider.dart';
 
 /// Real backend-connected `Settings → Mail → Receiving & Sync Performance` panel.
@@ -143,16 +145,17 @@ class _ReceivingSyncSettingsCardState
       _statusMessage = null;
     });
     try {
-      final res = await ref
-          .read(mailRepositoryProvider)
-          .getSyncPerformanceConfig(_selectedAccountId);
+      final notifier = ref.read(receivingConfigProvider.notifier);
+      final loaded = _selectedAccountId.isEmpty
+          ? (
+              config: await notifier.loadGlobal(),
+              hasOverride: false,
+            )
+          : await notifier.loadAccount(_selectedAccountId);
       if (!mounted) return;
-      final cfg = Map<String, dynamic>.from(
-        (res['config'] as Map?) ?? const {},
-      );
       setState(() {
-        _hasOverride = res['has_override'] == true;
-        _applyMap(cfg);
+        _hasOverride = loaded.hasOverride;
+        _applyMap(loaded.config.toMap());
         _loading = false;
       });
     } catch (e) {
@@ -171,22 +174,31 @@ class _ReceivingSyncSettingsCardState
       _statusMessage = null;
     });
     try {
-      final repo = ref.read(mailRepositoryProvider);
-      final res = await repo.setSyncPerformanceConfig(
-        accountId: _selectedAccountId.isEmpty ? null : _selectedAccountId,
-        config: clearOverride ? null : _toMap(),
-      );
+      final notifier = ref.read(receivingConfigProvider.notifier);
+      final savedCfg = clearOverride
+          ? await notifier.clearAccountOverride(_selectedAccountId)
+          : (_selectedAccountId.isEmpty
+                ? await notifier.saveGlobal(
+                    ReceivingPerformanceConfig.fromMap(_toMap()),
+                  )
+                : await notifier.saveAccountOverride(
+                    _selectedAccountId,
+                    ReceivingPerformanceConfig.fromMap(_toMap()),
+                  ));
       if (!mounted) return;
-      final savedCfg = Map<String, dynamic>.from(
-        (res['config'] as Map?) ?? _toMap(),
-      );
+      final freqLabel = ref
+          .read(receivingConfigProvider)
+          .globalConfig
+          .frequency
+          .label;
+      ref.read(mailProvider.notifier).applyMailSetting('sync_interval', freqLabel);
       setState(() {
-        _hasOverride = res['has_override'] == true;
-        _applyMap(savedCfg);
+        _hasOverride = !clearOverride && _selectedAccountId.isNotEmpty;
+        _applyMap(savedCfg.toMap());
         _saving = false;
         _statusMessage = clearOverride
             ? 'Account now inherits global receiving settings.'
-            : 'Saved. Changes apply to subsequent synchronization batches.';
+            : 'Saved. Changes apply immediately and on subsequent sync batches.';
       });
     } catch (e) {
       if (!mounted) return;
@@ -294,29 +306,26 @@ class _ReceivingSyncSettingsCardState
                 ),
                 const SizedBox(width: 12),
                 Expanded(
-                  child: DropdownButtonFormField<String>(
-                    isExpanded: true,
-                    initialValue: accounts.any((a) => a.id == _selectedAccountId)
+                  child: CelestialDropdown<String>(
+                    expanded: true,
+                    value: accounts.any((a) => a.id == _selectedAccountId)
                         ? _selectedAccountId
                         : '',
-                    decoration: _dec(palette),
-                    items: [
-                      const DropdownMenuItem(
+                    options: [
+                      const CelestialDropdownOption(
                         value: '',
-                        child: Text('Global default (all accounts)'),
+                        label: 'Global default (all accounts)',
+                        icon: Icons.public_rounded,
                       ),
                       ...accounts.map(
-                        (a) => DropdownMenuItem(
+                        (a) => CelestialDropdownOption(
                           value: a.id,
-                          child: Text(
-                            a.emailAddress,
-                            overflow: TextOverflow.ellipsis,
-                          ),
+                          label: a.emailAddress,
+                          icon: Icons.mail_outline_rounded,
                         ),
                       ),
                     ],
                     onChanged: (v) {
-                      if (v == null) return;
                       _selectedAccountId = v;
                       _load();
                     },
@@ -500,23 +509,19 @@ class _ReceivingSyncSettingsCardState
                         ),
                       ),
                       const SizedBox(height: 6),
-                      DropdownButtonFormField<int>(
-                        isExpanded: true,
-                        initialValue: const [0, 1, 5, 10, 15, 30]
-                                .contains(_syncIntervalMinutes)
-                            ? _syncIntervalMinutes
-                            : 5,
-                        decoration: _dec(palette),
-                        items: const [
-                          DropdownMenuItem(value: 1, child: Text('Every 1 minute')),
-                          DropdownMenuItem(value: 5, child: Text('Every 5 minutes')),
-                          DropdownMenuItem(value: 10, child: Text('Every 10 minutes')),
-                          DropdownMenuItem(value: 15, child: Text('Every 15 minutes')),
-                          DropdownMenuItem(value: 30, child: Text('Every 30 minutes')),
-                          DropdownMenuItem(value: 0, child: Text('Manual only')),
+                      CelestialDropdown<int>(
+                        expanded: true,
+                        value: ReceivingFrequency.fromMinutes(
+                          _syncIntervalMinutes,
+                        ).minutes,
+                        options: [
+                          for (final freq in ReceivingFrequency.values)
+                            CelestialDropdownOption(
+                              value: freq.minutes,
+                              label: freq.label,
+                            ),
                         ],
                         onChanged: (v) {
-                          if (v == null) return;
                           setState(() => _syncIntervalMinutes = v);
                           _save();
                         },
@@ -578,22 +583,31 @@ class _ReceivingSyncSettingsCardState
             Row(
               children: [
                 Expanded(
-                  child: DropdownButtonFormField<String>(
-                    isExpanded: true,
-                    initialValue: _attachmentPriority,
-                    decoration: _dec(palette).copyWith(
-                      labelText: 'Attachment download priority',
-                    ),
-                    items: const [
-                      DropdownMenuItem(value: 'low', child: Text('Low')),
-                      DropdownMenuItem(value: 'normal', child: Text('Normal')),
-                      DropdownMenuItem(value: 'high', child: Text('High')),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Attachment download priority',
+                        style: TextStyle(color: palette.muted, fontSize: 11),
+                      ),
+                      const SizedBox(height: 5),
+                      CelestialDropdown<String>(
+                        expanded: true,
+                        value: _attachmentPriority,
+                        options: const [
+                          CelestialDropdownOption(value: 'low', label: 'Low'),
+                          CelestialDropdownOption(
+                            value: 'normal',
+                            label: 'Normal',
+                          ),
+                          CelestialDropdownOption(value: 'high', label: 'High'),
+                        ],
+                        onChanged: (v) {
+                          setState(() => _attachmentPriority = v);
+                          _save();
+                        },
+                      ),
                     ],
-                    onChanged: (v) {
-                      if (v == null) return;
-                      setState(() => _attachmentPriority = v);
-                      _save();
-                    },
                   ),
                 ),
                 const SizedBox(width: 12),

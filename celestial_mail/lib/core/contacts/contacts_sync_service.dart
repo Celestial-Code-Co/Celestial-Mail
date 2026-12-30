@@ -34,10 +34,9 @@ class ContactsSyncService {
   ContactsSyncService({
     http.Client? client,
     NativeMailService? native,
-    String? storageRootOverride,
+    this._storageRootOverride,
   }) : _client = client ?? http.Client(),
-       _native = native ?? NativeMailService.instance,
-       _storageRootOverride = storageRootOverride;
+       _native = native ?? NativeMailService.instance;
 
   static bool supportsAccount(EmailAccount acc) {
     if (!acc.isActive || !acc.hasCredentials || acc.isGoogleAccount) {

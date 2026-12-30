@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:celestial_mail/core/models/calendar_event.dart';
@@ -159,6 +159,15 @@ Future<(ServerSocket, int)> _startControlledPop3Server(int messageCount) async {
         final upper = rawLine.trim().toUpperCase();
         if (upper.startsWith('USER ') || upper.startsWith('PASS ')) {
           socket.write('+OK\r\n');
+        } else if (upper == 'CAPA') {
+          socket.write('+OK Capability list follows\r\nUSER\r\nUIDL\r\n.\r\n');
+        } else if (upper == 'LIST') {
+          final listBuf = StringBuffer('+OK\r\n');
+          for (int i = 1; i <= messageCount; i++) {
+            listBuf.write('$i 160\r\n');
+          }
+          listBuf.write('.\r\n');
+          socket.write(listBuf.toString());
         } else if (upper == 'UIDL') {
           socket.write(uidlReply);
         } else if (upper.startsWith('RETR ')) {
@@ -174,6 +183,8 @@ Future<(ServerSocket, int)> _startControlledPop3Server(int messageCount) async {
         } else if (upper == 'QUIT') {
           socket.write('+OK Bye\r\n');
           socket.close();
+        } else {
+          socket.write('-ERR Unknown command\r\n');
         }
       }
     });

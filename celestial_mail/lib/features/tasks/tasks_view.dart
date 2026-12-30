@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
@@ -536,8 +536,9 @@ class _TasksViewState extends ConsumerState<TasksView> {
                                             firstDate: DateTime(2020),
                                             lastDate: DateTime(2035),
                                           );
-                                          if (picked != null)
+                                          if (picked != null) {
                                             setState(() => _dueDate = picked);
+                                          }
                                         },
                                         child: Container(
                                           height: 38,

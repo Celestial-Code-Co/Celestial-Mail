@@ -1,9 +1,11 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../theme/celestial_colors.dart';
+import '../theme/theme_provider.dart';
 import 'celestial_components.dart';
+import 'celestial_popup.dart';
 import '../../features/mail/mail_provider.dart';
 import '../../features/navigation/navigation_provider.dart';
 
@@ -278,11 +280,17 @@ class _ActionHeaderBarState extends ConsumerState<ActionHeaderBar> {
       }
     });
 
+    final themeSettings = ref.watch(themeSettingsProvider);
+    final headerBg = themeSettings.panelColor(
+      palette,
+      palette.page,
+      showWallpaperInArea: true,
+    );
     return Container(
       height: 46,
       padding: const EdgeInsets.only(left: 14),
       decoration: BoxDecoration(
-        color: palette.page.withValues(alpha: 0.78),
+        color: headerBg,
         border: Border(bottom: BorderSide(color: palette.border, width: 1.0)),
       ),
       child: Row(
@@ -385,78 +393,48 @@ class _ActionHeaderBarState extends ConsumerState<ActionHeaderBar> {
               const SizedBox(width: 4),
 
               // Reading Pane Layout Switcher (Right / Bottom / Hidden)
-              PopupMenuButton<String>(
-                tooltip: 'Reading pane layout',
-                color: palette.content,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(10),
-                  side: BorderSide(color: palette.border),
-                ),
-                onSelected: (layout) {
-                  ref.read(mailProvider.notifier).setReadingPaneLayout(layout);
-                },
-                itemBuilder: (context) {
-                  final activeLayout = !mailState.isReadingPaneVisible
-                      ? 'Hidden'
-                      : mailState.readingPaneLayout;
-                  return [
-                    for (final item in const [
-                      ('Right', 'Split right', Icons.view_sidebar_outlined),
-                      ('Bottom', 'Split bottom', Icons.view_agenda_outlined),
-                      ('Hidden', 'Hide reading pane', Icons.web_asset_off_outlined),
-                    ])
-                      PopupMenuItem<String>(
-                        value: item.$1,
-                        child: Row(
-                          children: [
-                            Icon(
-                              item.$3,
-                              size: 16,
-                              color: activeLayout == item.$1
-                                  ? palette.accent
-                                  : palette.muted,
-                            ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Text(
-                                item.$2,
-                                style: TextStyle(
-                                  color: palette.text,
-                                  fontSize: 12.5,
-                                  fontWeight: activeLayout == item.$1
-                                      ? FontWeight.w600
-                                      : FontWeight.w400,
-                                ),
-                              ),
-                            ),
-                            if (activeLayout == item.$1)
-                              Icon(
-                                Icons.check_rounded,
-                                size: 15,
-                                color: palette.accent,
-                              ),
-                          ],
+              Builder(
+                builder: (btnCtx) => _HeaderIconButton(
+                  icon: !mailState.isReadingPaneVisible ||
+                          mailState.readingPaneLayout == 'Hidden'
+                      ? Icons.view_stream_outlined
+                      : (mailState.readingPaneLayout == 'Bottom'
+                            ? Icons.view_agenda_outlined
+                            : Icons.view_sidebar_outlined),
+                  tooltip: 'Reading pane layout',
+                  onTap: () async {
+                    final box = btnCtx.findRenderObject() as RenderBox?;
+                    final pos = box != null
+                        ? box.localToGlobal(Offset(0, box.size.height + 4))
+                        : Offset.zero;
+                    final layout = await showCelestialContextMenu<String>(
+                      context: btnCtx,
+                      position: pos,
+                      minWidth: 188,
+                      items: const [
+                        CelestialMenuItem(
+                          value: 'Right',
+                          label: 'Split right',
+                          icon: Icons.view_sidebar_outlined,
                         ),
-                      ),
-                  ];
-                },
-                child: Container(
-                  width: 34,
-                  height: 34,
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  alignment: Alignment.center,
-                  child: Icon(
-                    !mailState.isReadingPaneVisible ||
-                            mailState.readingPaneLayout == 'Hidden'
-                        ? Icons.view_stream_outlined
-                        : (mailState.readingPaneLayout == 'Bottom'
-                              ? Icons.view_agenda_outlined
-                              : Icons.view_sidebar_outlined),
-                    size: 18,
-                    color: palette.muted,
-                  ),
+                        CelestialMenuItem(
+                          value: 'Bottom',
+                          label: 'Split bottom',
+                          icon: Icons.view_agenda_outlined,
+                        ),
+                        CelestialMenuItem(
+                          value: 'Hidden',
+                          label: 'Hide reading pane',
+                          icon: Icons.web_asset_off_outlined,
+                        ),
+                      ],
+                    );
+                    if (layout != null && mounted) {
+                      ref
+                          .read(mailProvider.notifier)
+                          .setReadingPaneLayout(layout);
+                    }
+                  },
                 ),
               ),
 

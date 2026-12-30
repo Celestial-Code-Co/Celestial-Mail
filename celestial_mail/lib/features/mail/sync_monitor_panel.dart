@@ -1,8 +1,9 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/models/sync_status.dart';
 import '../../core/theme/celestial_colors.dart';
+import '../../core/theme/theme_provider.dart';
 import '../navigation/navigation_provider.dart';
 import '../accounts/sync_diagnostics_dialog.dart';
 import 'mail_provider.dart';
@@ -27,6 +28,12 @@ class SyncStatusBarArea extends ConsumerWidget {
         : palette.statusOnline;
     final fraction = progress.progressFraction;
 
+    final themeSettings = ref.watch(themeSettingsProvider);
+    final statusBarBg = themeSettings.panelColor(
+      palette,
+      palette.page,
+      showWallpaperInArea: true,
+    );
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -37,7 +44,7 @@ class SyncStatusBarArea extends ConsumerWidget {
           height: 26,
           padding: const EdgeInsets.symmetric(horizontal: 14),
           decoration: BoxDecoration(
-            color: palette.page,
+            color: statusBarBg,
             border: Border(top: BorderSide(color: palette.border, width: 0.8)),
           ),
           child: Row(
@@ -96,13 +103,21 @@ class SyncStatusBarArea extends ConsumerWidget {
                 if (progress.messagesDiscovered > 0)
                   Padding(
                     padding: const EdgeInsets.only(right: 8),
-                    child: Text(
-                      '${progress.messagesDownloaded}/${progress.messagesDiscovered}',
-                      style: TextStyle(
-                        color: palette.textSecondary,
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w600,
-                        fontFeatures: const [FontFeature.tabularFigures()],
+                    child: TweenAnimationBuilder<int>(
+                      tween: IntTween(
+                        begin: progress.messagesDownloaded,
+                        end: progress.messagesDownloaded,
+                      ),
+                      duration: const Duration(milliseconds: 220),
+                      curve: Curves.easeOutCubic,
+                      builder: (context, downloaded, child) => Text(
+                        '$downloaded/${progress.messagesDiscovered}',
+                        style: TextStyle(
+                          color: palette.textSecondary,
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
                       ),
                     ),
                   ),
@@ -111,10 +126,18 @@ class SyncStatusBarArea extends ConsumerWidget {
                   height: 4,
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(2),
-                    child: LinearProgressIndicator(
-                      value: fraction,
-                      backgroundColor: palette.border,
-                      valueColor: AlwaysStoppedAnimation<Color>(palette.accent),
+                    child: TweenAnimationBuilder<double>(
+                      tween: Tween<double>(
+                        begin: 0,
+                        end: (fraction ?? 0).clamp(0.0, 1.0),
+                      ),
+                      duration: const Duration(milliseconds: 260),
+                      curve: Curves.easeOutCubic,
+                      builder: (context, value, child) => LinearProgressIndicator(
+                        value: value,
+                        backgroundColor: palette.border,
+                        valueColor: AlwaysStoppedAnimation<Color>(palette.accent),
+                      ),
                     ),
                   ),
                 ),
@@ -593,11 +616,19 @@ class _SyncMonitorExpandedPanel extends ConsumerWidget {
           // Progress Bar
           ClipRRect(
             borderRadius: BorderRadius.circular(3),
-            child: LinearProgressIndicator(
-              value: mailState.isSyncing ? progressValue : (isDone ? 1.0 : 0.0),
-              minHeight: 5,
-              backgroundColor: palette.soft,
-              valueColor: AlwaysStoppedAnimation<Color>(phaseColor),
+            child: TweenAnimationBuilder<double>(
+              tween: Tween<double>(
+                begin: 0,
+                end: mailState.isSyncing ? (progressValue ?? 0) : (isDone ? 1.0 : 0.0),
+              ),
+              duration: const Duration(milliseconds: 300),
+              curve: Curves.easeOutCubic,
+              builder: (context, value, child) => LinearProgressIndicator(
+                value: value.clamp(0.0, 1.0),
+                minHeight: 5,
+                backgroundColor: palette.soft,
+                valueColor: AlwaysStoppedAnimation<Color>(phaseColor),
+              ),
             ),
           ),
 
@@ -686,6 +717,17 @@ class _SyncMonitorExpandedPanel extends ConsumerWidget {
                             error: p.failedMessages > 0,
                           ),
                           _MetricCell(
+                            label: 'Retried',
+                            value: '${p.retriedMessages}',
+                            palette: palette,
+                            highlight: p.retriedMessages > 0,
+                          ),
+                          _MetricCell(
+                            label: 'Messages/sec',
+                            value: p.messagesPerSecond.toStringAsFixed(2),
+                            palette: palette,
+                          ),
+                          _MetricCell(
                             label: 'Download speed',
                             value: SyncProgressSnapshot.formatThroughput(
                               p.currentBytesPerSec,
@@ -715,6 +757,20 @@ class _SyncMonitorExpandedPanel extends ConsumerWidget {
                             value: SyncProgressSnapshot.formatBytes(
                               p.totalBytesDownloaded,
                             ),
+                            palette: palette,
+                          ),
+                          _MetricCell(
+                            label: 'Remaining bytes',
+                            value: p.remainingBytes != null
+                                ? SyncProgressSnapshot.formatBytes(p.remainingBytes!)
+                                : 'Measuring',
+                            palette: palette,
+                          ),
+                          _MetricCell(
+                            label: 'Last network request',
+                            value: p.networkRequestDurationMs > 0
+                                ? '${p.networkRequestDurationMs} ms'
+                                : '--',
                             palette: palette,
                           ),
                           _MetricCell(
@@ -897,7 +953,7 @@ class _SyncMonitorExpandedPanel extends ConsumerWidget {
 
   static String _formatTimestamp(int ms) {
     final dt = DateTime.fromMillisecondsSinceEpoch(ms).toLocal();
-    final two = (int v) => v.toString().padLeft(2, '0');
+    String two(int v) => v.toString().padLeft(2, '0');
     return '${dt.year}-${two(dt.month)}-${two(dt.day)} ${two(dt.hour)}:${two(dt.minute)}';
   }
 }

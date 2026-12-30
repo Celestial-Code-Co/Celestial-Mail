@@ -757,27 +757,31 @@ async fn https_get_with_redirects(
     initial_url: &str,
     max_redirects: u8,
 ) -> Result<Option<String>, String> {
-    let mut url = initial_url.to_string();
+    let mut url = url::Url::parse(initial_url.trim())
+        .map_err(|e| format!("Invalid autoconfig URL '{initial_url}': {e}"))?;
     for _ in 0..=max_redirects {
-        let (use_tls, rest) = if let Some(r) = url.strip_prefix("https://") {
-            (true, r)
-        } else if let Some(r) = url.strip_prefix("http://") {
-            (false, r)
-        } else {
-            return Err("Unsupported autoconfig URL scheme.".to_string());
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err("Autoconfig URL must not contain credentials.".to_string());
+        }
+        let use_tls = match url.scheme() {
+            "https" => true,
+            "http" => false,
+            other => return Err(format!("Unsupported autoconfig URL scheme '{other}'.")),
         };
-        let (authority, path_and_query) = match rest.find('/') {
-            Some(idx) => (&rest[..idx], &rest[idx..]),
-            None => (rest, "/"),
+        let host = url
+            .host_str()
+            .ok_or_else(|| "Autoconfig URL is missing host.".to_string())?
+            .to_string();
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| "Invalid port in autoconfig URL.".to_string())?;
+        let authority = match url.port() {
+            Some(p) => format!("{host}:{p}"),
+            None => host.clone(),
         };
-        let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
-            (
-                h.to_string(),
-                p.parse::<u16>()
-                    .map_err(|_| "Invalid port in autoconfig URL")?,
-            )
-        } else {
-            (authority.to_string(), if use_tls { 443 } else { 80 })
+        let path_and_query = match url.query() {
+            Some(q) => format!("{}?{q}", url.path()),
+            None => url.path().to_string(),
         };
 
         let request = format!(
@@ -844,19 +848,16 @@ async fn https_get_with_redirects(
                 .find(|l| l.to_ascii_lowercase().starts_with("location:"))
                 .map(|l| l[9..].trim())
             {
-                url = if loc.starts_with("http://") || loc.starts_with("https://") {
-                    loc.to_string()
-                } else {
-                    format!(
-                        "{}://{authority}{}",
-                        if use_tls { "https" } else { "http" },
-                        if loc.starts_with('/') {
-                            loc.to_string()
-                        } else {
-                            format!("/{loc}")
-                        }
-                    )
-                };
+                let next_url = url
+                    .join(loc)
+                    .map_err(|e| format!("Invalid autoconfig redirect URL '{loc}': {e}"))?;
+                if use_tls && next_url.scheme() == "http" {
+                    return Err(
+                        "Refusing insecure HTTPS-to-HTTP redirect during autoconfig discovery."
+                            .to_string(),
+                    );
+                }
+                url = next_url;
                 continue;
             }
         }

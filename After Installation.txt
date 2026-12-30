@@ -1,0 +1,17 @@
+Thank you for installing Celestial Mail!
+Celestial Mail has been successfully installed.
+
+Getting started:
+1. Launch Celestial Mail from the Start Menu or Desktop shortcut.
+2. Add your email account.
+3. Configure your incoming and outgoing mail server settings.
+4. Synchronize your mailbox.
+5. Customize your privacy and inbox settings.
+Important information
+- Your mailbox data may be stored locally on your device.
+- Protect your device and local mailbox files.
+- Keep your application updated.
+- Consult the documentation for troubleshooting and configuration guidance.
+Developed by Celestial Code co
+
+Version: 2.0

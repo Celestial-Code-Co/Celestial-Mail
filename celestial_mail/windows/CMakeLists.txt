@@ -119,3 +119,62 @@ install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
 install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
+
+# Bundle the required Visual C++ runtime DLLs app-local so clean Windows PCs
+# and non-admin per-user installs launch without a separate redistributable.
+set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
+set(CMAKE_INSTALL_UCRT_LIBRARIES FALSE)
+set(CMAKE_INSTALL_DEBUG_LIBRARIES FALSE)
+set(CMAKE_INSTALL_DEBUG_LIBRARIES_ONLY FALSE)
+include(InstallRequiredSystemLibraries)
+set(_CELESTIAL_REQUIRED_CRT_NAMES
+  "vcruntime140.dll"
+  "vcruntime140_1.dll"
+  "msvcp140.dll"
+)
+set(_CELESTIAL_REQUIRED_CRT_LIBS)
+set(_CELESTIAL_FOUND_CRT_NAMES)
+foreach(_crt_lib IN LISTS CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS)
+  get_filename_component(_crt_name "${_crt_lib}" NAME)
+  string(TOLOWER "${_crt_name}" _crt_name_lower)
+  list(FIND _CELESTIAL_REQUIRED_CRT_NAMES "${_crt_name_lower}" _crt_req_idx)
+  list(FIND _CELESTIAL_FOUND_CRT_NAMES "${_crt_name_lower}" _crt_dup_idx)
+  if(NOT _crt_req_idx EQUAL -1 AND _crt_dup_idx EQUAL -1)
+    if(EXISTS "${_crt_lib}" AND NOT IS_DIRECTORY "${_crt_lib}")
+      list(APPEND _CELESTIAL_REQUIRED_CRT_LIBS "${_crt_lib}")
+      list(APPEND _CELESTIAL_FOUND_CRT_NAMES "${_crt_name_lower}")
+    endif()
+  endif()
+endforeach()
+set(_CELESTIAL_MISSING_CRT_NAMES)
+foreach(_req_crt_name IN LISTS _CELESTIAL_REQUIRED_CRT_NAMES)
+  list(FIND _CELESTIAL_FOUND_CRT_NAMES "${_req_crt_name}" _crt_found_idx)
+  if(_crt_found_idx EQUAL -1)
+    list(APPEND _CELESTIAL_MISSING_CRT_NAMES "${_req_crt_name}")
+  endif()
+endforeach()
+if(_CELESTIAL_REQUIRED_CRT_LIBS)
+  install(FILES ${_CELESTIAL_REQUIRED_CRT_LIBS}
+    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+    CONFIGURATIONS Release;Profile
+    COMPONENT Runtime)
+endif()
+if(_CELESTIAL_MISSING_CRT_NAMES)
+  string(JOIN ", " _missing_crt_str ${_CELESTIAL_MISSING_CRT_NAMES})
+  set(_missing_crt_msg
+    "Missing required MSVC runtime DLL(s) for app-local bundling via InstallRequiredSystemLibraries: ${_missing_crt_str}")
+  if(IS_MULTICONFIG)
+    # Fail Release/Profile install packaging while allowing Debug-only builds to configure.
+    install(CODE "
+      string(TOLOWER \"\${CMAKE_INSTALL_CONFIG_NAME}\" _celestial_cfg_lower)
+      if(_celestial_cfg_lower STREQUAL \"release\" OR _celestial_cfg_lower STREQUAL \"profile\")
+        message(FATAL_ERROR \"${_missing_crt_msg}\")
+      endif()
+    " COMPONENT Runtime)
+    message(WARNING "${_missing_crt_msg}")
+  elseif(CMAKE_BUILD_TYPE MATCHES "^(Release|Profile)$")
+    message(FATAL_ERROR "${_missing_crt_msg}")
+  else()
+    message(WARNING "${_missing_crt_msg}")
+  endif()
+endif()

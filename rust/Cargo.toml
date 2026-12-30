@@ -34,8 +34,28 @@ chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2.0"
 tracing = "0.1"
 
-# Windows Credential Manager
+# OTA Updates (audited cryptography, SemVer, URL parsing, HTTPS client reusing native-tls)
+sha2 = "0.10"
+hmac = "0.12"
+getrandom = "0.2"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "fast", "zeroize"] }
+semver = "1.0"
+subtle = "2.6"
+url = "2.5"
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "stream"] }
+
+# OS-native persistent credential stores:
+# - Windows: Credential Manager (DPAPI)
+# - Linux: FreeDesktop Secret Service over D-Bus (pure Rust zbus/async-io + DH encryption)
+# - macOS: Login Keychain (Security.framework)
+[target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["async-secret-service", "async-io", "crypto-rust"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
 
 # Flutter Rust Bridge
 flutter_rust_bridge = "=2.11.1"

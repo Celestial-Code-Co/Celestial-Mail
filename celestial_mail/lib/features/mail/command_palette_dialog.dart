@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/theme/celestial_colors.dart';
@@ -131,30 +131,12 @@ class _CommandPaletteDialogState extends ConsumerState<CommandPaletteDialog> {
         },
       ),
       CommandPaletteItem(
-        title: 'Contacts Directory',
-        subtitle: 'Browse contacts, groups, and auto-extracted addresses',
-        icon: Icons.contacts_outlined,
+        title: 'Rules & Automation',
+        subtitle: 'Create, edit, and run email filtering rules',
+        icon: Icons.rule_folder_outlined,
         onExecute: () {
           Navigator.pop(context);
-          navNotifier.setSection(NavSection.contacts);
-        },
-      ),
-      CommandPaletteItem(
-        title: 'Calendar & ICS Events',
-        subtitle: 'Open local calendar and meeting schedules',
-        icon: Icons.calendar_month_outlined,
-        onExecute: () {
-          Navigator.pop(context);
-          navNotifier.setSection(NavSection.calendar);
-        },
-      ),
-      CommandPaletteItem(
-        title: 'Tasks & Action Items',
-        subtitle: 'Open tasks linked to conversations',
-        icon: Icons.check_circle_outline_rounded,
-        onExecute: () {
-          Navigator.pop(context);
-          navNotifier.setSection(NavSection.tasks);
+          navNotifier.setSection(NavSection.rules);
         },
       ),
       CommandPaletteItem(

@@ -1,12 +1,15 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/models/email_account.dart';
 import '../../core/models/email_folder.dart';
 import '../../core/models/email_tag.dart';
+import '../../core/rules/mail_rule.dart';
 import '../../core/theme/celestial_colors.dart';
+import '../../core/theme/celestial_motion.dart';
 import '../../core/theme/theme_provider.dart';
 import '../../core/widgets/celestial_components.dart';
+import '../../core/widgets/celestial_popup.dart';
 import '../accounts/account_setup_dialog.dart';
 import '../mail/mail_provider.dart';
 import '../mail/rules_dialog.dart';
@@ -39,11 +42,266 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
   final Set<String> _collapsedFolders = {};
   final TextEditingController _folderSearchCtrl = TextEditingController();
   String _folderSearchQuery = '';
+  List<MailRule> _rules = const [];
+  bool _rulesLoadStarted = false;
+
+  @override
+  void initState() {
+    super.initState();
+    Future.microtask(_refreshRules);
+  }
 
   @override
   void dispose() {
     _folderSearchCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _refreshRules() async {
+    if (_rulesLoadStarted && !mounted) return;
+    _rulesLoadStarted = true;
+    try {
+      final raw = await ref.read(mailRepositoryProvider).getMailRules();
+      if (!mounted) return;
+      setState(() {
+        _rules = raw.map(MailRule.fromJson).toList();
+      });
+    } catch (_) {
+      // Test fakes may not implement getMailRules; degrade quietly.
+    }
+  }
+
+  Future<bool> _confirmDelete({
+    required String title,
+    required String message,
+  }) async {
+    final palette = CelestialThemePalette.of(context);
+    final res = await showDialog<bool>(
+      context: context,
+      barrierColor: Colors.black.withValues(alpha: 0.6),
+      builder: (ctx) => AlertDialog(
+        backgroundColor: palette.content,
+        title: Text(title, style: TextStyle(color: palette.text)),
+        content: Text(
+          message,
+          style: TextStyle(color: palette.textSecondary, fontSize: 13),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: palette.danger,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    return res == true;
+  }
+
+  Future<void> _markStandardFolderAllRead(
+    MailState mailState,
+    EmailFolder folder,
+  ) async {
+    final scopedId = mailState.selectedAccountId;
+    final targets = mailState.messages.where((m) {
+      if (m.isRead) return false;
+      if (scopedId != null && m.accountId != scopedId) return false;
+      switch (folder.type) {
+        case FolderType.starred:
+          return m.isStarred;
+        case FolderType.important:
+          return m.isImportant;
+        case FolderType.allMail:
+        case FolderType.unread:
+          return true;
+        default:
+          return m.folderId == folder.id ||
+              (scopedId != null &&
+                  mailState.accounts
+                      .where((a) => a.id == scopedId)
+                      .expand((a) => a.folders)
+                      .any((f) => f.id == m.folderId && f.type == folder.type)) ||
+              (scopedId == null &&
+                  mailState.accounts
+                      .expand((a) => a.folders)
+                      .any((f) => f.id == m.folderId && f.type == folder.type));
+      }
+    }).toList();
+    for (final m in targets) {
+      await ref.read(mailProvider.notifier).markAsRead(m.id, true);
+    }
+  }
+
+  Future<void> _showStandardFolderMenu(
+    BuildContext ctx,
+    Offset position,
+    MailState mailState,
+    EmailFolder folder,
+  ) async {
+    final action = await showCelestialContextMenu<String>(
+      context: ctx,
+      position: position,
+      items: const [
+        CelestialMenuItem(
+          value: 'mark_all_read',
+          label: 'Mark all as read',
+          icon: Icons.done_all_rounded,
+        ),
+        CelestialMenuItem(
+          value: 'refresh',
+          label: 'Refresh folder',
+          icon: Icons.refresh_rounded,
+        ),
+        CelestialMenuItem.divider(),
+        CelestialMenuItem(
+          value: 'manage',
+          label: 'Manage folder',
+          icon: Icons.tune_rounded,
+        ),
+      ],
+    );
+    if (!mounted || action == null) return;
+    if (action == 'mark_all_read') {
+      await _markStandardFolderAllRead(mailState, folder);
+    } else if (action == 'refresh') {
+      await ref.read(mailProvider.notifier).triggerSendReceive(
+        accountId: mailState.selectedAccountId,
+      );
+    } else if (action == 'manage') {
+      ref.read(navigationProvider.notifier).openSettings(tab: 'mail');
+    }
+  }
+
+  Future<void> _showAccountContextMenu(
+    BuildContext ctx,
+    Offset position,
+    MailState mailState,
+  ) async {
+    final activeAcc = mailState.selectedAccountId != null
+        ? mailState.accounts
+              .where((a) => a.id == mailState.selectedAccountId)
+              .firstOrNull
+        : (mailState.activeAccount.isValid
+              ? mailState.activeAccount
+              : mailState.accounts.firstOrNull);
+    final action = await showCelestialContextMenu<String>(
+      context: ctx,
+      position: position,
+      items: [
+        CelestialMenuItem(
+          value: 'sync',
+          label: 'Synchronize now',
+          icon: Icons.sync_rounded,
+          enabled: activeAcc != null,
+        ),
+        CelestialMenuItem(
+          value: 'account_settings',
+          label: 'Account settings',
+          icon: Icons.settings_outlined,
+          enabled: activeAcc != null,
+        ),
+        CelestialMenuItem(
+          value: 'manage_account',
+          label: activeAcc != null ? 'Manage account' : 'Add account',
+          icon: activeAcc != null
+              ? Icons.manage_accounts_outlined
+              : Icons.person_add_outlined,
+        ),
+      ],
+    );
+    if (!mounted || action == null) return;
+    if (action == 'sync' && activeAcc != null) {
+      await ref
+          .read(mailProvider.notifier)
+          .triggerSendReceive(accountId: activeAcc.id);
+    } else if (action == 'account_settings') {
+      ref.read(navigationProvider.notifier).openSettings(tab: 'accounts');
+    } else if (action == 'manage_account') {
+      if (activeAcc != null) {
+        await showDialog<void>(
+          context: context,
+          barrierColor: Colors.black.withValues(alpha: 0.65),
+          builder: (_) => EditAccountDialog(account: activeAcc),
+        );
+      } else {
+        _showAddAccountDialog(context);
+      }
+    }
+  }
+
+  Future<void> _showRuleContextMenu(
+    BuildContext ctx,
+    Offset position,
+    MailRule rule,
+  ) async {
+    final action = await showCelestialContextMenu<String>(
+      context: ctx,
+      position: position,
+      items: [
+        const CelestialMenuItem(
+          value: 'edit',
+          label: 'Edit rule',
+          icon: Icons.edit_outlined,
+        ),
+        const CelestialMenuItem(
+          value: 'rename',
+          label: 'Rename rule',
+          icon: Icons.drive_file_rename_outline_rounded,
+        ),
+        CelestialMenuItem(
+          value: 'toggle',
+          label: rule.enabled ? 'Disable rule' : 'Enable rule',
+          icon: rule.enabled
+              ? Icons.pause_circle_outline_rounded
+              : Icons.play_circle_outline_rounded,
+        ),
+        const CelestialMenuItem(
+          value: 'refresh',
+          label: 'Refresh rules',
+          icon: Icons.refresh_rounded,
+        ),
+        const CelestialMenuItem.divider(),
+        const CelestialMenuItem(
+          value: 'delete',
+          label: 'Delete rule',
+          icon: Icons.delete_outline_rounded,
+          isDestructive: true,
+        ),
+      ],
+    );
+    if (!mounted || action == null) return;
+    if (action == 'edit') {
+      ref.read(navigationProvider.notifier).setSection(NavSection.rules);
+    } else if (action == 'rename') {
+      final name = await _promptFolderName('Rename Rule', initial: rule.name);
+      if (name != null && name.isNotEmpty) {
+        final updated = rule.copyWith(name: name);
+        await ref.read(mailRepositoryProvider).saveMailRule(updated.toJson());
+        await _refreshRules();
+      }
+    } else if (action == 'toggle') {
+      final updated = rule.copyWith(enabled: !rule.enabled);
+      await ref.read(mailRepositoryProvider).saveMailRule(updated.toJson());
+      await _refreshRules();
+    } else if (action == 'refresh') {
+      await _refreshRules();
+    } else if (action == 'delete') {
+      final ok = await _confirmDelete(
+        title: 'Delete rule "${rule.name}"?',
+        message: 'This rule will be permanently removed. Your emails will not be deleted.',
+      );
+      if (ok) {
+        await ref.read(mailRepositoryProvider).deleteMailRule(rule.id);
+        await _refreshRules();
+      }
+    }
   }
 
   Future<String?> _promptFolderName(String title, {String initial = ''}) async {
@@ -257,52 +515,62 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
           padding: EdgeInsets.only(left: depth * 12.0),
           child: GestureDetector(
             onSecondaryTapDown: (details) async {
-              final action = await showMenu<String>(
+              final action = await showCelestialContextMenu<String>(
                 context: context,
-                position: RelativeRect.fromLTRB(
-                  details.globalPosition.dx,
-                  details.globalPosition.dy,
-                  details.globalPosition.dx,
-                  details.globalPosition.dy,
-                ),
+                position: details.globalPosition,
                 items: [
-                  const PopupMenuItem(
+                  const CelestialMenuItem(
                     value: 'mark_all_read',
-                    child: Text('Mark folder as read'),
+                    label: 'Mark all as read',
+                    icon: Icons.done_all_rounded,
                   ),
-                  const PopupMenuDivider(),
-                  const PopupMenuItem(
+                  const CelestialMenuItem(
+                    value: 'refresh',
+                    label: 'Refresh folder',
+                    icon: Icons.refresh_rounded,
+                  ),
+                  const CelestialMenuItem.divider(),
+                  const CelestialMenuItem(
                     value: 'new_folder',
-                    child: Text('New folder…'),
+                    label: 'New folder…',
+                    icon: Icons.create_new_folder_outlined,
                   ),
-                  const PopupMenuItem(
+                  const CelestialMenuItem(
                     value: 'new_subfolder',
-                    child: Text('New subfolder…'),
+                    label: 'New subfolder…',
+                    icon: Icons.subdirectory_arrow_right_rounded,
                   ),
-                  const PopupMenuItem(
+                  const CelestialMenuItem(
                     value: 'rename',
-                    child: Text('Rename folder…'),
+                    label: 'Rename…',
+                    icon: Icons.drive_file_rename_outline_rounded,
                   ),
-                  const PopupMenuItem(
+                  const CelestialMenuItem(
                     value: 'move_folder',
-                    child: Text('Move folder…'),
+                    label: 'Edit / Move folder…',
+                    icon: Icons.drive_file_move_outlined,
                   ),
-                  PopupMenuItem(
+                  CelestialMenuItem(
                     value: 'toggle_favorite',
-                    child: Text(
-                      fld.isFavorite
-                          ? 'Remove from favourites'
-                          : 'Add to favourites',
-                    ),
+                    label: fld.isFavorite
+                        ? 'Remove from favourites'
+                        : 'Add to favourites',
+                    icon: fld.isFavorite
+                        ? Icons.star_rounded
+                        : Icons.star_outline_rounded,
                   ),
-                  if (fld.type == FolderType.custom)
-                    const PopupMenuItem(
+                  if (fld.type == FolderType.custom) ...[
+                    const CelestialMenuItem.divider(),
+                    const CelestialMenuItem(
                       value: 'delete',
-                      child: Text('Delete folder'),
+                      label: 'Delete folder',
+                      icon: Icons.delete_outline_rounded,
+                      isDestructive: true,
                     ),
+                  ],
                 ],
               );
-              if (action == null) return;
+              if (!mounted || action == null) return;
               if (action == 'mark_all_read') {
                 final folderMsgs = mailState.messages
                     .where(
@@ -315,6 +583,10 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
                 for (final m in folderMsgs) {
                   await ref.read(mailProvider.notifier).markAsRead(m.id, true);
                 }
+              } else if (action == 'refresh') {
+                await ref
+                    .read(mailProvider.notifier)
+                    .triggerSendReceive(accountId: account.id);
               } else if (action == 'new_folder' && context.mounted) {
                 final name = await _promptFolderName('New Folder');
                 if (name != null && name.isNotEmpty) {
@@ -353,7 +625,14 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
                     .read(mailProvider.notifier)
                     .setFolderFavorite(fld.id, !fld.isFavorite);
               } else if (action == 'delete' && context.mounted) {
-                await ref.read(mailProvider.notifier).deleteFolder(fld.id);
+                final ok = await _confirmDelete(
+                  title: 'Delete folder "${fld.name}"?',
+                  message:
+                      'This folder will be removed from CELESTIAL Mail. Confirm to proceed.',
+                );
+                if (ok) {
+                  await ref.read(mailProvider.notifier).deleteFolder(fld.id);
+                }
               }
             },
             child: Row(
@@ -503,8 +782,8 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
     );
 
     return AnimatedContainer(
-      duration: const Duration(milliseconds: 180),
-      curve: Curves.easeOutCubic,
+      duration: CelestialMotion.resolve(context, CelestialMotion.normal),
+      curve: CelestialMotion.enter,
       width: expandedWidth,
       decoration: BoxDecoration(
         color: sidebarColor,
@@ -606,26 +885,35 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
                       ),
                     ),
                     const SizedBox(height: 10),
-                    CelestialAccountSelector(
-                      accounts: mailState.accounts,
-                      activeAccount: mailState.activeAccount,
-                      selectedAccountId: mailState.selectedAccountId,
-                      onSelectUnified: () {
-                        ref
-                            .read(navigationProvider.notifier)
-                            .setSection(NavSection.mail);
-                        ref.read(mailProvider.notifier).selectUnifiedScope();
-                      },
-                      onSelectAccount: (acc) {
-                        ref
-                            .read(navigationProvider.notifier)
-                            .setSection(NavSection.mail);
-                        ref.read(mailProvider.notifier).selectAccountScope(acc);
-                      },
-                      onAddAccount: () => _showAddAccountDialog(context),
-                      onSyncAccount: (acc) => ref
-                          .read(mailProvider.notifier)
-                          .triggerSendReceive(accountId: acc.id),
+                    GestureDetector(
+                      onSecondaryTapDown: (details) => _showAccountContextMenu(
+                        context,
+                        details.globalPosition,
+                        mailState,
+                      ),
+                      child: CelestialAccountSelector(
+                        accounts: mailState.accounts,
+                        activeAccount: mailState.activeAccount,
+                        selectedAccountId: mailState.selectedAccountId,
+                        onSelectUnified: () {
+                          ref
+                              .read(navigationProvider.notifier)
+                              .setSection(NavSection.mail);
+                          ref.read(mailProvider.notifier).selectUnifiedScope();
+                        },
+                        onSelectAccount: (acc) {
+                          ref
+                              .read(navigationProvider.notifier)
+                              .setSection(NavSection.mail);
+                          ref
+                              .read(mailProvider.notifier)
+                              .selectAccountScope(acc);
+                        },
+                        onAddAccount: () => _showAddAccountDialog(context),
+                        onSyncAccount: (acc) => ref
+                            .read(mailProvider.notifier)
+                            .triggerSendReceive(accountId: acc.id),
+                      ),
                     ),
                   ],
                 ),
@@ -669,13 +957,22 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
                                       border: Border.all(color: palette.accent),
                                     )
                                   : null,
-                              child: _SidebarItemTile(
-                                icon: _getFolderIcon(folder.type),
-                                label: folder.name,
-                                count: _primaryFolderCount(mailState, folder),
-                                isSelected: isSelected,
-                                onTap: () =>
-                                    _selectPrimaryFolder(mailState, folder),
+                              child: GestureDetector(
+                                onSecondaryTapDown: (details) =>
+                                    _showStandardFolderMenu(
+                                      context,
+                                      details.globalPosition,
+                                      mailState,
+                                      folder,
+                                    ),
+                                child: _SidebarItemTile(
+                                  icon: _getFolderIcon(folder.type),
+                                  label: folder.name,
+                                  count: _primaryFolderCount(mailState, folder),
+                                  isSelected: isSelected,
+                                  onTap: () =>
+                                      _selectPrimaryFolder(mailState, folder),
+                                ),
                               ),
                             );
                           },
@@ -684,15 +981,23 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
 
                       const SizedBox(height: 14),
 
-                      // Custom Folders
+                      // Renamed: Custom Folders → Rules (links to full RulesWorkspaceView + saved rule items)
                       CelestialSectionHeader(
-                        label: 'CUSTOM FOLDERS',
+                        label: 'RULES',
                         trailing: Tooltip(
-                          message: 'New custom folder',
+                          message: 'Create or manage rules',
                           child: InkWell(
                             borderRadius: BorderRadius.circular(5),
-                            onTap: () =>
-                                _createCustomFolderForActiveAccount(mailState),
+                            onTap: () async {
+                              await showDialog<void>(
+                                context: context,
+                                barrierColor: Colors.black.withValues(
+                                  alpha: 0.55,
+                                ),
+                                builder: (_) => const RulesDialog(),
+                              );
+                              await _refreshRules();
+                            },
                             child: Padding(
                               padding: const EdgeInsets.all(2),
                               child: Icon(
@@ -704,59 +1009,97 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
                           ),
                         ),
                       ),
-                      if (totalCustomFolders > 3)
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 6),
-                          child: TextField(
-                            controller: _folderSearchCtrl,
-                            onChanged: (v) =>
-                                setState(() => _folderSearchQuery = v),
-                            style: TextStyle(
-                              color: palette.text,
-                              fontSize: 11.5,
-                            ),
-                            decoration: InputDecoration(
-                              isDense: true,
-                              contentPadding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                                vertical: 6,
+                      const SizedBox(height: 2),
+                      _SidebarItemTile(
+                        icon: Icons.rule_folder_outlined,
+                        label: 'Manage Rules',
+                        isSelected: navState.currentSection == NavSection.rules,
+                        onTap: () {
+                          ref
+                              .read(navigationProvider.notifier)
+                              .setSection(NavSection.rules);
+                          _refreshRules();
+                        },
+                      ),
+                      for (final rule in _rules.take(8))
+                        GestureDetector(
+                          onSecondaryTapDown: (details) => _showRuleContextMenu(
+                            context,
+                            details.globalPosition,
+                            rule,
+                          ),
+                          child: _SidebarItemTile(
+                            icon: rule.enabled
+                                ? Icons.filter_alt_outlined
+                                : Icons.pause_circle_outline_rounded,
+                            label: rule.name,
+                            isSelected: false,
+                            onTap: () => ref
+                                .read(navigationProvider.notifier)
+                                .setSection(NavSection.rules),
+                          ),
+                        ),
+
+                      if (totalCustomFolders > 0) ...[
+                        const SizedBox(height: 14),
+                        CelestialSectionHeader(
+                          label: 'FOLDERS',
+                          trailing: Tooltip(
+                            message: 'New folder',
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(5),
+                              onTap: () => _createCustomFolderForActiveAccount(
+                                mailState,
                               ),
-                              hintText: 'Search folders…',
-                              hintStyle: TextStyle(
-                                color: palette.muted,
-                                fontSize: 11,
-                              ),
-                              prefixIcon: Icon(
-                                Icons.search_rounded,
-                                size: 14,
-                                color: palette.muted,
-                              ),
-                              prefixIconConstraints: const BoxConstraints(
-                                minWidth: 26,
-                                minHeight: 24,
-                              ),
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(7),
-                                borderSide: BorderSide(color: palette.border),
+                              child: Padding(
+                                padding: const EdgeInsets.all(2),
+                                child: Icon(
+                                  Icons.add_rounded,
+                                  size: 15,
+                                  color: palette.muted,
+                                ),
                               ),
                             ),
                           ),
                         ),
-                      if (totalCustomFolders == 0)
-                        Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 4,
-                          ),
-                          child: Text(
-                            'No custom folders',
-                            style: TextStyle(
-                              color: palette.muted,
-                              fontSize: 11.5,
+                        if (totalCustomFolders > 3)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 6),
+                            child: TextField(
+                              controller: _folderSearchCtrl,
+                              onChanged: (v) =>
+                                  setState(() => _folderSearchQuery = v),
+                              style: TextStyle(
+                                color: palette.text,
+                                fontSize: 11.5,
+                              ),
+                              decoration: InputDecoration(
+                                isDense: true,
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 6,
+                                ),
+                                hintText: 'Search folders…',
+                                hintStyle: TextStyle(
+                                  color: palette.muted,
+                                  fontSize: 11,
+                                ),
+                                prefixIcon: Icon(
+                                  Icons.search_rounded,
+                                  size: 14,
+                                  color: palette.muted,
+                                ),
+                                prefixIconConstraints: const BoxConstraints(
+                                  minWidth: 26,
+                                  minHeight: 24,
+                                ),
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(7),
+                                  borderSide: BorderSide(color: palette.border),
+                                ),
+                              ),
                             ),
                           ),
-                        )
-                      else
                         for (final acc in scopedAccounts)
                           ..._buildCustomFolderTree(
                             account: acc,
@@ -764,6 +1107,7 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
                             navState: navState,
                             palette: palette,
                           ),
+                      ],
 
                       if (mailState.tags.isNotEmpty) ...[
                         const SizedBox(height: 14),
@@ -787,23 +1131,7 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
                       ],
 
                       if (widget.showRulesSection) ...[
-                        const SizedBox(height: 14),
-
-                        // Automation Section
-                        const CelestialSectionHeader(
-                          label: 'RULES & AUTOMATION',
-                        ),
-                        const SizedBox(height: 2),
-                        _SidebarItemTile(
-                          icon: Icons.rule_folder_outlined,
-                          label: 'Rules',
-                          isSelected: false,
-                          onTap: () => showDialog<void>(
-                            context: context,
-                            barrierColor: Colors.black.withValues(alpha: 0.55),
-                            builder: (_) => const RulesDialog(),
-                          ),
-                        ),
+                        const SizedBox(height: 10),
                         _SidebarItemTile(
                           icon: Icons.history_rounded,
                           label: 'Execution History',
@@ -815,38 +1143,6 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
                               .setSection(NavSection.executionHistory),
                         ),
                       ],
-
-                      const SizedBox(height: 14),
-
-                      // Productivity Section
-                      const CelestialSectionHeader(label: 'WORKSPACE'),
-                      const SizedBox(height: 2),
-                      _SidebarItemTile(
-                        icon: Icons.contacts_outlined,
-                        label: 'Contacts',
-                        isSelected:
-                            navState.currentSection == NavSection.contacts,
-                        onTap: () => ref
-                            .read(navigationProvider.notifier)
-                            .setSection(NavSection.contacts),
-                      ),
-                      _SidebarItemTile(
-                        icon: Icons.calendar_today_outlined,
-                        label: 'Calendar',
-                        isSelected:
-                            navState.currentSection == NavSection.calendar,
-                        onTap: () => ref
-                            .read(navigationProvider.notifier)
-                            .setSection(NavSection.calendar),
-                      ),
-                      _SidebarItemTile(
-                        icon: Icons.check_circle_outline_rounded,
-                        label: 'Tasks',
-                        isSelected: navState.currentSection == NavSection.tasks,
-                        onTap: () => ref
-                            .read(navigationProvider.notifier)
-                            .setSection(NavSection.tasks),
-                      ),
                     ],
                   ),
                 ),
@@ -920,8 +1216,8 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
     NavigationState navState,
   ) {
     return AnimatedContainer(
-      duration: const Duration(milliseconds: 180),
-      curve: Curves.easeOutCubic,
+      duration: CelestialMotion.resolve(context, CelestialMotion.normal),
+      curve: CelestialMotion.enter,
       width: 62,
       decoration: BoxDecoration(
         color: sidebarColor,
@@ -1001,20 +1297,18 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
                       ),
                     );
                   }),
-                  if (widget.showRulesSection) ...[
-                    const Divider(height: 16),
-                    Tooltip(
-                      message: 'Rules',
-                      child: _CompactIconTile(
-                        icon: Icons.rule_folder_outlined,
-                        isSelected: false,
-                        onTap: () => showDialog<void>(
-                          context: context,
-                          barrierColor: Colors.black.withValues(alpha: 0.55),
-                          builder: (_) => const RulesDialog(),
-                        ),
-                      ),
+                  const Divider(height: 16),
+                  Tooltip(
+                    message: 'Rules',
+                    child: _CompactIconTile(
+                      icon: Icons.rule_folder_outlined,
+                      isSelected: navState.currentSection == NavSection.rules,
+                      onTap: () => ref
+                          .read(navigationProvider.notifier)
+                          .setSection(NavSection.rules),
                     ),
+                  ),
+                  if (widget.showRulesSection)
                     Tooltip(
                       message: 'Execution History',
                       child: _CompactIconTile(
@@ -1027,40 +1321,6 @@ class _SidebarNavigationState extends ConsumerState<SidebarNavigation> {
                             .setSection(NavSection.executionHistory),
                       ),
                     ),
-                  ],
-                  const Divider(height: 16),
-                  Tooltip(
-                    message: 'Contacts',
-                    child: _CompactIconTile(
-                      icon: Icons.contacts_outlined,
-                      isSelected:
-                          navState.currentSection == NavSection.contacts,
-                      onTap: () => ref
-                          .read(navigationProvider.notifier)
-                          .setSection(NavSection.contacts),
-                    ),
-                  ),
-                  Tooltip(
-                    message: 'Calendar',
-                    child: _CompactIconTile(
-                      icon: Icons.calendar_today_outlined,
-                      isSelected:
-                          navState.currentSection == NavSection.calendar,
-                      onTap: () => ref
-                          .read(navigationProvider.notifier)
-                          .setSection(NavSection.calendar),
-                    ),
-                  ),
-                  Tooltip(
-                    message: 'Tasks',
-                    child: _CompactIconTile(
-                      icon: Icons.check_circle_outline_rounded,
-                      isSelected: navState.currentSection == NavSection.tasks,
-                      onTap: () => ref
-                          .read(navigationProvider.notifier)
-                          .setSection(NavSection.tasks),
-                    ),
-                  ),
                 ],
               ),
             ),

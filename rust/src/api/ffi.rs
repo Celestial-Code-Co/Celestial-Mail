@@ -35,6 +35,8 @@ use crate::providers::provider_config::ProviderRegistry;
 use crate::storage::db::MailDatabase;
 use crate::storage::models::*;
 use crate::synchronization::engine::SyncEngine;
+use crate::updates::manager::UpdateManager;
+use crate::updates::manifest::UpdateChannel;
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static ENGINE: OnceLock<EngineContext> = OnceLock::new();
@@ -42,6 +44,7 @@ static ENGINE: OnceLock<EngineContext> = OnceLock::new();
 struct EngineContext {
     db: Arc<MailDatabase>,
     sync_engine: Arc<SyncEngine>,
+    update_manager: Arc<UpdateManager>,
 }
 
 fn get_runtime() -> &'static Runtime {
@@ -1066,7 +1069,13 @@ fn initialize_engine(
         SyncEngine::start_background_sync(sync_engine.clone(), 300, Some(rt.handle()));
     }
 
-    let ctx = EngineContext { db, sync_engine };
+    let update_manager = Arc::new(UpdateManager::new(&storage_root));
+
+    let ctx = EngineContext {
+        db,
+        sync_engine,
+        update_manager,
+    };
     let _ = ENGINE.set(ctx);
 
     to_c_string(Ok("Mail engine initialized"))
@@ -3784,6 +3793,48 @@ pub extern "C" fn celestial_set_setting(
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_set_setting".to_string())))
 }
 
+#[no_mangle]
+pub extern "C" fn celestial_set_oauth_client_secret(
+    key_ptr: *const c_char,
+    secret_ptr: *const c_char,
+) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let key = unsafe { parse_c_str(key_ptr) };
+        if !key.starts_with("oauth_client_secret.") {
+            return to_c_string::<()>(Err("Invalid OAuth client secret key namespace".to_string()));
+        }
+        let secret = unsafe { parse_c_str(secret_ptr) };
+        if secret.trim().is_empty() {
+            let _ = CredentialVault::delete_secret(&key);
+            return to_c_string(Ok(true));
+        }
+        match CredentialVault::store_secret(&key, secret.trim()) {
+            Ok(_) => to_c_string(Ok(true)),
+            Err(e) => to_c_string::<()>(Err(e)),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_set_oauth_client_secret".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_get_oauth_client_secret(key_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let key = unsafe { parse_c_str(key_ptr) };
+        if !key.starts_with("oauth_client_secret.") {
+            return to_c_string::<()>(Err("Invalid OAuth client secret key namespace".to_string()));
+        }
+        match CredentialVault::get_secret_opt(&key) {
+            Ok(secret) => to_c_string(Ok(secret)),
+            Err(e) => to_c_string::<()>(Err(e)),
+        }
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_get_oauth_client_secret".to_string()))
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Tasks FFI
 // ---------------------------------------------------------------------------
@@ -6273,6 +6324,222 @@ pub extern "C" fn celestial_redact_diagnostic_text(text_ptr: *const c_char) -> *
     .unwrap_or_else(|_| {
         to_c_string::<()>(Err("Panic in celestial_redact_diagnostic_text".to_string()))
     })
+}
+
+// ---------------------------------------------------------------------------
+// SERVERLESS OTA UPDATE MANAGER FFI
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn celestial_get_update_status() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        to_c_string(Ok(ctx.update_manager.status()))
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_get_update_status".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_set_update_channel(channel_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let raw = unsafe { parse_c_str(channel_ptr) };
+        let channel = match UpdateChannel::parse_strict(&raw) {
+            Ok(ch) => ch,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        to_c_string(ctx.update_manager.set_channel(channel))
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_set_update_channel".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_set_update_auto_check(enabled_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let raw = unsafe { parse_c_str(enabled_ptr) };
+        let enabled = match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => true,
+            "false" | "0" | "no" | "off" => false,
+            other => {
+                return to_c_string::<()>(Err(format!(
+                    "Invalid boolean value '{other}' for auto_check"
+                )))
+            }
+        };
+        to_c_string(ctx.update_manager.set_auto_check(enabled))
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_set_update_auto_check".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_check_for_updates() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let current = ctx.update_manager.status();
+        if let Some(ref p_err) = current.persistence_error {
+            return to_c_string::<()>(Err(format!(
+                "Cannot check for updates: OTA persistence unavailable ({p_err})."
+            )));
+        }
+        if current.state_corrupted || current.recovery_required {
+            return to_c_string::<()>(Err(
+                "Cannot check for updates: OTA state is corrupted/untrusted and locked. Explicit recovery authorization is required."
+                    .to_string(),
+            ));
+        }
+        if current.phase == "checking"
+            || current.phase == "downloading"
+            || current.phase == "verifying"
+        {
+            return to_c_string(Ok(current));
+        }
+        let mgr = ctx.update_manager.clone();
+        get_runtime().spawn(async move {
+            let _ = mgr.check_for_updates().await;
+        });
+        let mut starting = current;
+        starting.phase = "checking".to_string();
+        starting.last_error = None;
+        starting.message = format!("Checking {} channel for updates...", starting.channel);
+        to_c_string(Ok(starting))
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_check_for_updates".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_download_update() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let current = ctx.update_manager.status();
+        if let Some(ref p_err) = current.persistence_error {
+            return to_c_string::<()>(Err(format!(
+                "Cannot download update: OTA persistence unavailable ({p_err})."
+            )));
+        }
+        if current.state_corrupted || current.recovery_required {
+            return to_c_string::<()>(Err(
+                "Cannot download update: OTA state is corrupted/untrusted and locked. Explicit recovery authorization is required."
+                    .to_string(),
+            ));
+        }
+        if current.phase == "downloading" || current.phase == "verifying" {
+            return to_c_string(Ok(current));
+        }
+        if current.phase == "checking" {
+            return to_c_string::<()>(Err(
+                "Wait for update check to finish before downloading.".to_string()
+            ));
+        }
+        if current.available_version.is_none() {
+            return to_c_string::<()>(Err(
+                "No update available to download. Check for updates first.".to_string(),
+            ));
+        }
+        let mgr = ctx.update_manager.clone();
+        get_runtime().spawn(async move {
+            let _ = mgr.download_and_verify().await;
+        });
+        let mut starting = current;
+        starting.phase = "downloading".to_string();
+        starting.last_error = None;
+        starting.message = "Starting verified update download...".to_string();
+        to_c_string(Ok(starting))
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_download_update".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_authorize_update_recovery(payload_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let raw = unsafe { parse_c_str(payload_ptr) };
+        let auth: crate::updates::RecoveryAuthorization = match serde_json::from_str(&raw) {
+            Ok(a) => a,
+            Err(e) => {
+                return to_c_string::<()>(Err(format!(
+                    "Invalid OTA recovery authorization payload: {e}"
+                )))
+            }
+        };
+        to_c_string(ctx.update_manager.authorize_state_recovery(&auth))
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err(
+            "Panic in celestial_authorize_update_recovery".to_string()
+        ))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_cancel_update_download() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        ctx.update_manager.cancel_download();
+        to_c_string(Ok(ctx.update_manager.status()))
+    })
+    .unwrap_or_else(|_| {
+        to_c_string::<()>(Err("Panic in celestial_cancel_update_download".to_string()))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_defer_update() -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        to_c_string(ctx.update_manager.defer_update())
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_defer_update".to_string())))
+}
+
+#[no_mangle]
+pub extern "C" fn celestial_install_update(restart_after_ptr: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let ctx = match get_engine() {
+            Ok(c) => c,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let raw = unsafe { parse_c_str(restart_after_ptr) };
+        let restart_after = !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "false" | "0" | "no" | "off"
+        );
+        let msg = match ctx.update_manager.install_staged_update(restart_after) {
+            Ok(m) => m,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        to_c_string(Ok(serde_json::json!({
+            "message": msg,
+            "status": ctx.update_manager.status(),
+        })))
+    })
+    .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_install_update".to_string())))
 }
 
 #[cfg(test)]

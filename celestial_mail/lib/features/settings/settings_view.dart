@@ -1,24 +1,27 @@
-﻿import 'dart:convert';
+import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/models/email_account.dart';
 import '../../core/models/email_message.dart';
+import '../../core/models/receiving_config.dart';
 import '../../core/models/sync_status.dart';
 import '../../core/notifications/notification_service.dart';
 import '../../core/shortcuts/shortcut_registry.dart';
 import '../../core/rust/native_mail_service.dart';
 import '../../core/theme/celestial_colors.dart';
+import '../../core/theme/celestial_motion.dart';
 import '../../core/theme/theme_provider.dart';
+import '../../core/updates/update_service.dart';
+import '../../core/widgets/celestial_popup.dart';
 import '../navigation/navigation_provider.dart';
 import '../calendar/calendar_provider.dart';
 import '../mail/mail_provider.dart';
 import '../accounts/account_setup_dialog.dart';
 import '../accounts/sync_diagnostics_dialog.dart';
-import '../import/import_wizard_dialog.dart';
 import '../mail/rules_dialog.dart';
 import 'appearance_settings_tab.dart';
 import 'cleanup_settings_card.dart';
@@ -67,8 +70,6 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
   String? _storageError;
   Future<StorageUsage>? _storageUsageFuture;
   Future<Map<String, dynamic>>? _storageInfoFuture;
-  Future<Map<String, dynamic>>? _layoutInspectionFuture;
-  Map<String, dynamic>? _layoutMigrationResult;
   bool _storageBusy = false;
 
   final TextEditingController _speedDownloadUrlCtrl = TextEditingController();
@@ -108,13 +109,21 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
   String _remoteImagePolicy = 'ask';
   bool _blockTracking = true;
   String _appLockMinutes = 'Off';
-  Map<String, dynamic>? _storageDiagnostics;
 
   @override
   void initState() {
     super.initState();
     _applyRequestedTab(ref.read(navigationProvider).requestedSettingsTab);
     _loadSettings();
+    Future.microtask(() async {
+      if (!mounted) return;
+      final accounts = ref.read(mailProvider).accounts;
+      try {
+        await ref
+            .read(receivingConfigProvider.notifier)
+            .loadAllAccounts(accounts.map((a) => a.id).toList());
+      } catch (_) {}
+    });
   }
 
   SettingsTab _tabFromKey(String key) {
@@ -168,138 +177,9 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     try {
       await NativeMailService.instance.openStorageFolder();
     } catch (e) {
-      if (mounted)
+      if (mounted) {
         setState(
           () => _backupStatusMessage = 'Could not open storage folder: $e',
-        );
-    }
-  }
-
-  Future<void> _resetStorageData() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Reset all local data?'),
-        content: const SizedBox(
-          width: 440,
-          child: Text(
-            'This will permanently remove all connected accounts and their saved credentials, '
-            'delete local emails, attachments, downloads, imports, exports, and backups, '
-            'and reset all settings to their defaults.\n\n'
-            'CELESTIAL Mail will restart automatically after resetting.',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: const Color(0xFFEF4444),
-              foregroundColor: Colors.white,
-            ),
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('Reset & Restart'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
-
-    setState(() {
-      _storageBusy = true;
-      _backupStatusMessage = null;
-    });
-    try {
-      await NativeMailService.instance.resetAllData();
-      await Process.start(
-        Platform.resolvedExecutable,
-        Platform.executableArguments,
-        mode: ProcessStartMode.detached,
-      );
-      exit(0);
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _storageBusy = false;
-          _backupStatusMessage = 'Reset failed: $e';
-        });
-      }
-    }
-  }
-
-  Future<void> _switchLocalProfile() async {
-    try {
-      final service = NativeMailService.instance;
-      final profiles = await service.knownProfilePaths();
-      if (!mounted) return;
-      if (profiles.isEmpty) {
-        setState(
-          () => _backupStatusMessage = 'No saved local profiles were found. Existing storage remains unchanged.',
-        );
-        return;
-      }
-      final selected = await showDialog<String>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('Switch local profile'),
-          content: SizedBox(
-            width: 420,
-            child: ListView(
-              shrinkWrap: true,
-              children: [
-                for (final path in profiles)
-                  ListTile(
-                    leading: Icon(
-                      path.toLowerCase() == service.storageRoot?.toLowerCase()
-                          ? Icons.check_circle_outline
-                          : Icons.folder_outlined,
-                    ),
-                    title: Text(
-                      path,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    onTap: () => Navigator.pop(context, path),
-                  ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Cancel'),
-            ),
-          ],
-        ),
-      );
-      if (selected == null || !mounted) return;
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('Restart with this profile?'),
-          content: Text(
-            'CELESTIAL Mail will restart using:\n\n$selected\n\nYour other profiles will remain unchanged.',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('Restart'),
-            ),
-          ],
-        ),
-      );
-      if (confirmed != true) return;
-      await service.restartWithStoragePath(selected);
-    } catch (error) {
-      if (mounted) {
-        setState(
-          () => _backupStatusMessage = 'Could not switch profile: $error',
         );
       }
     }
@@ -316,163 +196,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     setState(() {
       _storageUsageFuture = null;
       _storageInfoFuture = null;
-      _layoutInspectionFuture = null;
     });
-  }
-
-  Future<void> _runLayoutMigration({required bool dryRun}) async {
-    if (!dryRun) {
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (dialogContext) => AlertDialog(
-          title: const Text('Organize filesystem layout?'),
-          content: const SizedBox(
-            width: 460,
-            child: Text(
-              'CELESTIAL Mail will:\n'
-              '1. Create a verified .cst backup inside Backups/Automatic/.\n'
-              '2. Ensure all 30 structured folders exist.\n'
-              '3. Copy legacy attachment files into Attachments/<Account_ID>/Incoming/.\n'
-              '4. Verify SHA-256 checksums before updating database paths or removing legacy copies.\n'
-              '5. Record every action in Logs/Application/migration.jsonl.\n\n'
-              'Your active .cst container will remain in place and untouched.',
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext, false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(dialogContext, true),
-              child: const Text('Backup & Organize'),
-            ),
-          ],
-        ),
-      );
-      if (confirmed != true || !mounted) return;
-    }
-
-    setState(() {
-      _storageBusy = true;
-      _storageError = null;
-      _backupStatusMessage = null;
-    });
-    try {
-      final res = await ref
-          .read(mailRepositoryProvider)
-          .migrateStorageLayout(dryRun: dryRun);
-      if (!mounted) return;
-      setState(() {
-        _layoutMigrationResult = res;
-        _layoutInspectionFuture = null;
-        _storageUsageFuture = null;
-        _backupStatusMessage = dryRun
-            ? 'Dry run complete: ${res['planned_count'] ?? res['migrated_count'] ?? 0} attachment(s) ready to organize.'
-            : 'Filesystem organization complete: ${res['migrated_count'] ?? 0} moved, ${res['failed_count'] ?? 0} failed.';
-      });
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _storageError = 'Filesystem migration failed: $e';
-          _backupStatusMessage = _storageError;
-        });
-      }
-    } finally {
-      if (mounted) setState(() => _storageBusy = false);
-    }
-  }
-
-  Future<void> _createCstStorage() async {
-    final repo = ref.read(mailRepositoryProvider);
-    final root = NativeMailService.instance.storageRoot ?? '';
-    final defaultPath = root.isNotEmpty
-        ? '$root${Platform.pathSeparator}Data${Platform.pathSeparator}vault_${DateTime.now().millisecondsSinceEpoch}.cst'
-        : '';
-    final pathCtrl = TextEditingController(text: defaultPath);
-    final chosen = await showDialog<String>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Create new .cst storage'),
-        content: SizedBox(
-          width: 480,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Enter a new .cst file path or folder. Existing .cst files are never overwritten.',
-              ),
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: pathCtrl,
-                      autofocus: true,
-                      decoration: const InputDecoration(
-                        labelText: 'New .cst file path or directory',
-                        hintText: r'C:\Users\You\Documents\CELESTIAL Mail\Data\archive.cst',
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  OutlinedButton.icon(
-                    onPressed: () async {
-                      final dir = await repo.pickStorageDirectory();
-                      if (dir != null && dir.trim().isNotEmpty) {
-                        pathCtrl.text = dir.trim();
-                      }
-                    },
-                    icon: const Icon(Icons.folder_open_outlined, size: 16),
-                    label: const Text('Browse'),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, pathCtrl.text.trim()),
-            child: const Text('Create .cst'),
-          ),
-        ],
-      ),
-    );
-    pathCtrl.dispose();
-    if (chosen == null || chosen.trim().isEmpty || !mounted) return;
-
-    setState(() {
-      _storageBusy = true;
-      _storageError = null;
-      _backupStatusMessage = null;
-    });
-    try {
-      final info = await repo.createCstStore(chosen);
-      await _reloadAppAfterStorageSwitch();
-      if (!mounted) return;
-      setState(() {
-        _storageUsageFuture = null;
-        _storageInfoFuture = Future.value(info);
-        _layoutInspectionFuture = null;
-        _backupStatusMessage =
-            'Created and activated encrypted CST v${info['format_version']} store at ${info['active_cst_path']}.';
-      });
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _storageError = 'Could not create .cst store: $e';
-          _backupStatusMessage = _storageError;
-        });
-      }
-    } finally {
-      if (mounted) setState(() => _storageBusy = false);
-    }
   }
 
   Future<void> _openCstStorage() async {
@@ -494,7 +218,6 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       setState(() {
         _storageUsageFuture = null;
         _storageInfoFuture = Future.value(info);
-        _layoutInspectionFuture = null;
         _backupStatusMessage =
             'Opened verified .cst v${info['format_version']} storage (${info['message_count']} msgs, ${info['unique_blob_count']} unique blobs) at ${info['active_cst_path']}.';
       });
@@ -531,129 +254,6 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
       if (mounted) {
         setState(() {
           _storageError = 'CST backup failed: $e';
-          _backupStatusMessage = _storageError;
-        });
-      }
-    } finally {
-      if (mounted) setState(() => _storageBusy = false);
-    }
-  }
-
-  Future<void> _restoreDatabase() async {
-    final repo = ref.read(mailRepositoryProvider);
-    final path = await NativeMailService.instance.pickLocalFile(
-      title: 'Select .cst or .db backup file to restore',
-      filter:
-          'Celestial Storage (*.cst)\x00*.cst\x00SQLite Backups (*.db)\x00*.db\x00All files (*.*)\x00*.*\x00\x00',
-    );
-    if (path == null || path.trim().isEmpty || !mounted) return;
-    final isCst = path.toLowerCase().endsWith('.cst');
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text(
-          isCst ? 'Restore encrypted .cst backup?' : 'Restore legacy database backup?',
-        ),
-        content: Text(
-          isCst
-              ? 'This restores messages, folders, attachments, inline images, rules, contacts, calendars, tasks, and settings from the selected .cst container. '
-                  'A verified pre-restore rollback .cst backup will be created automatically in Backups/ first.'
-              : 'This replaces the current mail database from a legacy .db file. A rollback copy will be created first.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('Restore'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true) return;
-
-    setState(() {
-      _storageBusy = true;
-      _storageError = null;
-      _backupStatusMessage = null;
-    });
-    try {
-      if (isCst) {
-        final res = await repo.restoreCstStore(path);
-        await _reloadAppAfterStorageSwitch();
-        if (mounted) {
-          _refreshStorageUi();
-          setState(() {
-            _backupStatusMessage =
-                'Restored ${res['message_count']} messages and ${res['unique_blob_count']} unique blobs from verified .cst v${res['format_version']}.';
-          });
-        }
-      } else {
-        final rollback = await NativeMailService.instance.restoreDatabase(path);
-        await _reloadAppAfterStorageSwitch();
-        if (mounted) {
-          _refreshStorageUi();
-          setState(() {
-            _backupStatusMessage =
-                'Legacy database restored. Rollback copy: $rollback';
-          });
-        }
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _storageError = 'Restore failed: $e';
-          _backupStatusMessage = _storageError;
-        });
-      }
-    } finally {
-      if (mounted) setState(() => _storageBusy = false);
-    }
-  }
-
-  Future<void> _recoverFromCstBackup() async {
-    final repo = ref.read(mailRepositoryProvider);
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Recover from verified .cst.bak?'),
-        content: const Text(
-          'This quarantines the current primary .cst file (never deleting it) and restores the last verified rolling backup (.cst.bak).',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('Recover'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
-    setState(() {
-      _storageBusy = true;
-      _storageError = null;
-      _backupStatusMessage = null;
-    });
-    try {
-      final res = await repo.recoverCstStore();
-      await _reloadAppAfterStorageSwitch();
-      if (mounted) {
-        _refreshStorageUi();
-        setState(() {
-          _backupStatusMessage =
-              'Recovered from .cst.bak (${res['message_count']} msgs). Quarantined file: ${res['quarantined_path']}';
-        });
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _storageError = 'Recovery failed: $e';
           _backupStatusMessage = _storageError;
         });
       }
@@ -761,8 +361,9 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
         ),
       );
     } catch (e) {
-      if (mounted)
+      if (mounted) {
         setState(() => _backupStatusMessage = 'Storage migration failed: $e');
+      }
     } finally {
       if (mounted) setState(() => _storageBusy = false);
     }
@@ -882,32 +483,43 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
           _settingsPersistenceError = null;
           if (s.containsKey('reading_pane')) _readingPane = s['reading_pane']!;
           if (s.containsKey('inbox_type')) _inboxType = s['inbox_type']!;
-          if (s.containsKey('conversation_view'))
+          if (s.containsKey('conversation_view')) {
             _conversationView = s['conversation_view'] == 'true';
-          if (s.containsKey('message_previews'))
+          }
+          if (s.containsKey('message_previews')) {
             _messagePreviews = s['message_previews']!;
-          if (s.containsKey('reply_behavior'))
+          }
+          if (s.containsKey('reply_behavior')) {
             _replyBehavior = s['reply_behavior']!;
-          if (s.containsKey('sync_interval'))
+          }
+          if (s.containsKey('sync_interval')) {
             _syncInterval = s['sync_interval']!;
+          }
           if (s.containsKey('signature')) _signature = s['signature']!;
           if (s.containsKey('undo_send_seconds')) {
             _undoSendSeconds = int.tryParse(s['undo_send_seconds']!) ?? 10;
           }
-          if (s.containsKey('block_remote_images'))
+          if (s.containsKey('block_remote_images')) {
             _blockRemoteImages = s['block_remote_images'] == 'true';
-          if (s.containsKey('remote_image_policy'))
+          }
+          if (s.containsKey('remote_image_policy')) {
             _remoteImagePolicy = s['remote_image_policy']!;
-          if (s.containsKey('block_tracking'))
+          }
+          if (s.containsKey('block_tracking')) {
             _blockTracking = s['block_tracking'] == 'true';
-          if (s.containsKey('app_lock_timeout_minutes'))
+          }
+          if (s.containsKey('app_lock_timeout_minutes')) {
             _appLockMinutes = s['app_lock_timeout_minutes']!;
-          if (s.containsKey('speed_test_enabled'))
+          }
+          if (s.containsKey('speed_test_enabled')) {
             _speedTestEnabled = s['speed_test_enabled'] == 'true';
-          if (s.containsKey('speed_test_download_url'))
+          }
+          if (s.containsKey('speed_test_download_url')) {
             _speedDownloadUrlCtrl.text = s['speed_test_download_url']!;
-          if (s.containsKey('speed_test_upload_url'))
+          }
+          if (s.containsKey('speed_test_upload_url')) {
             _speedUploadUrlCtrl.text = s['speed_test_upload_url']!;
+          }
           if (s.containsKey('download_speed_limit')) {
             final bytes = int.tryParse(s['download_speed_limit']!) ?? 0;
             _downloadSpeedLimit = _speedLabelFromBytes(bytes);
@@ -915,16 +527,21 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
               _customSpeedLimitKBsCtrl.text = (bytes / 1024).round().toString();
             }
           }
-          if (s.containsKey('auto_sync_enabled'))
+          if (s.containsKey('auto_sync_enabled')) {
             _autoSyncEnabled = s['auto_sync_enabled'] != 'false';
-          if (s.containsKey('sync_on_startup'))
+          }
+          if (s.containsKey('sync_on_startup')) {
             _syncOnStartup = s['sync_on_startup'] != 'false';
-          if (s.containsKey('download_mode'))
+          }
+          if (s.containsKey('download_mode')) {
             _downloadMode = _downloadModeLabel(s['download_mode']!);
-          if (s.containsKey('download_from_date'))
+          }
+          if (s.containsKey('download_from_date')) {
             _downloadFromDateCtrl.text = s['download_from_date']!;
-          if (s.containsKey('headers_only'))
+          }
+          if (s.containsKey('headers_only')) {
             _headersOnly = s['headers_only'] == 'true';
+          }
           if (s.containsKey('download_attachments_auto')) {
             _downloadAttachmentsAuto =
                 s['download_attachments_auto'] != 'false';
@@ -946,12 +563,15 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
           if (s.containsKey('retry_failed_downloads')) {
             _retryFailedDownloads = s['retry_failed_downloads'] != 'false';
           }
-          if (s.containsKey('notify_new_mail'))
+          if (s.containsKey('notify_new_mail')) {
             _notifyNewMail = s['notify_new_mail'] != 'false';
-          if (s.containsKey('notify_sync_errors'))
+          }
+          if (s.containsKey('notify_sync_errors')) {
             _notifySyncErrors = s['notify_sync_errors'] != 'false';
-          if (s.containsKey('notify_sound'))
+          }
+          if (s.containsKey('notify_sound')) {
             _notifySound = s['notify_sound'] != 'false';
+          }
           final nPrefs = NotificationPreferences.fromSettingsMap(s);
           _notifyShowPreview = nPrefs.showPreview;
           _notifyDndEnabled = nPrefs.dndEnabled;
@@ -1277,7 +897,10 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                 // Right Panel Content
                 Expanded(
                   child: SingleChildScrollView(
-                    child: _buildRightPanel(palette, themeSettings),
+                    child: CelestialPageTransition(
+                      transitionKey: _tab,
+                      child: _buildRightPanel(palette, themeSettings),
+                    ),
                   ),
                 ),
               ],
@@ -1460,25 +1083,32 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                 const Divider(height: 24),
                 _SettingsDropdownRow(
                   title: 'Synchronization interval',
-                  subtitle: 'How often CELESTIAL Mail checks for new messages',
-                  value: _syncInterval,
-                  items: const [
-                    'Every 1 minute',
-                    'Every 5 minutes',
-                    'Every 10 minutes',
-                    'Every 15 minutes',
-                    'Every 30 minutes',
-                    'Every 60 minutes',
-                    'Manual only',
+                  subtitle:
+                      'Global default for all accounts without a custom override',
+                  value: ref.watch(receivingConfigProvider).isLoaded
+                      ? ref
+                            .watch(receivingConfigProvider)
+                            .globalConfig
+                            .frequency
+                            .label
+                      : _syncInterval,
+                  items: [
+                    for (final f in ReceivingFrequency.values) f.label,
                   ],
-                  onChanged: (val) {
-                    if (val != null) {
-                      setState(() => _syncInterval = val);
-                      _updateSetting('sync_interval', val);
-                      ref
-                          .read(mailProvider.notifier)
-                          .applySyncIntervalSetting(val);
+                  onChanged: (val) async {
+                    if (val == null) return;
+                    final freq = ReceivingFrequency.fromLabel(val);
+                    setState(() => _syncInterval = freq.label);
+                    try {
+                      await ref
+                          .read(receivingConfigProvider.notifier)
+                          .setGlobalFrequency(freq);
+                    } catch (_) {
+                      await _updateSetting('sync_interval', freq.label);
                     }
+                    ref
+                        .read(mailProvider.notifier)
+                        .applyMailSetting('sync_interval', freq.label);
                   },
                   palette: palette,
                 ),
@@ -1628,12 +1258,13 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                         _customMessageLimitCtrl.text.trim(),
                       );
                       if (parsed != null && parsed >= 0) {
+                        final messenger = ScaffoldMessenger.of(context);
                         final ok = await _updateSetting(
                           'max_messages_per_sync',
                           parsed.toString(),
                         );
-                        if (ok && context.mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
+                        if (ok && mounted) {
+                          messenger.showSnackBar(
                             SnackBar(
                               content: Text('Saved message limit: $parsed'),
                             ),
@@ -1765,6 +1396,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                         _customSpeedLimitKBsCtrl.text.trim(),
                       );
                       if (kbs != null && kbs >= 0) {
+                        final messenger = ScaffoldMessenger.of(context);
                         final bytes = kbs * 1024;
                         final ok = await _updateSetting(
                           'download_speed_limit',
@@ -1773,8 +1405,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                         await ref
                             .read(mailProvider.notifier)
                             .setDownloadSpeedLimit(bytes);
-                        if (ok && context.mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
+                        if (ok && mounted) {
+                          messenger.showSnackBar(
                             SnackBar(
                               content: Text(
                                 'Applied download speed limit: $kbs KB/s',
@@ -2107,7 +1739,7 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                       acc.syncState.isError ||
                       acc.syncState == SyncConnectionState.offline ||
                       !acc.hasCredentials;
-                  final openCredentials = () => showDialog<void>(
+                  Future<void> openCredentials() => showDialog<void>(
                     context: context,
                     barrierColor: Colors.black.withValues(alpha: 0.65),
                     builder: (ctx) => EditAccountDialog(account: acc),
@@ -2226,6 +1858,93 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                               fontSize: 11,
                             ),
                           ),
+                          const SizedBox(height: 8),
+                          Builder(
+                            builder: (ctx) {
+                              final rc = ref.watch(receivingConfigProvider);
+                              final hasOver = rc.hasOverride(acc.id);
+                              final effFreq = rc.isLoaded
+                                  ? rc.effectiveFrequencyFor(acc.id)
+                                  : ReceivingFrequency.fromLabel(_syncInterval);
+                              return Row(
+                                children: [
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          'Receiving frequency',
+                                          style: TextStyle(
+                                            color: palette.text,
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w500,
+                                          ),
+                                        ),
+                                        Text(
+                                          hasOver
+                                              ? 'Custom account override (${effFreq.label})'
+                                              : 'Inherited from global default (${effFreq.label})',
+                                          style: TextStyle(
+                                            color: hasOver
+                                                ? palette.accent
+                                                : palette.muted,
+                                            fontSize: 10.8,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  if (hasOver) ...[
+                                    TextButton(
+                                      onPressed: () async {
+                                        await ref
+                                            .read(
+                                              receivingConfigProvider.notifier,
+                                            )
+                                            .clearAccountOverride(acc.id);
+                                        ref
+                                            .read(mailProvider.notifier)
+                                            .refreshAutoSyncSchedule();
+                                      },
+                                      child: const Text(
+                                        'Use global',
+                                        style: TextStyle(fontSize: 11),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 4),
+                                  ],
+                                  CelestialDropdown<int>(
+                                    height: 30,
+                                    minMenuWidth: 168,
+                                    value: effFreq.minutes,
+                                    options: [
+                                      for (final f in ReceivingFrequency.values)
+                                        CelestialDropdownOption(
+                                          value: f.minutes,
+                                          label: f.label,
+                                        ),
+                                    ],
+                                    onChanged: (mins) async {
+                                      final chosen =
+                                          ReceivingFrequency.fromMinutes(mins);
+                                      await ref
+                                          .read(
+                                            receivingConfigProvider.notifier,
+                                          )
+                                          .setAccountFrequencyOverride(
+                                            acc.id,
+                                            chosen,
+                                          );
+                                      ref
+                                          .read(mailProvider.notifier)
+                                          .refreshAutoSyncSchedule();
+                                    },
+                                  ),
+                                ],
+                              );
+                            },
+                          ),
                           if (acc.lastError != null &&
                               acc.lastError!.isNotEmpty)
                             Padding(
@@ -2303,6 +2022,9 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                                       : 'Enable Auto Sync',
                                 ),
                                 onPressed: () async {
+                                  final messenger = ScaffoldMessenger.of(
+                                    context,
+                                  );
                                   try {
                                     await ref
                                         .read(mailProvider.notifier)
@@ -2311,10 +2033,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                                           !acc.autoSyncEnabled,
                                         );
                                   } catch (error) {
-                                    if (context.mounted) {
-                                      ScaffoldMessenger.of(
-                                        context,
-                                      ).showSnackBar(
+                                    if (mounted) {
+                                      messenger.showSnackBar(
                                         SnackBar(
                                           backgroundColor: Colors.redAccent,
                                           content: Text(
@@ -2390,23 +2110,31 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
             _SettingsDropdownRow(
               title: 'Background sync frequency',
               subtitle:
-                  'Applies automatically while CELESTIAL Mail is running.',
-              value: _syncInterval,
-              items: const [
-                'Every 1 minute',
-                'Every 5 minutes',
-                'Every 10 minutes',
-                'Every 15 minutes',
-                'Every 30 minutes',
-                'Every 60 minutes',
-                'Manual only',
+                  'Global default for all accounts without a custom override.',
+              value: ref.watch(receivingConfigProvider).isLoaded
+                  ? ref
+                        .watch(receivingConfigProvider)
+                        .globalConfig
+                        .frequency
+                        .label
+                  : _syncInterval,
+              items: [
+                for (final f in ReceivingFrequency.values) f.label,
               ],
               onChanged: (val) async {
-                if (val != null) {
-                  setState(() => _syncInterval = val);
-                  await _updateSetting('sync_interval', val);
-                  ref.read(mailProvider.notifier).applySyncIntervalSetting(val);
+                if (val == null) return;
+                final freq = ReceivingFrequency.fromLabel(val);
+                setState(() => _syncInterval = freq.label);
+                try {
+                  await ref
+                      .read(receivingConfigProvider.notifier)
+                      .setGlobalFrequency(freq);
+                } catch (_) {
+                  await _updateSetting('sync_interval', freq.label);
                 }
+                ref
+                    .read(mailProvider.notifier)
+                    .applyMailSetting('sync_interval', freq.label);
               },
               palette: palette,
             ),
@@ -2708,102 +2436,240 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
         return _KeyboardShortcutsSection(palette: palette);
 
       case SettingsTab.about:
-        return _SettingsCard(
-          title: 'ABOUT CELESTIAL MAIL',
-          palette: palette,
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
+            // 1. Application Identity
+            _SettingsCard(
+              title: 'APPLICATION IDENTITY',
+              palette: palette,
               children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(14),
-                  child: Image.asset(
-                    'assets/images/CelestialMail_Logo_44x44.png',
-                    width: 54,
-                    height: 54,
-                    fit: BoxFit.cover,
-                  ),
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'CELESTIAL Mail',
-                        style: TextStyle(
-                          color: palette.text,
-                          fontSize: 18,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: -0.3,
-                        ),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Container(
+                      width: 72,
+                      height: 72,
+                      padding: const EdgeInsets.all(6),
+                      decoration: BoxDecoration(
+                        color: palette.isAmoled
+                            ? const Color(0xFF0E0E12)
+                            : palette.soft,
+                        borderRadius: BorderRadius.circular(18),
+                        border: Border.all(color: palette.border),
                       ),
-                      const SizedBox(height: 4),
-                      Text(
-                        'A private, local-first home for your email',
-                        style: TextStyle(color: palette.muted, fontSize: 12.5),
-                      ),
-                      const SizedBox(height: 8),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 9,
-                          vertical: 4,
-                        ),
-                        decoration: BoxDecoration(
-                          color: palette.soft,
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: Text(
-                          'Version 2.0.0+1',
-                          style: TextStyle(
-                            color: palette.textSecondary,
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w600,
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(12),
+                        child: Image.asset(
+                          'assets/images/CelestialMail_AppIcon_Master_512.png',
+                          fit: BoxFit.contain,
+                          errorBuilder: (_, _, _) => Image.asset(
+                            'assets/images/CelestialMail_Logo_44x44.png',
+                            fit: BoxFit.contain,
                           ),
                         ),
                       ),
-                    ],
+                    ),
+                    const SizedBox(width: 18),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'CELESTIAL Mail',
+                            style: TextStyle(
+                              color: palette.text,
+                              fontSize: 22,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: -0.4,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            'A private, local-first home for your email.',
+                            style: TextStyle(
+                              color: palette.textSecondary,
+                              fontSize: 13.5,
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 4,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: palette.accent.withValues(alpha: 0.14),
+                                  borderRadius: BorderRadius.circular(20),
+                                  border: Border.all(
+                                    color: palette.accent.withValues(alpha: 0.35),
+                                  ),
+                                ),
+                                child: Text(
+                                  'Version 2.0.0+1',
+                                  style: TextStyle(
+                                    color: palette.accent,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 4,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: palette.soft,
+                                  borderRadius: BorderRadius.circular(20),
+                                  border: Border.all(color: palette.border),
+                                ),
+                                child: Text(
+                                  'Windows Desktop',
+                                  style: TextStyle(
+                                    color: palette.textSecondary,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+
+            // 2. Version & Build Information
+            _SettingsCard(
+              title: 'VERSION & BUILD INFORMATION',
+              palette: palette,
+              children: [
+                _AboutInfoRow(
+                  label: 'Application Version',
+                  value: '2.0.0 (Build 1)',
+                  palette: palette,
+                ),
+                const Divider(height: 18),
+                _AboutInfoRow(
+                  label: 'Platform & Runtime',
+                  value: 'Windows x64 · Flutter + Native Rust',
+                  palette: palette,
+                ),
+                const Divider(height: 18),
+                _AboutInfoRow(
+                  label: 'Storage Engine',
+                  value: 'CelestialMail.cst v3 (ChaCha20-Poly1305 AEAD)',
+                  palette: palette,
+                ),
+                const Divider(height: 18),
+                _AboutInfoRow(
+                  label: 'Account & Mail Engine',
+                  value: 'Native Rust IMAP / POP3 (PIPELINING) / SMTP',
+                  palette: palette,
+                ),
+                const Divider(height: 18),
+                _AboutInfoRow(
+                  label: 'Credential Storage',
+                  value: 'Windows Credential Manager (DPAPI)',
+                  palette: palette,
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+
+            // 2b. Serverless OTA Software Updates
+            _SoftwareUpdatesCard(palette: palette),
+            const SizedBox(height: 16),
+
+            // 3. Application Description
+            _SettingsCard(
+              title: 'ABOUT THE APPLICATION',
+              palette: palette,
+              children: [
+                Text(
+                  'CELESTIAL Mail is a fast, local-first desktop email client built with Flutter and Rust. Your messages, attachments, metadata, and search index reside on your device in an authenticated-encrypted Celestial Storage Technology (.cst) container with incremental delta commits, while passwords and OAuth tokens stay strictly protected in Windows Credential Manager.',
+                  style: TextStyle(
+                    color: palette.textSecondary,
+                    fontSize: 12.8,
+                    height: 1.55,
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 6),
-            Text(
-              'Local-first Windows desktop mail client built with Flutter and Rust. Uses a single encrypted CelestialMail.cst v3 container (ChaCha20-Poly1305 with incremental delta frames), Windows Credential Manager (DPAPI) for passwords and credentials, and a native Rust IMAP/POP3/SMTP account engine.',
-              style: TextStyle(
-                color: palette.muted,
-                fontSize: 12.5,
-                height: 1.45,
-              ),
-            ),
-            const SizedBox(height: 12),
-            Text(
-              'Published by Celestial Code Co. Legal information and open-source notices are available offline below.',
-              style: TextStyle(color: palette.muted, fontSize: 12, height: 1.4),
-            ),
-            const SizedBox(height: 14),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
+            const SizedBox(height: 16),
+
+            // 4. Publisher Information
+            _SettingsCard(
+              title: 'PUBLISHER',
+              palette: palette,
               children: [
-                OutlinedButton.icon(
-                  onPressed: () => showLicensePage(
+                _AboutInfoRow(
+                  label: 'Publisher',
+                  value: 'Celestial Code Co.',
+                  palette: palette,
+                ),
+                const Divider(height: 18),
+                _AboutInfoRow(
+                  label: 'Product Line',
+                  value: 'CELESTIAL Mail Desktop',
+                  palette: palette,
+                ),
+                const Divider(height: 18),
+                _AboutInfoRow(
+                  label: 'Copyright',
+                  value: '© Celestial Code Co. All rights reserved.',
+                  palette: palette,
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+
+            // 5, 6, 7. Legal & Open-Source Information
+            _SettingsCard(
+              title: 'LEGAL & LICENSES',
+              palette: palette,
+              children: [
+                _AboutActionTile(
+                  icon: Icons.menu_book_outlined,
+                  title: 'Open-source licenses',
+                  subtitle:
+                      'View third-party notices for Flutter, Dart, and Rust dependencies.',
+                  onTap: () => showLicensePage(
                     context: context,
                     applicationName: 'CELESTIAL Mail 2.0',
                     applicationVersion: '2.0.0+1',
                   ),
-                  icon: const Icon(Icons.menu_book_outlined, size: 16),
-                  label: const Text('Open-source licenses'),
+                  palette: palette,
                 ),
-                OutlinedButton.icon(
-                  onPressed: _showPrivacyPolicyDialog,
-                  icon: const Icon(Icons.policy_outlined, size: 16),
-                  label: const Text('Privacy Policy'),
+                const Divider(height: 16),
+                _AboutActionTile(
+                  icon: Icons.policy_outlined,
+                  title: 'Privacy Policy',
+                  subtitle:
+                      'Offline privacy notice detailing local storage and network behavior.',
+                  onTap: _showPrivacyPolicyDialog,
+                  palette: palette,
                 ),
-                OutlinedButton.icon(
-                  onPressed: _showTermsAndConditionsDialog,
-                  icon: const Icon(Icons.description_outlined, size: 16),
-                  label: const Text('Terms & Conditions'),
+                const Divider(height: 16),
+                _AboutActionTile(
+                  icon: Icons.description_outlined,
+                  title: 'Terms & Conditions',
+                  subtitle:
+                      'Software usage terms and conditions published by Celestial Code Co.',
+                  onTap: _showTermsAndConditionsDialog,
+                  palette: palette,
                 ),
               ],
             ),
@@ -2902,25 +2768,20 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
                     style: TextStyle(color: palette.muted, fontSize: 12.5),
                   ),
                   const SizedBox(height: 12),
-                  DropdownButtonFormField<int>(
+                  CelestialDropdown<int>(
+                    expanded: true,
                     value: selectedDelay,
-                    dropdownColor: palette.surface,
-                    decoration: InputDecoration(
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                    ),
-                    items: const [
-                      DropdownMenuItem(
+                    options: const [
+                      CelestialDropdownOption(
                         value: 0,
-                        child: Text('Immediate (0 seconds)'),
+                        label: 'Immediate (0 seconds)',
                       ),
-                      DropdownMenuItem(value: 5, child: Text('5 seconds')),
-                      DropdownMenuItem(value: 10, child: Text('10 seconds')),
-                      DropdownMenuItem(value: 30, child: Text('30 seconds')),
+                      CelestialDropdownOption(value: 5, label: '5 seconds'),
+                      CelestialDropdownOption(value: 10, label: '10 seconds'),
+                      CelestialDropdownOption(value: 30, label: '30 seconds'),
                     ],
                     onChanged: (v) {
-                      if (v != null) setDialogState(() => selectedDelay = v);
+                      setDialogState(() => selectedDelay = v);
                     },
                   ),
                 ],
@@ -3138,901 +2999,6 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
         const SizedBox(height: 18),
         // Section B — MAIL RETENTION & CLEANUP (unified single feature)
         const AutomaticEmailCleanupCard(),
-      ],
-    );
-  }
-
-  Widget _buildCstAndDiagnosticsCard(CelestialThemePalette palette) {
-    final repo = ref.read(mailRepositoryProvider);
-    final infoFuture = _storageInfoFuture ??= repo.getStorageInfo();
-    return _SettingsCard(
-      title: 'CELESTIAL STORAGE (.CST) & INTEGRITY DIAGNOSTICS',
-      palette: palette,
-      children: [
-        Text(
-          'Encrypted, deduplicated, versioned .cst container format (ChaCha20-Poly1305 AEAD + HKDF-SHA256 + SHA-256 verification). '
-          'All messages, inline images, attachments, folders, rules, contacts, calendars, tasks, and settings commit atomically to the active .cst store.',
-          style: TextStyle(color: palette.muted, fontSize: 12, height: 1.45),
-        ),
-        const SizedBox(height: 12),
-        FutureBuilder<Map<String, dynamic>>(
-          future: infoFuture,
-          builder: (context, snapshot) {
-            if (snapshot.hasError) {
-              return Container(
-                width: double.infinity,
-                margin: const EdgeInsets.only(bottom: 12),
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: const Color(0xFFEF4444).withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(
-                    color: const Color(0xFFEF4444).withValues(alpha: 0.45),
-                  ),
-                ),
-                child: Text(
-                  'Storage error: ${snapshot.error}',
-                  style: const TextStyle(color: Color(0xFFEF4444), fontSize: 12),
-                ),
-              );
-            }
-            if (!snapshot.hasData || snapshot.data!.isEmpty) {
-              return const SizedBox.shrink();
-            }
-            final info = snapshot.data!;
-            final lastErr = _storageError ?? info['last_error']?.toString();
-            final cstActive = info['cst_active'] == true;
-            final verified = info['verified'] == true;
-            final legacyPreserved = info['legacy_sqlite_preserved'] == true;
-            final sha = info['last_payload_sha256']?.toString() ?? 'pending';
-            final shortSha = sha.length > 16 ? '${sha.substring(0, 16)}…' : sha;
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (lastErr != null && lastErr.isNotEmpty)
-                  Container(
-                    width: double.infinity,
-                    margin: const EdgeInsets.only(bottom: 10),
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFEF4444).withValues(alpha: 0.12),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(
-                        color: const Color(0xFFEF4444).withValues(alpha: 0.45),
-                      ),
-                    ),
-                    child: Row(
-                      children: [
-                        const Icon(
-                          Icons.error_outline_rounded,
-                          size: 16,
-                          color: Color(0xFFEF4444),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: SelectableText(
-                            lastErr,
-                            style: const TextStyle(
-                              color: Color(0xFFEF4444),
-                              fontSize: 12,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                Container(
-                  width: double.infinity,
-                  margin: const EdgeInsets.only(bottom: 12),
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: palette.soft,
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: palette.border),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Icon(
-                            verified
-                                ? Icons.verified_user_outlined
-                                : Icons.warning_amber_rounded,
-                            size: 16,
-                            color: verified
-                                ? palette.statusOnline
-                                : const Color(0xFFF59E0B),
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            cstActive
-                                ? 'Active Storage: Encrypted CST v${info['format_version']} (${info['cipher']}) · ${verified ? 'Verified' : 'Unverified'}'
-                                : 'Legacy SQLite Mode',
-                            style: TextStyle(
-                              color: palette.text,
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 6),
-                      if (info['active_cst_path'] != null)
-                        SelectableText(
-                          'Active .cst container: ${info['active_cst_path']}',
-                          style: TextStyle(
-                            color: palette.accent,
-                            fontSize: 11.5,
-                          ),
-                        ),
-                      const SizedBox(height: 6),
-                      Text(
-                        'Container size: ${_formatStorageSize((info['file_size_bytes'] as num?)?.toInt() ?? 0)} · '
-                        'Stored messages: ${info['stored_messages'] ?? info['message_count'] ?? 0} · '
-                        'All Mail (excl. Trash/Spam): ${info['all_mail_messages'] ?? info['message_count'] ?? 0}\n'
-                        'FTS indexed: ${info['fts_indexed_messages'] ?? 0} · '
-                        'Pending index: ${info['pending_index_messages'] ?? 0} · '
-                        'Index sync: ${(info['index_in_sync'] ?? true) == true ? 'OK' : 'Out of sync'}\n'
-                        'Attachment records: ${info['attachment_count'] ?? 0} (downloaded: ${info['downloaded_attachment_count'] ?? 0}) · '
-                        'Inline CIDs: ${info['inline_cid_count'] ?? 0} · '
-                        'Unique blobs: ${info['unique_blob_count'] ?? 0} · '
-                        'Attachment size: ${_formatStorageSize((info['attachment_storage_bytes'] as num?)?.toInt() ?? 0)} '
-                        '(dedup saved ${_formatStorageSize((info['deduplicated_bytes_saved'] as num?)?.toInt() ?? 0)})\n'
-                        'Delta frames: ${info['delta_frame_count'] ?? 0} (${_formatStorageSize((info['delta_bytes'] as num?)?.toInt() ?? 0)}) · '
-                        'SHA-256: $shortSha · Last commit: ${info['last_commit_utc'] ?? 'N/A'}',
-                        style: TextStyle(
-                          color: palette.textSecondary,
-                          fontSize: 11.5,
-                          height: 1.45,
-                        ),
-                      ),
-                      if (legacyPreserved) ...[
-                        const SizedBox(height: 4),
-                        Text(
-                          'Legacy SQLite preserved safely at ${info['legacy_sqlite_path']}'
-                          '${info['pre_migration_backup_path'] != null ? ' (Pre-migration backup: ${info['pre_migration_backup_path']})' : ''}',
-                          style: TextStyle(
-                            color: palette.muted,
-                            fontSize: 11,
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-              ],
-            );
-          },
-        ),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            ElevatedButton.icon(
-              onPressed: _storageBusy ? null : _createCstStorage,
-              icon: const Icon(Icons.create_new_folder_outlined, size: 16),
-              label: const Text('Create .cst Storage'),
-            ),
-            OutlinedButton.icon(
-              onPressed: _storageBusy ? null : _openCstStorage,
-              icon: const Icon(Icons.file_open_outlined, size: 16),
-              label: const Text('Open .cst Storage'),
-            ),
-            OutlinedButton.icon(
-              onPressed: _storageBusy ? null : _createDatabaseBackup,
-              icon: const Icon(Icons.backup_outlined, size: 16),
-              label: const Text('Create .cst Backup'),
-            ),
-            OutlinedButton.icon(
-              onPressed: _storageBusy ? null : _restoreDatabase,
-              icon: const Icon(Icons.restore_page_outlined, size: 16),
-              label: const Text('Restore .cst Backup'),
-            ),
-            OutlinedButton.icon(
-              onPressed: _storageBusy ? null : _recoverFromCstBackup,
-              icon: const Icon(Icons.healing_outlined, size: 16),
-              label: const Text('Recover from .cst.bak'),
-            ),
-            OutlinedButton.icon(
-              onPressed: _storageBusy
-                  ? null
-                  : () async {
-                      try {
-                        final backups = await repo.listCstBackups();
-                        if (!mounted) return;
-                        setState(() {
-                          _backupStatusMessage = backups.isEmpty
-                              ? 'No .cst backup files found in Backups/.'
-                              : 'Found ${backups.length} .cst backup(s): ${backups.take(5).map((b) => b.split(RegExp(r'[\\/]')).last).join(', ')}';
-                        });
-                      } catch (e) {
-                        if (mounted) {
-                          setState(() {
-                            _storageError = 'Could not list backups: $e';
-                            _backupStatusMessage = _storageError;
-                          });
-                        }
-                      }
-                    },
-              icon: const Icon(Icons.inventory_2_outlined, size: 16),
-              label: const Text('List .cst Backups'),
-            ),
-            OutlinedButton.icon(
-              onPressed: _storageBusy
-                  ? null
-                  : () async {
-                      final path = await repo.pickCstFile(
-                        title: 'Select .cst file to validate',
-                      );
-                      if (path == null || path.trim().isEmpty) return;
-                      setState(() {
-                        _storageBusy = true;
-                        _storageError = null;
-                      });
-                      try {
-                        final rep = await repo.validateCstStore(path);
-                        if (!mounted) return;
-                        setState(() {
-                          _storageBusy = false;
-                          _backupStatusMessage =
-                              '.cst v${rep['format_version']} validation: valid=${rep['valid']}, msgs=${rep['message_count']}, blobs=${rep['unique_blob_count']}, sha256=${rep['payload_sha256']}';
-                        });
-                      } catch (e) {
-                        if (mounted) {
-                          setState(() {
-                            _storageBusy = false;
-                            _storageError = 'CST validation failed: $e';
-                            _backupStatusMessage = _storageError;
-                          });
-                        }
-                      }
-                    },
-              icon: const Icon(Icons.verified_outlined, size: 16),
-              label: const Text('Validate .cst File'),
-            ),
-            OutlinedButton.icon(
-              onPressed: _storageBusy
-                  ? null
-                  : () async {
-                      setState(() {
-                        _storageBusy = true;
-                        _storageError = null;
-                      });
-                      try {
-                        final res = await repo.migrateToCst();
-                        if (!mounted) return;
-                        _refreshStorageUi();
-                        setState(() {
-                          _storageBusy = false;
-                          _backupStatusMessage =
-                              'Verified & synced ${res['messages_migrated']} msgs & ${res['unique_blobs_written']} unique blobs to ${res['cst_path']} (backup: ${res['backup_sqlite_path']}).';
-                        });
-                      } catch (e) {
-                        if (mounted) {
-                          setState(() {
-                            _storageBusy = false;
-                            _storageError = 'Migration failed: $e';
-                            _backupStatusMessage = _storageError;
-                          });
-                        }
-                      }
-                    },
-              icon: const Icon(Icons.enhanced_encryption_outlined, size: 16),
-              label: const Text('Export / Migrate .cst Snapshot'),
-            ),
-            OutlinedButton.icon(
-              onPressed: () async {
-                try {
-                  final diag = await repo.getStorageDiagnostics();
-                  if (mounted) setState(() => _storageDiagnostics = diag);
-                } catch (e) {
-                  if (mounted) {
-                    setState(() => _storageError = 'Diagnostics failed: $e');
-                  }
-                }
-              },
-              icon: const Icon(Icons.analytics_outlined, size: 16),
-              label: const Text('Run Storage Diagnostics'),
-            ),
-            OutlinedButton.icon(
-              onPressed: () async {
-                try {
-                  final res = await repo.cleanupOrphanedFiles();
-                  final diag = await repo.getStorageDiagnostics();
-                  if (mounted) {
-                    setState(() {
-                      _storageDiagnostics = diag;
-                      _backupStatusMessage =
-                          'Cleaned ${res['removed_files']} orphaned file(s), freed ${res['freed_bytes']} bytes.';
-                    });
-                  }
-                } catch (e) {
-                  if (mounted) {
-                    setState(() => _storageError = 'Cleanup failed: $e');
-                  }
-                }
-              },
-              icon: const Icon(Icons.cleaning_services_outlined, size: 16),
-              label: const Text('Cleanup Orphaned Files'),
-            ),
-          ],
-        ),
-        if (_storageDiagnostics != null) ...[
-          const SizedBox(height: 12),
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: palette.soft,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: palette.border),
-            ),
-            child: Text(
-              'DB: ${_formatStorageSize((_storageDiagnostics!['database_bytes'] as num?)?.toInt() ?? 0)} · '
-              'Attachments: ${_formatStorageSize((_storageDiagnostics!['attachments_bytes'] as num?)?.toInt() ?? 0)} · '
-              '.cst Archives: ${_formatStorageSize((_storageDiagnostics!['cst_archives_bytes'] as num?)?.toInt() ?? 0)}\n'
-              'Duplicate attachment groups: ${_storageDiagnostics!['duplicate_attachment_groups']} '
-              '(reclaimable: ${_formatStorageSize((_storageDiagnostics!['duplicate_reclaimable_bytes'] as num?)?.toInt() ?? 0)}) · '
-              'Orphaned files: ${(_storageDiagnostics!['orphaned_files'] as List<dynamic>? ?? const []).length} · '
-              'Missing attachments: ${(_storageDiagnostics!['missing_attachment_ids'] as List<dynamic>? ?? const []).length} · '
-              'Corrupted files: ${(_storageDiagnostics!['corrupted_files'] as List<dynamic>? ?? const []).length}',
-              style: TextStyle(
-                color: palette.textSecondary,
-                fontSize: 12,
-                height: 1.5,
-              ),
-            ),
-          ),
-        ],
-      ],
-    );
-  }
-
-  Widget _buildStorageCard(CelestialThemePalette palette) {
-    final mailState = ref.watch(mailProvider);
-    final storageService = NativeMailService.instance;
-    final storageRoot = storageService.storageRoot;
-    final usageFuture = _storageUsageFuture ??= storageRoot == null
-        ? Future<StorageUsage>.error(
-            StateError('Storage location is not initialized.'),
-          )
-        : storageService.getStorageUsage();
-    final layoutFuture = _layoutInspectionFuture ??= ref
-        .read(mailRepositoryProvider)
-        .inspectStorageLayout();
-    return _SettingsCard(
-      title: 'STORAGE LOCATION',
-      palette: palette,
-      children: [
-        Text(
-          'Current storage directory',
-          style: TextStyle(
-            color: palette.text,
-            fontSize: 13.5,
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-        const SizedBox(height: 5),
-        SelectableText(
-          storageRoot ?? 'Storage location unavailable',
-          style: TextStyle(color: palette.accent, fontSize: 12.5),
-        ),
-        if (Platform.isWindows &&
-            storageRoot != null &&
-            storageService.visibleDocumentsStoragePath != null &&
-            storageService.visibleDocumentsStoragePath!.toLowerCase() !=
-                storageRoot.toLowerCase()) ...[
-          const SizedBox(height: 8),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-            decoration: BoxDecoration(
-              color: palette.soft,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: palette.border),
-            ),
-            child: Row(
-              children: [
-                Icon(Icons.info_outline_rounded, size: 15, color: palette.accent),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    'Windows Explorer "Documents" currently points to ${storageService.visibleDocumentsStoragePath}. Click "Open storage folder" to view the current folder or move it to Explorer Documents.',
-                    style: TextStyle(color: palette.textSecondary, fontSize: 11.5),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                TextButton(
-                  onPressed: _storageBusy
-                      ? null
-                      : () async {
-                          final dest = storageService.visibleDocumentsStoragePath!;
-                          setState(() {
-                            _storageBusy = true;
-                            _backupStatusMessage = null;
-                          });
-                          try {
-                            final moved = await storageService.migrateStorage(dest);
-                            if (mounted) {
-                              setState(() {
-                                _storageUsageFuture = null;
-                                _backupStatusMessage =
-                                    'Moved mail storage to $moved';
-                              });
-                            }
-                          } catch (e) {
-                            if (mounted) {
-                              setState(() {
-                                _backupStatusMessage = 'Move failed: $e';
-                              });
-                            }
-                          } finally {
-                            if (mounted) setState(() => _storageBusy = false);
-                          }
-                        },
-                  child: const Text('Move to Documents'),
-                ),
-              ],
-            ),
-          ),
-        ],
-        const SizedBox(height: 14),
-        FutureBuilder<StorageUsage>(
-          future: usageFuture,
-          builder: (context, snapshot) {
-            if (snapshot.hasError) {
-              return Text(
-                'Could not read storage information: ${snapshot.error}',
-                style: const TextStyle(color: Color(0xFFEF4444), fontSize: 12),
-              );
-            }
-            if (!snapshot.hasData) {
-              return const LinearProgressIndicator(minHeight: 2);
-            }
-            final usage = snapshot.data!;
-            return Wrap(
-              spacing: 22,
-              runSpacing: 10,
-              children: [
-                _StorageMetric(
-                  label: '.cst Store / DB',
-                  value: _formatStorageSize(usage.databaseBytes),
-                  palette: palette,
-                ),
-                _StorageMetric(
-                  label: 'Attachments',
-                  value: _formatStorageSize(usage.attachmentBytes),
-                  palette: palette,
-                ),
-                _StorageMetric(
-                  label: 'Available disk space',
-                  value: _formatStorageSize(usage.availableBytes),
-                  palette: palette,
-                ),
-              ],
-            );
-          },
-        ),
-        const SizedBox(height: 14),
-        FutureBuilder<Map<String, dynamic>>(
-          future: layoutFuture,
-          builder: (context, snapshot) {
-            if (!snapshot.hasData || snapshot.data!.isEmpty) {
-              return const SizedBox.shrink();
-            }
-            final info = snapshot.data!;
-            final cloud = Map<String, dynamic>.from(
-              (info['cloud_sync'] as Map?) ?? const {},
-            );
-            final isCloud = cloud['is_cloud_synced'] == true;
-            final provider = cloud['provider']?.toString() ?? 'Cloud Sync';
-            final recommendation =
-                cloud['recommendation']?.toString() ??
-                r'Keep active storage on a local non-synced folder such as C:\CelestialMailData.';
-            final dirsPresent =
-                (info['directories_present'] as num?)?.toInt() ?? 0;
-            final dirsExpected =
-                (info['directories_expected'] as num?)?.toInt() ?? 30;
-            final legacyAttachments =
-                (info['legacy_attachment_files'] as num?)?.toInt() ?? 0;
-            final duplicateGroups =
-                (info['duplicate_file_groups'] as num?)?.toInt() ?? 0;
-            final brokenRefs =
-                (info['broken_attachment_refs'] as num?)?.toInt() ?? 0;
-            final needsOrganize =
-                legacyAttachments > 0 || dirsPresent < dirsExpected;
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (isCloud) ...[
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFF59E0B).withValues(alpha: 0.12),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(
-                        color: const Color(0xFFF59E0B).withValues(alpha: 0.45),
-                      ),
-                    ),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Icon(
-                          Icons.cloud_off_outlined,
-                          size: 18,
-                          color: Color(0xFFD97706),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                'Cloud-synced storage detected ($provider)',
-                                style: TextStyle(
-                                  color: palette.text,
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              const SizedBox(height: 3),
-                              Text(
-                                '${cloud['warning'] ?? 'Active database and .cst writes inside $provider can trigger file-lock conflicts and slower sync.'} '
-                                'CELESTIAL Mail will never move your data silently. $recommendation',
-                                style: TextStyle(
-                                  color: palette.textSecondary,
-                                  fontSize: 11.5,
-                                  height: 1.4,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        TextButton(
-                          onPressed: _storageBusy
-                              ? null
-                              : _changeStorageLocation,
-                          child: const Text('Choose local folder'),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                ],
-                if (legacyAttachments > 0) ...[
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: palette.soft,
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: palette.border),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'Legacy Attachment Migration · $legacyAttachments loose file(s) detected',
-                          style: TextStyle(
-                            color: palette.text,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          'Duplicate file groups: $duplicateGroups · Broken attachment refs: $brokenRefs',
-                          style: TextStyle(
-                            color: palette.textSecondary,
-                            fontSize: 11.5,
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: [
-                            OutlinedButton.icon(
-                              onPressed: _storageBusy
-                                  ? null
-                                  : () => _runLayoutMigration(dryRun: true),
-                              icon: const Icon(Icons.preview_outlined, size: 15),
-                              label: const Text('Preview Layout Migration'),
-                            ),
-                            OutlinedButton.icon(
-                              onPressed: _storageBusy || !needsOrganize
-                                  ? null
-                                  : () => _runLayoutMigration(dryRun: false),
-                              icon: const Icon(
-                                Icons.folder_copy_outlined,
-                                size: 15,
-                              ),
-                              label: const Text('Organize Filesystem Layout'),
-                            ),
-                          ],
-                        ),
-                        if (_layoutMigrationResult != null) ...[
-                          const SizedBox(height: 8),
-                          Text(
-                            _layoutMigrationResult!['dry_run'] == true
-                                ? 'Dry run: ${_layoutMigrationResult!['planned_count'] ?? 0} planned · ${_layoutMigrationResult!['skipped_count'] ?? 0} skipped · Backup required before write.'
-                                : 'Migrated: ${_layoutMigrationResult!['migrated_count'] ?? 0} · Failed: ${_layoutMigrationResult!['failed_count'] ?? 0} · Backup: ${_layoutMigrationResult!['backup_path'] ?? 'none'}',
-                            style: TextStyle(
-                              color: palette.textSecondary,
-                              fontSize: 11.5,
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                ],
-              ],
-            );
-          },
-        ),
-        const SizedBox(height: 14),
-        Text(
-          'Primary single-file store: CelestialMail.cst. '
-          'Backups and exports are created only when explicitly requested. '
-          'Passwords remain in Windows Credential Manager.',
-          style: TextStyle(color: palette.muted, fontSize: 12, height: 1.4),
-        ),
-        const SizedBox(height: 14),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            OutlinedButton.icon(
-              onPressed: _storageBusy ? null : _changeStorageLocation,
-              icon: const Icon(Icons.drive_file_move_outline, size: 16),
-              label: const Text('Change storage location'),
-            ),
-            OutlinedButton.icon(
-              onPressed: _storageBusy ? null : _openStorageFolder,
-              icon: const Icon(Icons.folder_open_outlined, size: 16),
-              label: const Text('Open storage folder'),
-            ),
-            OutlinedButton.icon(
-              onPressed: _storageBusy ? null : _switchLocalProfile,
-              icon: const Icon(Icons.switch_account_outlined, size: 16),
-              label: const Text('Switch local profile'),
-            ),
-            OutlinedButton.icon(
-              onPressed: _storageBusy ? null : _resetStorageData,
-              style: OutlinedButton.styleFrom(
-                foregroundColor: const Color(0xFFEF4444),
-                side: const BorderSide(color: Color(0xFFEF4444)),
-              ),
-              icon: const Icon(Icons.delete_forever_outlined, size: 16),
-              label: const Text('Reset'),
-            ),
-          ],
-        ),
-        if (_storageBusy) ...[
-          const SizedBox(height: 10),
-          const LinearProgressIndicator(minHeight: 2),
-        ],
-        if (_backupStatusMessage != null) ...[
-          const SizedBox(height: 10),
-          SelectableText(
-            _backupStatusMessage!,
-            style: TextStyle(color: palette.textSecondary, fontSize: 11.5),
-          ),
-        ],
-        const SizedBox(height: 12),
-        Text(
-          'Connected accounts: ${mailState.accounts.length} · All Mail (excl. Trash/Spam): ${mailState.mailboxCounts.allMailTotal}',
-          style: TextStyle(color: palette.muted, fontSize: 12.5),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildBackupPanel(CelestialThemePalette palette) {
-    final mailState = ref.watch(mailProvider);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        _SettingsCard(
-          title: 'IMPORT MAIL',
-          palette: palette,
-          children: [
-            Text(
-              'Import standard exported mail files (.eml, .mbox, .emlx). Proprietary eM Client databases are not read directly — export from eM Client as EML or MBOX first.',
-              style: TextStyle(
-                color: palette.muted,
-                fontSize: 12.5,
-                height: 1.4,
-              ),
-            ),
-            const SizedBox(height: 12),
-            ElevatedButton.icon(
-              onPressed: () {
-                showDialog(
-                  context: context,
-                  barrierColor: Colors.black.withValues(alpha: 0.6),
-                  builder: (_) => const ImportWizardDialog(),
-                );
-              },
-              icon: const Icon(Icons.move_to_inbox_rounded, size: 16),
-              label: const Text('Open Import Wizard'),
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-        _SettingsCard(
-          title: 'BACKUP & RESTORE (NON-SECRET SETTINGS)',
-          palette: palette,
-          children: [
-            Text(
-              'Export preferences and non-secret account configuration to JSON. Passwords and OAuth tokens stay encrypted inside Windows Credential Manager and are never exported.',
-              style: TextStyle(
-                color: palette.muted,
-                fontSize: 12.5,
-                height: 1.4,
-              ),
-            ),
-            const SizedBox(height: 16),
-            Row(
-              children: [
-                ElevatedButton.icon(
-                  onPressed: () async {
-                    try {
-                      final settings = await NativeMailService.instance
-                          .getSettings();
-                      final storageRoot =
-                          NativeMailService.instance.storageRoot;
-                      if (storageRoot == null) {
-                        throw StateError(
-                          'Storage location is not initialized.',
-                        );
-                      }
-                      final dir = Directory('$storageRoot\\Exports');
-                      await dir.create(recursive: true);
-                      final outFile = File(
-                        '${dir.path}\\celestial_mail_backup.json',
-                      );
-                      final payload = {
-                        'exported_at': DateTime.now().toUtc().toIso8601String(),
-                        'settings': settings,
-                        'accounts': mailState.accounts
-                            .map(
-                              (a) => {
-                                'id': a.id,
-                                'email': a.emailAddress,
-                                'display_name': a.displayName,
-                                'provider': a.providerType.name,
-                                'auth_mode': a.authMode.name,
-                                'incoming_protocol': a.incomingProtocol,
-                                'imap_host': a.imapHost,
-                                'imap_port': a.imapPort,
-                                'imap_ssl': a.imapSsl,
-                                'smtp_host': a.smtpHost,
-                                'smtp_port': a.smtpPort,
-                                'smtp_ssl': a.smtpSsl,
-                              },
-                            )
-                            .toList(),
-                      };
-                      await outFile.writeAsString(
-                        const JsonEncoder.withIndent('  ').convert(payload),
-                      );
-                      if (mounted) {
-                        setState(() {
-                          _backupStatusMessage =
-                              'Exported non-secret settings to ${outFile.path}';
-                        });
-                      }
-                    } catch (e) {
-                      if (mounted) {
-                        setState(() {
-                          _backupStatusMessage = 'Export failed: $e';
-                        });
-                      }
-                    }
-                  },
-                  icon: const Icon(Icons.download_rounded, size: 16),
-                  label: const Text('Export Settings Backup'),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: palette.accent,
-                    foregroundColor: palette.actionText,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 12,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                OutlinedButton.icon(
-                  onPressed: () async {
-                    try {
-                      final picked = await NativeMailService.instance
-                          .pickLocalFile();
-                      if (picked == null || picked.isEmpty) return;
-                      final file = File(picked);
-                      if (!await file.exists()) {
-                        throw Exception('Selected backup file does not exist.');
-                      }
-                      final decoded = jsonDecode(
-                        await file.readAsString(),
-                      ) as Map<String, dynamic>;
-                      final settingsMap =
-                          decoded['settings'] as Map<String, dynamic>?;
-                      if (settingsMap == null) {
-                        throw Exception(
-                          'Backup file does not contain a valid settings section.',
-                        );
-                      }
-                      int restored = 0;
-                      for (final entry in settingsMap.entries) {
-                        // Never import credentials or vault keys from JSON backups
-                        if (entry.key.contains('secret') ||
-                            entry.key.contains('password') ||
-                            entry.key.contains('token')) {
-                          continue;
-                        }
-                        final val = entry.value.toString();
-                        await NativeMailService.instance.setSetting(
-                          entry.key,
-                          val,
-                        );
-                        ref
-                            .read(mailProvider.notifier)
-                            .applyMailSetting(entry.key, val);
-                        restored++;
-                      }
-                      await _loadSettings();
-                      if (mounted) {
-                        setState(() {
-                          _backupStatusMessage =
-                              'Restored $restored setting(s) from ${file.path}';
-                        });
-                      }
-                    } catch (e) {
-                      if (mounted) {
-                        setState(() {
-                          _backupStatusMessage = 'Restore failed: $e';
-                        });
-                      }
-                    }
-                  },
-                  icon: Icon(
-                    Icons.upload_file_rounded,
-                    size: 16,
-                    color: palette.text,
-                  ),
-                  label: Text(
-                    'Restore Settings Backup',
-                    style: TextStyle(color: palette.text),
-                  ),
-                  style: OutlinedButton.styleFrom(
-                    side: BorderSide(color: palette.border),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 12,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            if (_backupStatusMessage != null) ...[
-              const SizedBox(height: 12),
-              Text(
-                _backupStatusMessage!,
-                style: TextStyle(color: palette.text, fontSize: 12),
-              ),
-            ],
-          ],
-        ),
       ],
     );
   }
@@ -4271,32 +3237,554 @@ class _SettingsDropdownRow extends StatelessWidget {
             ],
           ),
         ),
-        Container(
-          height: 34,
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-          decoration: BoxDecoration(
-            color: palette.hover,
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: palette.border, width: 0.8),
-          ),
-          child: DropdownButtonHideUnderline(
-            child: DropdownButton<String>(
-              value: value,
-              dropdownColor: palette.surface,
-              icon: Icon(
-                Icons.keyboard_arrow_down_rounded,
-                size: 16,
-                color: palette.muted,
+        CelestialDropdown<String>(
+          value: items.contains(value) ? value : items.first,
+          options: [
+            for (final item in items)
+              CelestialDropdownOption(value: item, label: item),
+          ],
+          onChanged: (val) => onChanged(val),
+        ),
+      ],
+    );
+  }
+}
+
+class _SoftwareUpdatesCard extends ConsumerWidget {
+  final CelestialThemePalette palette;
+  const _SoftwareUpdatesCard({required this.palette});
+
+  static String _formatBytes(int bytes) {
+    if (bytes <= 0) return '0 B';
+    if (bytes < 1024) return '$bytes B';
+    const units = ['KB', 'MB', 'GB'];
+    var v = bytes / 1024.0;
+    var u = 0;
+    while (v >= 1024 && u < units.length - 1) {
+      v /= 1024.0;
+      u++;
+    }
+    return '${v.toStringAsFixed(1)} ${units[u]}';
+  }
+
+  static String _phaseLabel(String phase) {
+    switch (phase) {
+      case 'checking':
+        return 'Checking';
+      case 'up_to_date':
+        return 'Up to date';
+      case 'available':
+        return 'Update available';
+      case 'downloading':
+        return 'Downloading';
+      case 'verifying':
+        return 'Verifying';
+      case 'ready_to_install':
+        return 'Ready to install';
+      case 'deferred':
+        return 'Deferred';
+      case 'scheduled':
+        return 'Awaiting restart';
+      case 'installed':
+        return 'Installed';
+      case 'install_failed':
+        return 'Install failed';
+      case 'installing':
+        return 'Scheduling';
+      case 'error':
+        return 'Error';
+      default:
+        return 'Idle';
+    }
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final updateState = ref.watch(updateServiceProvider);
+    final notifier = ref.read(updateServiceProvider.notifier);
+    final st = updateState.status;
+    final bool isTrustLocked = st.stateCorrupted ||
+        st.recoveryRequired ||
+        st.anchorProtectionMode == 'vault_corrupted' ||
+        (st.requireAuthenticatedTrustStore &&
+            st.anchorProtectionMode != 'os_vault_hmac');
+
+    final Color badgeColor = switch (st.phase) {
+      'ready_to_install' || 'up_to_date' || 'installed' => const Color(0xFF10B981),
+      'available' || 'downloading' || 'verifying' || 'checking' || 'scheduled' => palette.accent,
+      'error' || 'install_failed' => const Color(0xFFEF4444),
+      _ => palette.muted,
+    };
+
+    return _SettingsCard(
+      title: 'SOFTWARE UPDATES',
+      palette: palette,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Text(
+                        'Signed Serverless OTA Updates',
+                        style: TextStyle(
+                          color: palette.text,
+                          fontSize: 13.2,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: badgeColor.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: badgeColor.withValues(alpha: 0.35),
+                          ),
+                        ),
+                        child: Text(
+                          _phaseLabel(st.phase),
+                          style: TextStyle(
+                            color: badgeColor,
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    st.message.isNotEmpty
+                        ? st.message
+                        : 'Verified via Ed25519 manifest signatures and SHA-256 package checksums.',
+                    style: TextStyle(
+                      color: (st.phase == 'error' || st.phase == 'install_failed')
+                          ? const Color(0xFFEF4444)
+                          : palette.textSecondary,
+                      fontSize: 11.8,
+                      height: 1.4,
+                    ),
+                  ),
+                ],
               ),
-              style: TextStyle(color: palette.text, fontSize: 12.5),
-              onChanged: onChanged,
-              items: items
-                  .map((i) => DropdownMenuItem(value: i, child: Text(i)))
-                  .toList(),
+            ),
+            const SizedBox(width: 12),
+            if (st.isBusy && st.phase == 'downloading')
+              OutlinedButton.icon(
+                onPressed: notifier.cancelDownload,
+                icon: const Icon(Icons.pause_rounded, size: 15),
+                label: const Text('Pause'),
+              )
+            else if (st.isReadyToInstall)
+              FilledButton.icon(
+                onPressed: () => notifier.installUpdate(restartAfter: true),
+                style: FilledButton.styleFrom(backgroundColor: palette.accent),
+                icon: const Icon(Icons.restart_alt_rounded, size: 15),
+                label: const Text('Install & Restart'),
+              )
+            else if (st.phase == 'available' ||
+                st.phase == 'deferred' ||
+                (st.phase == 'error' &&
+                    st.availableVersion != null &&
+                    !isTrustLocked))
+              FilledButton.icon(
+                onPressed: (!updateState.supported || isTrustLocked)
+                    ? null
+                    : notifier.downloadUpdate,
+                style: FilledButton.styleFrom(backgroundColor: palette.accent),
+                icon: const Icon(Icons.download_rounded, size: 15),
+                label: Text(
+                  st.downloadedBytes > 0
+                      ? 'Resume Download'
+                      : (st.phase == 'error'
+                          ? 'Retry Download'
+                          : 'Download Update'),
+                ),
+              )
+            else
+              OutlinedButton.icon(
+                onPressed: (!updateState.supported || st.isBusy || isTrustLocked)
+                    ? null
+                    : notifier.checkForUpdates,
+                icon: st.phase == 'checking'
+                    ? const SizedBox(
+                        width: 13,
+                        height: 13,
+                        child: CircularProgressIndicator(strokeWidth: 1.8),
+                      )
+                    : const Icon(Icons.system_update_alt_rounded, size: 15),
+                label: const Text('Check for Updates'),
+              ),
+          ],
+        ),
+        if (st.phase == 'downloading' || st.phase == 'verifying') ...[
+          const SizedBox(height: 12),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(6),
+            child: TweenAnimationBuilder<double>(
+              duration: CelestialMotion.resolve(context, CelestialMotion.normal),
+              curve: CelestialMotion.enter,
+              tween: Tween<double>(end: st.progressFraction.clamp(0.0, 1.0)),
+              builder: (_, val, _) => LinearProgressIndicator(
+                value: st.phase == 'verifying' ? null : (val > 0 ? val : null),
+                minHeight: 6,
+                backgroundColor: palette.soft,
+                valueColor: AlwaysStoppedAnimation<Color>(palette.accent),
+              ),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                st.assetFileName ?? 'Update package',
+                style: TextStyle(color: palette.muted, fontSize: 11),
+              ),
+              Text(
+                st.phase == 'verifying'
+                    ? 'Verifying Ed25519 + SHA-256...'
+                    : '${_formatBytes(st.downloadedBytes)} / ${_formatBytes(st.assetSizeBytes)} (${(st.progressFraction * 100).toStringAsFixed(0)}%)',
+                style: TextStyle(
+                  color: palette.textSecondary,
+                  fontSize: 11,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ),
+        ],
+        if (st.phase == 'available' || st.isReadyToInstall) ...[
+          const SizedBox(height: 8),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton(
+              onPressed: notifier.deferUpdate,
+              child: Text(
+                'Defer until later',
+                style: TextStyle(color: palette.textSecondary, fontSize: 12),
+              ),
+            ),
+          ),
+        ],
+        if (!st.hasTrustedKey && updateState.supported) ...[
+          const SizedBox(height: 10),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: palette.soft,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: palette.border),
+            ),
+            child: Text(
+              'Security notice: No Ed25519 release public key is embedded in this development build. Unsigned manifests are strictly rejected.',
+              style: TextStyle(color: palette.muted, fontSize: 11.2, height: 1.35),
+            ),
+          ),
+        ],
+        if (updateState.actionNotice != null) ...[
+          const SizedBox(height: 8),
+          Text(
+            updateState.actionNotice!,
+            style: TextStyle(color: palette.accent, fontSize: 11.5),
+          ),
+        ],
+        const Divider(height: 22),
+        Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Release channel',
+                    style: TextStyle(
+                      color: palette.text,
+                      fontSize: 12.8,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  Text(
+                    'GitHub Releases + signed GitHub Pages manifests',
+                    style: TextStyle(color: palette.muted, fontSize: 11.2),
+                  ),
+                ],
+              ),
+            ),
+            SizedBox(
+              width: 170,
+              child: CelestialDropdown<String>(
+                value: st.channel,
+                enabled: updateState.supported && !st.isBusy && !isTrustLocked,
+                options: const [
+                  CelestialDropdownOption(
+                    value: 'stable',
+                    label: 'Stable',
+                    subtitle: 'Recommended releases',
+                    icon: Icons.verified_outlined,
+                  ),
+                  CelestialDropdownOption(
+                    value: 'beta',
+                    label: 'Beta',
+                    subtitle: 'Early preview builds',
+                    icon: Icons.science_outlined,
+                  ),
+                  CelestialDropdownOption(
+                    value: 'dev',
+                    label: 'Developer',
+                    subtitle: 'Frequent dev snapshots',
+                    icon: Icons.developer_mode_outlined,
+                  ),
+                ],
+                onChanged: notifier.setChannel,
+              ),
+            ),
+          ],
+        ),
+        const Divider(height: 18),
+        _SettingsToggleRow(
+          title: 'Check for updates automatically',
+          subtitle:
+              'Checks the selected channel quietly on launch. User mail data, keys, and .cst storage are preserved across updates.',
+          isOn: st.autoCheck,
+          palette: palette,
+          onToggle: () {
+            if (!st.autoCheck && isTrustLocked) return;
+            notifier.setAutoCheck(!st.autoCheck);
+          },
+        ),
+        const Divider(height: 18),
+        _AboutInfoRow(
+          label: 'Installed App / Rust Engine',
+          value:
+              'v${st.installedVersion} (Build ${st.installedBuild}) · engine v${st.rustEngineVersion}',
+          palette: palette,
+        ),
+        const Divider(height: 14),
+        _AboutInfoRow(
+          label: 'Detected Target',
+          value: '${st.os} / ${st.arch}',
+          palette: palette,
+        ),
+        const Divider(height: 14),
+        _AboutInfoRow(
+          label: 'Replay-Anchor Protection',
+          value: switch (st.anchorProtectionMode) {
+            'os_vault_hmac' => 'OS Vault HMAC (${st.trustStoreBackend})',
+            'vault_corrupted' => 'Vault Corrupted — Locked (${st.trustStoreBackend})',
+            _ => st.requireAuthenticatedTrustStore
+                ? 'Unavailable — Fail-Closed (${st.trustStoreBackend})'
+                : 'Unauthenticated Local (${st.trustStoreBackend})',
+          },
+          palette: palette,
+        ),
+        if (st.trustStoreError != null) ...[
+          const SizedBox(height: 8),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: (st.anchorProtectionMode == 'vault_corrupted' ||
+                      st.requireAuthenticatedTrustStore
+                  ? const Color(0xFFEF4444)
+                  : const Color(0xFFF59E0B))
+                  .withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(
+                color: (st.anchorProtectionMode == 'vault_corrupted' ||
+                        st.requireAuthenticatedTrustStore
+                    ? const Color(0xFFEF4444)
+                    : const Color(0xFFF59E0B))
+                    .withValues(alpha: 0.35),
+              ),
+            ),
+            child: Text(
+              'Trust store: ${st.trustStoreError}',
+              style: TextStyle(
+                color: st.anchorProtectionMode == 'vault_corrupted' ||
+                        st.requireAuthenticatedTrustStore
+                    ? const Color(0xFFEF4444)
+                    : const Color(0xFFF59E0B),
+                fontSize: 11.2,
+                height: 1.35,
+              ),
+            ),
+          ),
+        ],
+        if (st.recoveryGeneration > 0) ...[
+          const Divider(height: 14),
+          _AboutInfoRow(
+            label: 'Recovery Generation',
+            value:
+                '${st.recoveryGeneration}${st.lastRecoveryMode != null ? ' (${st.lastRecoveryMode})' : ''}',
+            palette: palette,
+          ),
+        ],
+        if (st.rollbackAvailableVersion != null) ...[
+          const Divider(height: 14),
+          _AboutInfoRow(
+            label: 'Rollback Baseline',
+            value: 'v${st.rollbackAvailableVersion} preserved',
+            palette: palette,
+          ),
+        ],
+        if (st.pendingInstallVersion != null) ...[
+          const Divider(height: 14),
+          _AboutInfoRow(
+            label: 'Pending Post-Restart Verification',
+            value: 'v${st.pendingInstallVersion} (awaiting restart)',
+            palette: palette,
+          ),
+        ],
+        if (st.stateCorrupted || st.recoveryRequired) ...[
+          const SizedBox(height: 10),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: const Color(0xFFEF4444).withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(
+                color: const Color(0xFFEF4444).withValues(alpha: 0.35),
+              ),
+            ),
+            child: const Text(
+              'Update state is untrusted (corrupted, tampered, or missing) and locked fail-closed. Explicit authorized recovery is required before updates can resume.',
+              style: TextStyle(color: Color(0xFFEF4444), fontSize: 11.2, height: 1.35),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+class _AboutInfoRow extends StatelessWidget {
+  final String label;
+  final String value;
+  final CelestialThemePalette palette;
+
+  const _AboutInfoRow({
+    required this.label,
+    required this.value,
+    required this.palette,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        Expanded(
+          child: Text(
+            label,
+            style: TextStyle(color: palette.muted, fontSize: 12.5),
+          ),
+        ),
+        const SizedBox(width: 12),
+        Flexible(
+          flex: 2,
+          child: Text(
+            value,
+            textAlign: TextAlign.right,
+            style: TextStyle(
+              color: palette.text,
+              fontSize: 12.5,
+              fontWeight: FontWeight.w500,
             ),
           ),
         ),
       ],
+    );
+  }
+}
+
+class _AboutActionTile extends StatefulWidget {
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final VoidCallback onTap;
+  final CelestialThemePalette palette;
+
+  const _AboutActionTile({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.onTap,
+    required this.palette,
+  });
+
+  @override
+  State<_AboutActionTile> createState() => _AboutActionTileState();
+}
+
+class _AboutActionTileState extends State<_AboutActionTile> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = widget.palette;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: widget.onTap,
+        child: AnimatedContainer(
+          duration: CelestialMotion.resolve(context, CelestialMotion.fast),
+          curve: CelestialMotion.enter,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            color: _hovered ? p.hover : Colors.transparent,
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: p.soft,
+                  borderRadius: BorderRadius.circular(9),
+                  border: Border.all(color: p.border),
+                ),
+                child: Icon(widget.icon, size: 17, color: p.accent),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      widget.title,
+                      style: TextStyle(
+                        color: p.text,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      widget.subtitle,
+                      style: TextStyle(color: p.muted, fontSize: 11.5),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(Icons.chevron_right_rounded, size: 18, color: p.muted),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

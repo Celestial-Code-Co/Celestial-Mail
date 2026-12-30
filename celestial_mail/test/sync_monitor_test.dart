@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:celestial_mail/app.dart';
@@ -640,6 +640,8 @@ void main() {
       await tester.tap(find.text('About'));
       await tester.pumpAndSettle();
       expect(find.textContaining('not configured in this build'), findsNothing);
+      await tester.ensureVisible(find.text('Terms & Conditions'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Terms & Conditions'));
       await tester.pumpAndSettle();
       expect(find.text('DRAFT — OWNER REVIEW REQUIRED'), findsNothing);

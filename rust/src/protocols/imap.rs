@@ -66,11 +66,43 @@ pub struct ImapFolderSyncSummary {
     pub messages_discovered: u32,
     pub messages_downloaded: u32,
     pub messages_updated: u32,
+    pub failed_uids: Vec<u32>,
     pub highest_uid: u32,
     pub uid_validity: u32,
     pub backfill_cursor_uid: u32,
     pub hit_limit: bool,
     pub cancelled: bool,
+}
+
+struct ImapChunkSyncResult {
+    inserted: u32,
+    updated: u32,
+    persisted_uids: Vec<u32>,
+    failed_uids: Vec<u32>,
+}
+
+fn advance_contiguous_uid_checkpoint(
+    server_uids: &[u32],
+    persisted_uids: &HashSet<u32>,
+    current_checkpoint: u32,
+) -> u32 {
+    let mut checkpoint = current_checkpoint;
+    for uid in server_uids.iter().filter(|uid| **uid > current_checkpoint) {
+        if !persisted_uids.contains(uid) {
+            break;
+        }
+        checkpoint = *uid;
+    }
+    checkpoint
+}
+
+fn unresolved_uid_cursor(server_uids: &[u32], persisted_uids: &HashSet<u32>) -> u32 {
+    server_uids
+        .iter()
+        .filter(|uid| !persisted_uids.contains(uid))
+        .max()
+        .map(|uid| uid.saturating_add(1))
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -859,19 +891,24 @@ impl CelestialImapClient {
         };
 
         let chunk_cap = options.effective_chunk_size();
-        let local_folder_count = db.folder_message_count(account_id, &folder.id).unwrap_or(0);
-        // Fast-path ONLY when server UIDNEXT proves no newer UID exists, no backfill remains,
-        // AND the local store already has at least as many messages as the server reports.
-        // Never blindly trust a checkpoint alone if messages may be missing locally.
+        let mut persisted_uids = db
+            .get_folder_imap_server_uids(account_id, &folder.id)
+            .map_err(|e| format!("Failed to load persisted IMAP UIDs: {}", e))?;
+        let local_imap_count = persisted_uids.len() as u32;
+        let reconcile_missing_uids = effective_last_uid > 0
+            && local_imap_count < mailbox.exists
+            && options.since_date_imap.is_none();
+        // Fast-path only when UIDNEXT proves no new messages exist, no backfill remains,
+        // and local IMAP UIDs account for every message the server reports.
         let uid_next_unchanged = effective_last_uid > 0
             && !uid_validity_changed
             && next_backfill_cursor == 0
-            && local_folder_count >= mailbox.exists
+            && local_imap_count >= mailbox.exists
             && mailbox
                 .uid_next
                 .is_some_and(|next| next <= effective_last_uid.saturating_add(1));
 
-        let mut new_uids: Vec<u32> = if uid_next_unchanged {
+        let server_uids: Vec<u32> = if uid_next_unchanged {
             Vec::new()
         } else {
             let search_query = if effective_last_uid == 0 {
@@ -880,6 +917,8 @@ impl CelestialImapClient {
                 } else {
                     "ALL".to_string()
                 }
+            } else if reconcile_missing_uids {
+                "ALL".to_string()
             } else {
                 format!("UID {}:*", effective_last_uid + 1)
             };
@@ -891,28 +930,50 @@ impl CelestialImapClient {
 
             let mut list: Vec<u32> = uids
                 .into_iter()
-                .filter(|&u| u > effective_last_uid)
+                .filter(|&u| reconcile_missing_uids || u > effective_last_uid)
                 .collect();
             list.sort_unstable();
             list
         };
-        // Avoid unused mut lint on some builds
-        let _ = &mut new_uids;
+        let new_uids: Vec<u32> = server_uids
+            .iter()
+            .copied()
+            .filter(|uid| !persisted_uids.contains(uid))
+            .collect();
+        if reconcile_missing_uids {
+            current_highest_uid = 0;
+            next_backfill_cursor = 0;
+        }
+        current_highest_uid =
+            advance_contiguous_uid_checkpoint(&server_uids, &persisted_uids, current_highest_uid);
 
         // Also gather any unfinished older backfill UIDs
-        let mut older_uids: Vec<u32> = Vec::new();
-        if effective_last_uid > 0 && next_backfill_cursor > 1 {
+        let mut older_server_uids: Vec<u32> = Vec::new();
+        let mut older_search_completed = false;
+        if effective_last_uid > 0 && next_backfill_cursor > 1 && !reconcile_missing_uids {
             let range_query = format!("UID 1:{}", next_backfill_cursor - 1);
             if let Ok(older_set) = session.uid_search(&range_query).await {
-                older_uids = older_set
+                older_search_completed = true;
+                older_server_uids = older_set
                     .into_iter()
-                    .filter(|&u| u > 0 && u < next_backfill_cursor)
+                    .filter(|&u| u > 0 && u < next_backfill_cursor && u <= effective_last_uid)
                     .collect();
-                older_uids.sort_unstable();
+                older_server_uids.sort_unstable();
             }
+        }
+        let older_uids: Vec<u32> = older_server_uids
+            .iter()
+            .copied()
+            .filter(|uid| !persisted_uids.contains(uid))
+            .collect();
+        if effective_last_uid == 0 {
+            next_backfill_cursor = unresolved_uid_cursor(&server_uids, &persisted_uids);
+        } else if older_search_completed {
+            next_backfill_cursor = unresolved_uid_cursor(&older_server_uids, &persisted_uids);
         }
 
         let total_discovered = (new_uids.len() + older_uids.len()) as u32;
+
         if let Some(t) = telemetry {
             t.add_discovered_messages(total_discovered);
         }
@@ -920,6 +981,7 @@ impl CelestialImapClient {
         let mut total_inserted: u32 = 0;
         let mut total_updated: u32 = 0;
         let mut total_processed_this_folder: u32 = 0;
+        let mut failed_uids = Vec::new();
         let mut hit_limit = false;
         let mut was_cancelled = false;
         let max_msgs = options.max_messages;
@@ -935,7 +997,6 @@ impl CelestialImapClient {
             if effective_last_uid == 0 {
                 // Initial sync: fetch newest chunks first while monotonically advancing backfill_cursor down to 0
                 let mut idx = new_uids.len();
-                let max_uid_all = *new_uids.last().unwrap_or(&0);
                 while idx > 0 {
                     if is_cancelled() {
                         was_cancelled = true;
@@ -953,9 +1014,8 @@ impl CelestialImapClient {
                     let chunk_len = chunk_cap.min(remaining_budget.max(1));
                     let start = idx.saturating_sub(chunk_len);
                     let chunk = &new_uids[start..idx];
-                    let chunk_oldest_uid = chunk[0];
 
-                    let (ins, upd) = Self::fetch_and_save_imap_chunk_with_options(
+                    let chunk_result = Self::fetch_and_save_imap_chunk_with_options(
                         session,
                         account_id,
                         &folder.id,
@@ -967,11 +1027,17 @@ impl CelestialImapClient {
                     )
                     .await?;
 
-                    total_inserted += ins;
-                    total_updated += upd;
+                    total_inserted += chunk_result.inserted;
+                    total_updated += chunk_result.updated;
+                    persisted_uids.extend(chunk_result.persisted_uids);
+                    failed_uids.extend(chunk_result.failed_uids);
                     total_processed_this_folder += chunk.len() as u32;
-                    current_highest_uid = max_uid_all;
-                    next_backfill_cursor = if start == 0 { 0 } else { chunk_oldest_uid };
+                    current_highest_uid = advance_contiguous_uid_checkpoint(
+                        &server_uids,
+                        &persisted_uids,
+                        current_highest_uid,
+                    );
+                    next_backfill_cursor = unresolved_uid_cursor(&server_uids, &persisted_uids);
                     idx = start;
 
                     let _ = db.update_sync_state(&SyncStateRecord {
@@ -1009,7 +1075,7 @@ impl CelestialImapClient {
                     let chunk = &new_uids[pos..end];
                     pos = end;
 
-                    let (ins, upd) = Self::fetch_and_save_imap_chunk_with_options(
+                    let chunk_result = Self::fetch_and_save_imap_chunk_with_options(
                         session,
                         account_id,
                         &folder.id,
@@ -1020,14 +1086,16 @@ impl CelestialImapClient {
                         &options,
                     )
                     .await?;
-                    total_inserted += ins;
-                    total_updated += upd;
+                    total_inserted += chunk_result.inserted;
+                    total_updated += chunk_result.updated;
+                    persisted_uids.extend(chunk_result.persisted_uids);
+                    failed_uids.extend(chunk_result.failed_uids);
                     total_processed_this_folder += chunk.len() as u32;
-                    if let Some(&max_c) = chunk.iter().max() {
-                        if max_c > current_highest_uid {
-                            current_highest_uid = max_c;
-                        }
-                    }
+                    current_highest_uid = advance_contiguous_uid_checkpoint(
+                        &server_uids,
+                        &persisted_uids,
+                        current_highest_uid,
+                    );
 
                     let _ = db.update_sync_state(&SyncStateRecord {
                         account_id: account_id.to_string(),
@@ -1064,9 +1132,8 @@ impl CelestialImapClient {
                         };
                         let start = idx.saturating_sub(chunk_cap.min(remaining_budget.max(1)));
                         let chunk = &older_uids[start..idx];
-                        let chunk_oldest_uid = chunk[0];
 
-                        let (ins, upd) = Self::fetch_and_save_imap_chunk_with_options(
+                        let chunk_result = Self::fetch_and_save_imap_chunk_with_options(
                             session,
                             account_id,
                             &folder.id,
@@ -1077,10 +1144,13 @@ impl CelestialImapClient {
                             &options,
                         )
                         .await?;
-                        total_inserted += ins;
-                        total_updated += upd;
+                        total_inserted += chunk_result.inserted;
+                        total_updated += chunk_result.updated;
+                        persisted_uids.extend(chunk_result.persisted_uids);
+                        failed_uids.extend(chunk_result.failed_uids);
                         total_processed_this_folder += chunk.len() as u32;
-                        next_backfill_cursor = if start == 0 { 0 } else { chunk_oldest_uid };
+                        next_backfill_cursor =
+                            unresolved_uid_cursor(&older_server_uids, &persisted_uids);
                         idx = start;
 
                         let _ = db.update_sync_state(&SyncStateRecord {
@@ -1124,6 +1194,7 @@ impl CelestialImapClient {
             messages_discovered: total_discovered,
             messages_downloaded: total_inserted,
             messages_updated: total_updated,
+            failed_uids,
             highest_uid: current_highest_uid,
             uid_validity,
             backfill_cursor_uid: next_backfill_cursor,
@@ -1141,7 +1212,7 @@ impl CelestialImapClient {
         db: &Arc<MailDatabase>,
         telemetry: Option<&SyncTelemetryTracker>,
         options: &ImapSyncOptions,
-    ) -> Result<(u32, u32), String> {
+    ) -> Result<ImapChunkSyncResult, String> {
         let uid_set = chunk
             .iter()
             .map(|u| u.to_string())
@@ -1170,7 +1241,8 @@ impl CelestialImapClient {
                     db,
                     telemetry,
                 )
-                .await;
+                .await
+                .map_err(|err| format!("IMAP FETCH chunk [{}] failed: {}", uid_set, err));
             }
             Err(e) => e.to_string(),
         };
@@ -1198,7 +1270,8 @@ impl CelestialImapClient {
                 db,
                 telemetry,
             )
-            .await;
+            .await
+            .map_err(|err| format!("IMAP FETCH chunk [{}] failed after retry: {}", uid_set, err));
         }
 
         if let Some(t) = telemetry {
@@ -1216,7 +1289,7 @@ impl CelestialImapClient {
         attachments_dir: Option<&Path>,
         db: &Arc<MailDatabase>,
         telemetry: Option<&SyncTelemetryTracker>,
-    ) -> Result<(u32, u32), String> {
+    ) -> Result<ImapChunkSyncResult, String> {
         struct RawImapMsg {
             uid: u32,
             is_read: bool,
@@ -1227,19 +1300,15 @@ impl CelestialImapClient {
         }
 
         let mut raw_batch = Vec::with_capacity(chunk.len());
+        let requested_uids: HashSet<u32> = chunk.iter().copied().collect();
+        let mut fetched_uids = HashSet::with_capacity(chunk.len());
         while let Some(msg_res) = messages_stream.next().await {
             let msg = match msg_res {
                 Ok(m) => m,
-                Err(err) => {
-                    if let Some(t) = telemetry {
-                        t.increment_failed(1);
-                        t.record_error(format!("IMAP FETCH stream error: {}", err));
-                    }
-                    continue;
-                }
+                Err(_) => continue,
             };
             let uid = msg.uid.unwrap_or(0);
-            if uid == 0 {
+            if uid == 0 || !requested_uids.contains(&uid) || !fetched_uids.insert(uid) {
                 continue;
             }
             let flags: Vec<_> = msg.flags().collect();
@@ -1264,17 +1333,51 @@ impl CelestialImapClient {
         }
         drop(messages_stream);
 
-        if raw_batch.is_empty() {
-            return Ok((0, 0));
+        let mut failed_uids: Vec<u32> = chunk
+            .iter()
+            .copied()
+            .filter(|uid| !fetched_uids.contains(uid))
+            .collect();
+        failed_uids.sort_unstable();
+        if !failed_uids.is_empty() {
+            if let Some(t) = telemetry {
+                t.increment_failed(failed_uids.len() as u32);
+                let chunk_uids = chunk
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                t.record_error(format!(
+                    "IMAP FETCH incomplete: folder_id={} chunk=[{}] failed_uids=[{}]",
+                    folder_id,
+                    chunk_uids,
+                    failed_uids
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ));
+            }
         }
 
+        if raw_batch.is_empty() {
+            return Ok(ImapChunkSyncResult {
+                inserted: 0,
+                updated: 0,
+                persisted_uids: Vec::new(),
+                failed_uids,
+            });
+        }
+
+        let mut persisted_uids: Vec<u32> = fetched_uids.into_iter().collect();
+        persisted_uids.sort_unstable();
         let db_clone = db.clone();
         let acc_id = account_id.to_string();
         let fld_id = folder_id.to_string();
         let att_dir = attachments_dir.map(Path::to_path_buf);
         let tel_clone = telemetry.cloned();
 
-        tokio::task::spawn_blocking(move || -> Result<(u32, u32), String> {
+        let result = tokio::task::spawn_blocking(move || -> Result<(u32, u32), String> {
             let mut records = Vec::with_capacity(raw_batch.len());
             let mut cid_pairs: Vec<(String, String)> = Vec::new();
             for item in raw_batch {
@@ -1331,7 +1434,14 @@ impl CelestialImapClient {
             Ok(res)
         })
         .await
-        .map_err(|e| format!("IMAP parse/save task failed: {}", e))?
+        .map_err(|e| format!("IMAP parse/save task failed: {}", e))??;
+        let (inserted, updated) = result;
+        Ok(ImapChunkSyncResult {
+            inserted,
+            updated,
+            persisted_uids,
+            failed_uids,
+        })
     }
 
     async fn fetch_folder_flags_selected(
@@ -1636,5 +1746,52 @@ impl CelestialImapClient {
             outcome,
             async_imap::extensions::idle::IdleResponse::NewData(_)
         ))
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+
+    struct TempDirCleanup(std::path::PathBuf);
+
+    impl Drop for TempDirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_stream_error_reports_requested_uid_as_unresolved() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "celestial_imap_stream_error_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let _cleanup = TempDirCleanup(temp_dir.clone());
+        let db_path = temp_dir.join("test.db");
+        let db = Arc::new(MailDatabase::new(&db_path).unwrap());
+        let telemetry = SyncTelemetryTracker::new();
+        telemetry.begin_sync("account", "account", "imap");
+        let stream = futures::stream::iter(vec![Err(async_imap::error::Error::ConnectionLost)]);
+
+        let result = CelestialImapClient::process_imap_fetch_stream(
+            stream,
+            "account",
+            "folder",
+            &[42],
+            None,
+            &db,
+            Some(&telemetry),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.failed_uids, vec![42]);
+        assert!(telemetry
+            .snapshot()
+            .error_message
+            .unwrap()
+            .contains("failed_uids=[42]"));
     }
 }

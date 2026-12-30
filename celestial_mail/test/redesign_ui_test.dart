@@ -13,7 +13,7 @@ import 'package:celestial_mail/features/mail/message_list_view.dart';
 import 'package:celestial_mail/features/mail/reading_pane_view.dart';
 import 'package:celestial_mail/features/navigation/navigation_provider.dart';
 import 'package:celestial_mail/features/navigation/sidebar_navigation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -437,16 +437,18 @@ void main() {
           expect(find.descendant(of: sidebar, matching: find.text('Drafts')), findsOneWidget);
           expect(find.descendant(of: sidebar, matching: find.text('Archive')), findsOneWidget);
           expect(find.descendant(of: sidebar, matching: find.text('Trash')), findsOneWidget);
+          expect(find.descendant(of: sidebar, matching: find.text('RULES')), findsOneWidget);
+          expect(find.descendant(of: sidebar, matching: find.text('Manage Rules')), findsOneWidget);
           expect(find.descendant(of: sidebar, matching: find.text('Receipts')), findsOneWidget);
           expect(find.descendant(of: sidebar, matching: find.text('RULES & AUTOMATION')), findsNothing);
-          expect(find.descendant(of: sidebar, matching: find.text('Rules')), findsNothing);
+          expect(find.descendant(of: sidebar, matching: find.text('CUSTOM FOLDERS')), findsNothing);
           expect(find.descendant(of: sidebar, matching: find.text('Execution History')), findsNothing);
           expect(find.descendant(of: sidebar, matching: find.text('Local-first · Images blocked')), findsNothing);
           expect(find.text('Ctrl K'), findsNothing);
           expect(find.text('Rules & Automation'), findsNothing);
-          expect(find.descendant(of: sidebar, matching: find.text('Contacts')), findsOneWidget);
-          expect(find.descendant(of: sidebar, matching: find.text('Calendar')), findsOneWidget);
-          expect(find.descendant(of: sidebar, matching: find.text('Tasks')), findsOneWidget);
+          expect(find.descendant(of: sidebar, matching: find.text('Contacts')), findsNothing);
+          expect(find.descendant(of: sidebar, matching: find.text('Calendar')), findsNothing);
+          expect(find.descendant(of: sidebar, matching: find.text('Tasks')), findsNothing);
           expect(find.descendant(of: sidebar, matching: find.text('Privacy & Security')), findsNothing);
           expect(find.descendant(of: sidebar, matching: find.text('Settings')), findsOneWidget);
           // Single profile/account entry point, single Settings entry, and no Light/Dark buttons in sidebar

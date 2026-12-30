@@ -94,7 +94,7 @@ async fn spawn_scale_pop3_server(message_count: u32) -> u16 {
                         let _ = w.write_all(b"+OK bye\r\n").await;
                         break;
                     } else {
-                        let _ = w.write_all(b"+OK\r\n").await;
+                        let _ = w.write_all(b"-ERR Unknown\r\n").await;
                     }
                 }
             });

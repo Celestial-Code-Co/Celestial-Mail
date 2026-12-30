@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
@@ -898,7 +898,7 @@ class _DayTimelineView extends ConsumerWidget {
                   )
                 : ListView.separated(
                     itemCount: dayEvents.length,
-                    separatorBuilder: (_, __) => const SizedBox(height: 8),
+                    separatorBuilder: (_, _) => const SizedBox(height: 8),
                     itemBuilder: (context, idx) {
                       final e = dayEvents[idx];
                       final timeStr = e.isAllDay
@@ -1538,7 +1538,7 @@ class _CreateEventDialogState extends ConsumerState<_CreateEventDialog> {
 
               // Calendar Dropdown
               DropdownButtonFormField<String>(
-                value:
+                initialValue:
                     _selectedCalendarId ??
                     (calendars.isNotEmpty ? calendars.first.id : null),
                 dropdownColor: palette.soft,
@@ -1608,8 +1608,9 @@ class _CreateEventDialogState extends ConsumerState<_CreateEventDialog> {
                           firstDate: DateTime(2020),
                           lastDate: DateTime(2035),
                         );
-                        if (picked != null)
+                        if (picked != null) {
                           setState(() => _selectedDate = picked);
+                        }
                       },
                     ),
                   ),
@@ -1652,8 +1653,9 @@ class _CreateEventDialogState extends ConsumerState<_CreateEventDialog> {
                             context: context,
                             initialTime: _startTime,
                           );
-                          if (picked != null)
+                          if (picked != null) {
                             setState(() => _startTime = picked);
+                          }
                         },
                       ),
                     ),

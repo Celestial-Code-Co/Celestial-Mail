@@ -12,7 +12,7 @@ import 'package:celestial_mail/core/repositories/mail_repository.dart';
 import 'package:celestial_mail/core/theme/celestial_colors.dart';
 import 'package:celestial_mail/features/mail/mail_provider.dart';
 import 'package:celestial_mail/features/mail/reading_pane_view.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 

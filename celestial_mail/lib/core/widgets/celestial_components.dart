@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../models/email_account.dart';
 import '../models/sync_status.dart';
@@ -37,7 +37,7 @@ class CelestialSectionHeader extends StatelessWidget {
               ),
             ),
           ),
-          if (trailing != null) trailing!,
+          ?trailing,
         ],
       ),
     );
@@ -1097,7 +1097,7 @@ class CelestialDialogShell extends StatelessWidget {
                       ],
                     ),
                   ),
-                  if (headerActions != null) ...headerActions!,
+                  ...?headerActions,
                   IconButton(
                     icon: Icon(Icons.close_rounded, color: palette.muted),
                     onPressed: () => Navigator.of(context).pop(),

@@ -1,10 +1,11 @@
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/rust/native_mail_service.dart';
 import '../../core/theme/celestial_colors.dart';
+import '../../core/theme/celestial_motion.dart';
 import '../../core/theme/theme_provider.dart';
 import '../../core/widgets/wallpaper_scrim.dart';
 
@@ -145,9 +146,11 @@ class _AppearanceSettingsTabState extends ConsumerState<AppearanceSettingsTab> {
         _hasPendingChanges = false;
         _isSaving = false;
         _statusMessage =
-            'Restored default appearance for ${_draft.themeMode == ThemeMode.light
+            'Restored default appearance for ${_draft.celestialThemeMode == CelestialThemeMode.light
                 ? 'Light'
-                : _draft.themeMode == ThemeMode.dark
+                : _draft.celestialThemeMode == CelestialThemeMode.amoled
+                ? 'AMOLED'
+                : _draft.celestialThemeMode == CelestialThemeMode.dark
                 ? 'Dark'
                 : 'System'} theme.';
         _isError = false;
@@ -209,10 +212,31 @@ class _AppearanceSettingsTabState extends ConsumerState<AppearanceSettingsTab> {
         ? File(_draft.customWallpaperPath!).uri.pathSegments.last
         : null;
 
+    final previewIsDark = switch (_draft.celestialThemeMode) {
+      CelestialThemeMode.light => false,
+      CelestialThemeMode.dark || CelestialThemeMode.amoled => true,
+      CelestialThemeMode.system => palette.isDark,
+    };
+    final previewPalette = _draft.celestialThemeMode == CelestialThemeMode.amoled
+        ? CelestialThemePalette.amoled
+        : (previewIsDark
+              ? CelestialThemePalette.dark
+              : CelestialThemePalette.light);
+    final previewHeaderBg = _draft.panelColor(
+      previewPalette,
+      previewPalette.page,
+      showWallpaperInArea: true,
+    );
+    final previewSidebarBg = _draft.panelColor(
+      previewPalette,
+      previewPalette.surface,
+      showWallpaperInArea: _draft.showInSidebar,
+    );
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        // 1. Theme mode follows the device by default, with explicit overrides.
+        // 1. Explicit 4-option Theme Mode selector: Light, Dark, AMOLED, System.
         _AppearanceCard(
           title: 'THEME MODE',
           palette: palette,
@@ -224,14 +248,64 @@ class _AppearanceSettingsTabState extends ConsumerState<AppearanceSettingsTab> {
                 _ChoicePill(
                   label: 'Light',
                   icon: Icons.light_mode_rounded,
-                  isSelected: liveSettings.themeMode == ThemeMode.light,
+                  isSelected:
+                      liveSettings.celestialThemeMode ==
+                      CelestialThemeMode.light,
                   onTap: () async {
                     await ref
                         .read(themeSettingsProvider.notifier)
-                        .setThemeMode(ThemeMode.light);
+                        .setCelestialThemeMode(CelestialThemeMode.light);
                     if (mounted) {
                       setState(() {
-                        _draft = _draft.copyWith(themeMode: ThemeMode.light);
+                        _draft = _draft.copyWith(
+                          celestialThemeMode: CelestialThemeMode.light,
+                          themeMode: ThemeMode.light,
+                          isAmoledBlack: false,
+                        );
+                      });
+                    }
+                  },
+                  palette: palette,
+                ),
+                _ChoicePill(
+                  label: 'Dark',
+                  icon: Icons.dark_mode_rounded,
+                  isSelected:
+                      liveSettings.celestialThemeMode ==
+                      CelestialThemeMode.dark,
+                  onTap: () async {
+                    await ref
+                        .read(themeSettingsProvider.notifier)
+                        .setCelestialThemeMode(CelestialThemeMode.dark);
+                    if (mounted) {
+                      setState(() {
+                        _draft = _draft.copyWith(
+                          celestialThemeMode: CelestialThemeMode.dark,
+                          themeMode: ThemeMode.dark,
+                          isAmoledBlack: false,
+                        );
+                      });
+                    }
+                  },
+                  palette: palette,
+                ),
+                _ChoicePill(
+                  label: 'AMOLED',
+                  icon: Icons.contrast_rounded,
+                  isSelected:
+                      liveSettings.celestialThemeMode ==
+                      CelestialThemeMode.amoled,
+                  onTap: () async {
+                    await ref
+                        .read(themeSettingsProvider.notifier)
+                        .setCelestialThemeMode(CelestialThemeMode.amoled);
+                    if (mounted) {
+                      setState(() {
+                        _draft = _draft.copyWith(
+                          celestialThemeMode: CelestialThemeMode.amoled,
+                          themeMode: ThemeMode.dark,
+                          isAmoledBlack: true,
+                        );
                       });
                     }
                   },
@@ -240,29 +314,20 @@ class _AppearanceSettingsTabState extends ConsumerState<AppearanceSettingsTab> {
                 _ChoicePill(
                   label: 'System',
                   icon: Icons.settings_suggest_rounded,
-                  isSelected: liveSettings.themeMode == ThemeMode.system,
+                  isSelected:
+                      liveSettings.celestialThemeMode ==
+                      CelestialThemeMode.system,
                   onTap: () async {
                     await ref
                         .read(themeSettingsProvider.notifier)
-                        .setThemeMode(ThemeMode.system);
-                    if (mounted)
-                      setState(() {
-                        _draft = _draft.copyWith(themeMode: ThemeMode.system);
-                      });
-                  },
-                  palette: palette,
-                ),
-                _ChoicePill(
-                  label: 'Dark',
-                  icon: Icons.dark_mode_rounded,
-                  isSelected: liveSettings.themeMode == ThemeMode.dark,
-                  onTap: () async {
-                    await ref
-                        .read(themeSettingsProvider.notifier)
-                        .setThemeMode(ThemeMode.dark);
+                        .setCelestialThemeMode(CelestialThemeMode.system);
                     if (mounted) {
                       setState(() {
-                        _draft = _draft.copyWith(themeMode: ThemeMode.dark);
+                        _draft = _draft.copyWith(
+                          celestialThemeMode: CelestialThemeMode.system,
+                          themeMode: ThemeMode.system,
+                          isAmoledBlack: false,
+                        );
                       });
                     }
                   },
@@ -280,106 +345,233 @@ class _AppearanceSettingsTabState extends ConsumerState<AppearanceSettingsTab> {
           palette: palette,
           children: [
             Container(
-              height: 170,
+              height: 196,
               width: double.infinity,
               clipBehavior: Clip.antiAlias,
               decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(10),
+                borderRadius: BorderRadius.circular(12),
                 border: Border.all(color: palette.border),
               ),
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  WallpaperCanvas(
-                    settings: _draft,
-                    isDark:
-                        (_draft.themeMode == ThemeMode.dark ||
-                        (_draft.themeMode == ThemeMode.system &&
-                            palette.isDark)),
-                    basePageColor:
-                        (_draft.themeMode == ThemeMode.dark ||
-                            (_draft.themeMode == ThemeMode.system &&
-                                palette.isDark))
-                        ? CelestialColors.darkPage
-                        : CelestialColors.lightPage,
-                    decodeCacheWidth: 720,
+                  RepaintBoundary(
+                    child: WallpaperCanvas(
+                      settings: _draft,
+                      isDark: previewIsDark,
+                      basePageColor: previewPalette.page,
+                      decodeCacheWidth: 960,
+                    ),
                   ),
-                  // Sample UI overlay so user can verify text readability
-                  Row(
+                  // Realistic mini app chrome leaving the wallpaper clearly visible
+                  Column(
                     children: [
+                      // Mini top toolbar
                       Container(
-                        width: 110,
-                        padding: const EdgeInsets.all(10),
+                        height: 26,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
                         decoration: BoxDecoration(
-                          color: _draft.panelColor(
-                            palette,
-                            palette.surface,
-                            showWallpaperInArea: _draft.showInSidebar,
-                          ),
+                          color: previewHeaderBg,
                           border: Border(
-                            right: BorderSide(color: palette.border),
+                            bottom: BorderSide(
+                              color: previewPalette.border.withValues(
+                                alpha: 0.7,
+                              ),
+                            ),
                           ),
                         ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                        child: Row(
                           children: [
+                            Container(
+                              width: 8,
+                              height: 8,
+                              decoration: BoxDecoration(
+                                color: previewPalette.accent,
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
                             Text(
-                              'Inbox',
+                              'CELESTIAL Mail',
                               style: TextStyle(
-                                color: palette.text,
-                                fontSize: 11.5,
+                                color: previewPalette.text,
+                                fontSize: 10,
                                 fontWeight: FontWeight.w700,
                               ),
                             ),
-                            const SizedBox(height: 6),
-                            Text(
-                              'Sent',
-                              style: TextStyle(
-                                color: palette.textSecondary,
-                                fontSize: 11,
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              'Archive',
-                              style: TextStyle(
-                                color: palette.muted,
-                                fontSize: 11,
+                            const Spacer(),
+                            Container(
+                              width: 72,
+                              height: 12,
+                              decoration: BoxDecoration(
+                                color: previewPalette.search.withValues(
+                                  alpha: 0.7,
+                                ),
+                                borderRadius: BorderRadius.circular(4),
+                                border: Border.all(
+                                  color: previewPalette.border,
+                                  width: 0.6,
+                                ),
                               ),
                             ),
                           ],
                         ),
                       ),
                       Expanded(
-                        child: Container(
-                          padding: const EdgeInsets.all(12),
-                          color: _draft.panelColor(
-                            palette,
-                            palette.content,
-                            showWallpaperInArea: _draft.showInReadingPane,
-                          ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Text(
-                                'Preview: Readability & Contrast',
-                                style: TextStyle(
-                                  color: palette.text,
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w700,
+                        child: Row(
+                          children: [
+                            // Mini translucent sidebar
+                            Container(
+                              width: 96,
+                              padding: const EdgeInsets.all(8),
+                              decoration: BoxDecoration(
+                                color: previewSidebarBg.withValues(
+                                  alpha: _draft.showInSidebar
+                                      ? (_draft.glassOpacity * 0.72).clamp(
+                                          0.35,
+                                          0.88,
+                                        )
+                                      : 0.92,
+                                ),
+                                border: Border(
+                                  right: BorderSide(
+                                    color: previewPalette.border.withValues(
+                                      alpha: 0.7,
+                                    ),
+                                  ),
                                 ),
                               ),
-                              const SizedBox(height: 4),
-                              Text(
-                                'Messages, folders, and settings remain sharp over your wallpaper.',
-                                style: TextStyle(
-                                  color: palette.textSecondary,
-                                  fontSize: 11.5,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'Inbox',
+                                    style: TextStyle(
+                                      color: previewPalette.text,
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 5),
+                                  Text(
+                                    'Starred',
+                                    style: TextStyle(
+                                      color: previewPalette.textSecondary,
+                                      fontSize: 10,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    'Rules',
+                                    style: TextStyle(
+                                      color: previewPalette.muted,
+                                      fontSize: 10,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            // Open preview canvas showing the actual wallpaper + compact readability chip
+                            Expanded(
+                              child: Padding(
+                                padding: const EdgeInsets.all(14),
+                                child: Align(
+                                  alignment: Alignment.bottomLeft,
+                                  child: Container(
+                                    constraints: const BoxConstraints(
+                                      maxWidth: 280,
+                                    ),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 9,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: _draft.panelColor(
+                                        previewPalette,
+                                        previewPalette.content,
+                                        showWallpaperInArea:
+                                            _draft.showInReadingPane,
+                                      ),
+                                      borderRadius: BorderRadius.circular(9),
+                                      border: Border.all(
+                                        color: previewPalette.border.withValues(
+                                          alpha: 0.85,
+                                        ),
+                                      ),
+                                    ),
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          '${_presetLabel(_draft.wallpaper)} · ${_positionLabel(_draft.wallpaperPosition)} · ${(_draft.wallpaperZoom * 100).round()}%',
+                                          style: TextStyle(
+                                            color: previewPalette.text,
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          _hasPendingChanges
+                                              ? 'Live preview updated — click Apply Wallpaper to save.'
+                                              : 'Wallpaper applies across toolbar, workspace, and status bar.',
+                                          style: TextStyle(
+                                            color: previewPalette.textSecondary,
+                                            fontSize: 10,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
                                 ),
                               ),
-                            ],
+                            ),
+                          ],
+                        ),
+                      ),
+                      // Mini bottom status bar
+                      Container(
+                        height: 20,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        decoration: BoxDecoration(
+                          color: previewHeaderBg,
+                          border: Border(
+                            top: BorderSide(
+                              color: previewPalette.border.withValues(
+                                alpha: 0.7,
+                              ),
+                            ),
                           ),
+                        ),
+                        child: Row(
+                          children: [
+                            Text(
+                              'Sync & Network',
+                              style: TextStyle(
+                                color: previewPalette.muted,
+                                fontSize: 9,
+                              ),
+                            ),
+                            const Spacer(),
+                            Container(
+                              width: 5,
+                              height: 5,
+                              decoration: BoxDecoration(
+                                color: previewPalette.statusOnline,
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              'Up to date',
+                              style: TextStyle(
+                                color: previewPalette.muted,
+                                fontSize: 9,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ],
@@ -700,7 +892,9 @@ class _ChoicePill extends StatelessWidget {
     return InkWell(
       onTap: onTap,
       borderRadius: BorderRadius.circular(8),
-      child: Container(
+      child: AnimatedContainer(
+        duration: CelestialMotion.resolve(context, CelestialMotion.fast),
+        curve: CelestialMotion.enter,
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         decoration: BoxDecoration(
           color: isSelected

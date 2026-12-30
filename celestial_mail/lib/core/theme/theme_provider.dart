@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'celestial_colors.dart';
@@ -6,6 +6,7 @@ import '../repositories/mail_repository.dart';
 import '../../features/mail/mail_provider.dart';
 
 class ThemeSettings {
+  final CelestialThemeMode celestialThemeMode;
   final ThemeMode themeMode;
   final bool isAmoledBlack;
   final CelestialWallpaper wallpaper;
@@ -26,6 +27,7 @@ class ThemeSettings {
   final String? persistenceError;
 
   const ThemeSettings({
+    this.celestialThemeMode = CelestialThemeMode.system,
     this.themeMode = ThemeMode.system,
     this.isAmoledBlack = false,
     this.wallpaper = CelestialWallpaper.aurora,
@@ -46,10 +48,39 @@ class ThemeSettings {
     this.persistenceError,
   });
 
-  factory ThemeSettings.defaultsFor(ThemeMode mode) {
+  factory ThemeSettings.defaultsFor(
+    ThemeMode mode, {
+    CelestialThemeMode? celestialMode,
+  }) {
+    final effectiveMode = celestialMode ??
+        switch (mode) {
+          ThemeMode.light => CelestialThemeMode.light,
+          ThemeMode.dark => CelestialThemeMode.dark,
+          ThemeMode.system => CelestialThemeMode.system,
+        };
+    if (effectiveMode == CelestialThemeMode.amoled) {
+      return const ThemeSettings(
+        celestialThemeMode: CelestialThemeMode.amoled,
+        themeMode: ThemeMode.dark,
+        isAmoledBlack: true,
+        wallpaper: CelestialWallpaper.none,
+        customWallpaperPath: null,
+        wallpaperPosition: WallpaperPosition.fill,
+        glassOpacity: 0.90,
+        blurIntensity: 10.0,
+        wallpaperOpacity: 0.50,
+        vignetteIntensity: 0.45,
+        overlayDarkness: 0.65,
+        showInSidebar: true,
+        showInMessageList: true,
+        showInReadingPane: false,
+        showInSettings: true,
+      );
+    }
     final isLight = mode != ThemeMode.dark;
     if (isLight) {
       return ThemeSettings(
+        celestialThemeMode: effectiveMode,
         themeMode: mode,
         isAmoledBlack: false,
         wallpaper: CelestialWallpaper.aurora,
@@ -66,7 +97,8 @@ class ThemeSettings {
         showInSettings: true,
       );
     }
-    return const ThemeSettings(
+    return ThemeSettings(
+      celestialThemeMode: effectiveMode,
       themeMode: ThemeMode.dark,
       isAmoledBlack: false,
       wallpaper: CelestialWallpaper.aurora,
@@ -103,6 +135,7 @@ class ThemeSettings {
   }
 
   ThemeSettings copyWith({
+    CelestialThemeMode? celestialThemeMode,
     ThemeMode? themeMode,
     bool? isAmoledBlack,
     CelestialWallpaper? wallpaper,
@@ -123,6 +156,7 @@ class ThemeSettings {
     String? Function()? persistenceError,
   }) {
     return ThemeSettings(
+      celestialThemeMode: celestialThemeMode ?? this.celestialThemeMode,
       themeMode: themeMode ?? this.themeMode,
       isAmoledBlack: isAmoledBlack ?? this.isAmoledBlack,
       wallpaper: wallpaper ?? this.wallpaper,
@@ -183,26 +217,30 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
     try {
       final settings = await _repo.getSettings();
       ThemeMode mode = state.themeMode;
+      CelestialThemeMode cMode = state.celestialThemeMode;
 
       if (settings.containsKey('theme_mode')) {
         switch (settings['theme_mode']) {
           case 'dark':
             mode = ThemeMode.dark;
+            cMode = CelestialThemeMode.dark;
             break;
           case 'system':
             mode = ThemeMode.system;
+            cMode = CelestialThemeMode.system;
             break;
           case 'amoled':
             mode = ThemeMode.dark;
-            await _repo.setSetting('theme_mode', 'dark');
+            cMode = CelestialThemeMode.amoled;
             break;
           case 'light':
             mode = ThemeMode.light;
+            cMode = CelestialThemeMode.light;
             break;
         }
       }
 
-      final defaults = ThemeSettings.defaultsFor(mode);
+      final defaults = ThemeSettings.defaultsFor(mode, celestialMode: cMode);
 
       CelestialWallpaper wall = defaults.wallpaper;
       if (settings.containsKey('wallpaper')) {
@@ -242,10 +280,10 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
         return raw.toLowerCase() == 'true';
       }
 
-      final isAmoled =
-          mode == ThemeMode.dark && wall == CelestialWallpaper.none;
+      final isAmoled = cMode == CelestialThemeMode.amoled;
 
       state = ThemeSettings(
+        celestialThemeMode: cMode,
         themeMode: mode,
         isAmoledBlack: isAmoled,
         wallpaper: wall,
@@ -328,31 +366,38 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
     }
   }
 
-  Future<void> setThemeMode(ThemeMode mode) async {
+  Future<void> setCelestialThemeMode(CelestialThemeMode cMode) async {
+    final flutterMode = switch (cMode) {
+      CelestialThemeMode.light => ThemeMode.light,
+      CelestialThemeMode.dark || CelestialThemeMode.amoled => ThemeMode.dark,
+      CelestialThemeMode.system => ThemeMode.system,
+    };
+    final isAmoled = cMode == CelestialThemeMode.amoled;
     state = state.copyWith(
-      themeMode: mode,
-      isAmoledBlack:
-          mode == ThemeMode.dark && state.wallpaper == CelestialWallpaper.none,
+      celestialThemeMode: cMode,
+      themeMode: flutterMode,
+      isAmoledBlack: isAmoled,
       persistenceError: () => null,
     );
-    final value = switch (mode) {
-      ThemeMode.light => 'light',
-      ThemeMode.dark => 'dark',
-      ThemeMode.system => 'system',
+    await _persistSetting('theme_mode', cMode.name, 'theme');
+  }
+
+  Future<void> setThemeMode(ThemeMode mode) async {
+    final cMode = switch (mode) {
+      ThemeMode.light => CelestialThemeMode.light,
+      ThemeMode.dark => CelestialThemeMode.dark,
+      ThemeMode.system => CelestialThemeMode.system,
     };
-    await _persistSetting('theme_mode', value, 'theme');
+    await setCelestialThemeMode(cMode);
   }
 
   Future<void> setAmoledBlack() async {
-    await setThemeMode(ThemeMode.dark);
+    await setCelestialThemeMode(CelestialThemeMode.amoled);
   }
 
   Future<void> setWallpaper(CelestialWallpaper wallpaper) async {
     state = state.copyWith(
       wallpaper: wallpaper,
-      isAmoledBlack:
-          state.themeMode == ThemeMode.dark &&
-          wallpaper == CelestialWallpaper.none,
       persistenceError: () => null,
     );
     await _persistSetting('wallpaper', wallpaper.name, 'wallpaper');
@@ -430,9 +475,7 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
 
   Future<void> applyWallpaperSettings(ThemeSettings next) async {
     final normalized = next.copyWith(
-      isAmoledBlack:
-          next.themeMode == ThemeMode.dark &&
-          next.wallpaper == CelestialWallpaper.none,
+      isAmoledBlack: next.celestialThemeMode == CelestialThemeMode.amoled,
       persistenceError: () => null,
     );
     state = normalized;
@@ -446,9 +489,6 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
     final next = state.copyWith(
       wallpaper: fallback,
       customWallpaperPath: () => null,
-      isAmoledBlack:
-          state.themeMode == ThemeMode.dark &&
-          fallback == CelestialWallpaper.none,
       persistenceError: () => null,
     );
     state = next;
@@ -456,13 +496,12 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
   }
 
   Future<void> restoreDefaultAppearance() async {
-    final defaults = ThemeSettings.defaultsFor(state.themeMode);
+    final defaults = ThemeSettings.defaultsFor(
+      state.themeMode,
+      celestialMode: state.celestialThemeMode,
+    );
     state = defaults;
-    await _persistSetting('theme_mode', switch (defaults.themeMode) {
-      ThemeMode.light => 'light',
-      ThemeMode.dark => 'dark',
-      ThemeMode.system => 'system',
-    }, 'theme');
+    await _persistSetting('theme_mode', defaults.celestialThemeMode.name, 'theme');
     await _persistAllWallpaperFields(defaults);
   }
 

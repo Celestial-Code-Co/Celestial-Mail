@@ -1,7 +1,7 @@
 import 'package:celestial_mail/core/widgets/startup_screen.dart';
 import 'package:celestial_mail/core/widgets/startup_recovery_screen.dart';
 import 'package:celestial_mail/core/widgets/startup_window_controller.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {

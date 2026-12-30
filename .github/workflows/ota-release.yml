@@ -1,0 +1,592 @@
+name: OTA Release & Signed Manifests
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Release channel override"
+        required: true
+        type: choice
+        default: stable
+        options:
+          - stable
+          - beta
+          - dev
+      version:
+        description: "SemVer version without leading v (e.g. 2.1.0)"
+        required: false
+        type: string
+      build_number:
+        description: "Monotonic integer build number"
+        required: false
+        type: string
+      critical:
+        description: "Mark release as critical"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  meta:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.info.outputs.tag }}
+      version: ${{ steps.info.outputs.version }}
+      build: ${{ steps.info.outputs.build }}
+      channel: ${{ steps.info.outputs.channel }}
+      sequence: ${{ steps.info.outputs.sequence }}
+      engine_version: ${{ steps.info.outputs.engine_version }}
+      is_prerelease: ${{ steps.info.outputs.is_prerelease }}
+      critical: ${{ steps.info.outputs.critical }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: info
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+          INPUT_CRITICAL: ${{ inputs.critical }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(\+([0-9a-zA-Z-]+(\.[0-9a-zA-Z-]+)*))?$'
+
+          if ! [[ "$RUN_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid GITHUB_RUN_NUMBER '${RUN_NUMBER}'; expected a positive integer."
+            exit 1
+          fi
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            RAW_VER="$INPUT_VERSION"
+            if [[ -z "$RAW_VER" ]]; then
+              RAW_VER="$(grep '^version:' celestial_mail/pubspec.yaml | sed -E 's/version:[[:space:]]*([^+]+).*/\1/' | tr -d '[:space:]')"
+            fi
+            CHANNEL="$INPUT_CHANNEL"
+            if ! [[ "$CHANNEL" =~ ^(stable|beta|dev)$ ]]; then
+              echo "::error::Invalid channel '${CHANNEL}'; expected stable, beta, or dev."
+              exit 1
+            fi
+            TAG="v${RAW_VER}"
+            BUILD="${INPUT_BUILD_NUMBER:-$RUN_NUMBER}"
+            case "${INPUT_CRITICAL:-false}" in
+              true|false) CRITICAL="${INPUT_CRITICAL:-false}" ;;
+              *)
+                echo "::error::Invalid critical boolean '${INPUT_CRITICAL}'; expected true or false."
+                exit 1
+                ;;
+            esac
+          else
+            TAG="$REF_NAME"
+            if [[ "$TAG" != v* ]]; then
+              echo "::error::Release tag '${TAG}' must start with 'v'."
+              exit 1
+            fi
+            RAW_VER="${TAG#v}"
+            if [[ "$RAW_VER" == *"-dev"* || "$RAW_VER" == *"-nightly"* ]]; then
+              CHANNEL="dev"
+            elif [[ "$RAW_VER" == *"-beta"* || "$RAW_VER" == *"-rc"* || "$RAW_VER" == *"-alpha"* ]]; then
+              CHANNEL="beta"
+            else
+              CHANNEL="stable"
+            fi
+            BUILD="$RUN_NUMBER"
+            CRITICAL="false"
+          fi
+
+          if (( ${#RAW_VER} > 120 )) || ! [[ "$RAW_VER" =~ $SEMVER_RE ]]; then
+            echo "::error::Invalid SemVer version '${RAW_VER}'."
+            exit 1
+          fi
+          if [[ "$TAG" != "v${RAW_VER}" ]] || (( ${#TAG} > 128 )) || ! [[ "$TAG" =~ ^v[0-9A-Za-z.+-]+$ ]]; then
+            echo "::error::Invalid derived release tag '${TAG}'."
+            exit 1
+          fi
+          if ! [[ "$CHANNEL" =~ ^(stable|beta|dev)$ ]]; then
+            echo "::error::Invalid derived channel '${CHANNEL}'; expected stable, beta, or dev."
+            exit 1
+          fi
+          if ! [[ "$BUILD" =~ ^[0-9]+$ ]]; then
+            echo "::error::build_number must be a non-negative integer (got '${BUILD}')."
+            exit 1
+          fi
+
+          ENGINE_VER="$(grep -m1 '^version' rust/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/' | tr -d '[:space:]')"
+          if ! [[ "$ENGINE_VER" =~ $SEMVER_RE ]]; then
+            echo "::error::Invalid Rust engine SemVer version '${ENGINE_VER}' in rust/Cargo.toml."
+            exit 1
+          fi
+
+          IS_PRE="false"
+          if [[ "$CHANNEL" != "stable" ]]; then
+            IS_PRE="true"
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "version=${RAW_VER}"
+            echo "build=${BUILD}"
+            echo "channel=${CHANNEL}"
+            echo "sequence=${RUN_NUMBER}"
+            echo "engine_version=${ENGINE_VER}"
+            echo "is_prerelease=${IS_PRE}"
+            echo "critical=${CRITICAL}"
+          } >> "$GITHUB_OUTPUT"
+
+  validate-signing-config:
+    name: Validate Ed25519 Key Pair & Rotation Config
+    needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Verify signing private PEM derives OTA_PUBLIC_KEY_HEX and key_id is not revoked
+        env:
+          OTA_ED25519_PRIVATE_KEY_PEM: ${{ secrets.OTA_ED25519_PRIVATE_KEY_PEM }}
+          OTA_PUBLIC_KEY_HEX: ${{ vars.OTA_PUBLIC_KEY_HEX }}
+          OTA_KEY_ID: ${{ vars.OTA_KEY_ID || 'primary' }}
+          OTA_ROTATION_PUBLIC_KEY_HEX: ${{ vars.OTA_ROTATION_PUBLIC_KEY_HEX }}
+          OTA_ROTATION_KEY_ID: ${{ vars.OTA_ROTATION_KEY_ID || 'secondary' }}
+          OTA_REVOKED_KEY_IDS: ${{ vars.OTA_REVOKED_KEY_IDS }}
+        run: node scripts/ota/sign_manifest.mjs validate-keypair
+
+  test-and-build-windows:
+    name: Build & Test Windows x64 (Inno Setup)
+    needs: [meta, validate-signing-config]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Run Rust test suite
+        run: |
+          cargo test --manifest-path rust/Cargo.toml --lib
+          cargo test --manifest-path rust/Cargo.toml --test ota_update_test --test pop3_throughput_bench --test imap_checkpoint_test --test cst_storage_test
+
+      - name: Verify production OTA public key configuration
+        env:
+          OTA_PUBLIC_KEY_HEX: ${{ vars.OTA_PUBLIC_KEY_HEX }}
+          OTA_KEY_ID: ${{ vars.OTA_KEY_ID || 'primary' }}
+          OTA_ROTATION_PUBLIC_KEY_HEX: ${{ vars.OTA_ROTATION_PUBLIC_KEY_HEX }}
+          OTA_ROTATION_KEY_ID: ${{ vars.OTA_ROTATION_KEY_ID || 'secondary' }}
+          OTA_REVOKED_KEY_IDS: ${{ vars.OTA_REVOKED_KEY_IDS }}
+        run: node scripts/ota/sign_manifest.mjs validate-keypair --public-only
+
+      - name: Build Rust engine (with public OTA key only)
+        env:
+          CELESTIAL_UPDATE_PUBKEY_HEX: ${{ vars.OTA_PUBLIC_KEY_HEX }}
+          CELESTIAL_UPDATE_KEY_ID: ${{ vars.OTA_KEY_ID || 'primary' }}
+          CELESTIAL_UPDATE_ROTATION_PUBKEY_HEX: ${{ vars.OTA_ROTATION_PUBLIC_KEY_HEX }}
+          CELESTIAL_UPDATE_ROTATION_KEY_ID: ${{ vars.OTA_ROTATION_KEY_ID || 'secondary' }}
+          CELESTIAL_UPDATE_REVOKED_KEY_IDS: ${{ vars.OTA_REVOKED_KEY_IDS }}
+        run: cargo build --release --manifest-path rust/Cargo.toml
+
+      - name: Flutter analyze & tests
+        working-directory: celestial_mail
+        run: |
+          flutter pub get
+          flutter analyze --no-pub
+          flutter test --no-pub test/ota_update_test.dart test/ui_refinement_test.dart test/sync_monitor_test.dart
+
+      - name: Build Flutter Windows release
+        working-directory: celestial_mail
+        env:
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+          RELEASE_BUILD: ${{ needs.meta.outputs.build }}
+        run: |
+          flutter build windows --release --build-name="$env:RELEASE_VERSION" --build-number="$env:RELEASE_BUILD"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item ..\rust\target\release\celestial_mail_engine.dll build\windows\x64\runner\Release\celestial_mail_engine.dll -Force
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+          RELEASE_BUILD: ${{ needs.meta.outputs.build }}
+        run: |
+          $isccCandidates = @(
+            "C:\Program Files\Inno Setup 7\ISCC.exe",
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            Write-Error "::error::ISCC.exe not found after Inno Setup check/install."
+            exit 1
+          }
+          & $iscc "/DMyAppVersion=$($env:RELEASE_VERSION)" "/DMyAppFullVersion=$($env:RELEASE_VERSION).$($env:RELEASE_BUILD)" packaging\windows\CelestialMail.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "releases\windows\CelestialMail-Setup-*.exe" dist\
+
+      - name: Upload Windows asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: ota-windows-x64
+          path: dist/*.exe
+
+  build-linux:
+    name: Build Linux x64 (AppImage)
+    needs: [meta, validate-signing-config]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libstdc++-12-dev libsqlite3-dev dbus-x11 gnome-keyring fuse file
+
+      - name: Verify production OTA public key configuration
+        env:
+          OTA_PUBLIC_KEY_HEX: ${{ vars.OTA_PUBLIC_KEY_HEX }}
+          OTA_KEY_ID: ${{ vars.OTA_KEY_ID || 'primary' }}
+          OTA_ROTATION_PUBLIC_KEY_HEX: ${{ vars.OTA_ROTATION_PUBLIC_KEY_HEX }}
+          OTA_ROTATION_KEY_ID: ${{ vars.OTA_ROTATION_KEY_ID || 'secondary' }}
+          OTA_REVOKED_KEY_IDS: ${{ vars.OTA_REVOKED_KEY_IDS }}
+        run: node scripts/ota/sign_manifest.mjs validate-keypair --public-only
+
+      - name: Build Rust engine (with public OTA key only)
+        env:
+          CELESTIAL_UPDATE_PUBKEY_HEX: ${{ vars.OTA_PUBLIC_KEY_HEX }}
+          CELESTIAL_UPDATE_KEY_ID: ${{ vars.OTA_KEY_ID || 'primary' }}
+          CELESTIAL_UPDATE_ROTATION_PUBKEY_HEX: ${{ vars.OTA_ROTATION_PUBLIC_KEY_HEX }}
+          CELESTIAL_UPDATE_ROTATION_KEY_ID: ${{ vars.OTA_ROTATION_KEY_ID || 'secondary' }}
+          CELESTIAL_UPDATE_REVOKED_KEY_IDS: ${{ vars.OTA_REVOKED_KEY_IDS }}
+        run: cargo build --release --manifest-path rust/Cargo.toml
+
+      - name: Run native Linux OTA & Secret Service tests
+        run: |
+          cargo test --manifest-path rust/Cargo.toml --lib updates::
+          cargo test --manifest-path rust/Cargo.toml --test ota_update_test
+          dbus-run-session -- bash -c '
+            printf "testpass\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            cargo test --manifest-path rust/Cargo.toml --test ota_update_test live_os_keyring_anchor_trust_store_roundtrip -- --ignored --nocapture
+          '
+
+      - name: Build Flutter Linux release & AppImage
+        env:
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+          RELEASE_BUILD: ${{ needs.meta.outputs.build }}
+        run: |
+          set -euo pipefail
+          cd celestial_mail
+          flutter pub get
+          flutter build linux --release --build-name="$RELEASE_VERSION" --build-number="$RELEASE_BUILD"
+          cd ..
+          mkdir -p AppDir/usr/bin AppDir/usr/lib dist
+          cp -r celestial_mail/build/linux/x64/release/bundle/* AppDir/usr/bin/
+          cp rust/target/release/libcelestial_mail_engine.so AppDir/usr/lib/
+          cp celestial_mail/assets/images/CelestialMail_AppIcon_Master_512.png AppDir/celestial_mail.png
+          cat > AppDir/celestial_mail.desktop <<EOF
+          [Desktop Entry]
+          Name=Celestial Mail
+          Exec=celestial_mail
+          Icon=celestial_mail
+          Type=Application
+          Categories=Network;Email;
+          EOF
+          cat > AppDir/AppRun <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          export LD_LIBRARY_PATH="$HERE/usr/lib:$HERE/usr/bin/lib:$LD_LIBRARY_PATH"
+          exec "$HERE/usr/bin/celestial_mail" "$@"
+          EOF
+          chmod +x AppDir/AppRun
+          wget -q https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage -O appimagetool
+          chmod +x appimagetool
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool AppDir "dist/CelestialMail-${RELEASE_VERSION}-x86_64.AppImage"
+
+      - name: Upload Linux asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: ota-linux-x64
+          path: dist/*.AppImage
+
+  publish-release:
+    name: Sign Manifest & Publish GitHub Release
+    needs: [meta, test-and-build-windows, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: collected_assets
+          merge-multiple: true
+
+      - name: Sign update manifest & generate SHA256SUMS.txt
+        env:
+          OTA_ED25519_PRIVATE_KEY_PEM: ${{ secrets.OTA_ED25519_PRIVATE_KEY_PEM }}
+          OTA_PUBLIC_KEY_HEX: ${{ vars.OTA_PUBLIC_KEY_HEX }}
+          OTA_KEY_ID: ${{ vars.OTA_KEY_ID || 'primary' }}
+          OTA_ROTATION_PUBLIC_KEY_HEX: ${{ vars.OTA_ROTATION_PUBLIC_KEY_HEX }}
+          OTA_ROTATION_KEY_ID: ${{ vars.OTA_ROTATION_KEY_ID || 'secondary' }}
+          OTA_REVOKED_KEY_IDS: ${{ vars.OTA_REVOKED_KEY_IDS }}
+          RELEASE_CHANNEL: ${{ needs.meta.outputs.channel }}
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+          RELEASE_BUILD: ${{ needs.meta.outputs.build }}
+          RELEASE_ENGINE_VERSION: ${{ needs.meta.outputs.engine_version }}
+          RELEASE_SEQUENCE: ${{ needs.meta.outputs.sequence }}
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+          IS_CRITICAL: ${{ needs.meta.outputs.critical }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${OTA_ED25519_PRIVATE_KEY_PEM}" ]]; then
+            echo "::error::Secret OTA_ED25519_PRIVATE_KEY_PEM is not configured. See docs/OTA_UPDATES.md."
+            exit 1
+          fi
+          if ! [[ "$RELEASE_CHANNEL" =~ ^(stable|beta|dev)$ ]]; then
+            echo "::error::Invalid channel '${RELEASE_CHANNEL}'."
+            exit 1
+          fi
+          SIGN_ARGS=(
+            scripts/ota/sign_manifest.mjs sign
+            --channel "$RELEASE_CHANNEL"
+            --version "$RELEASE_VERSION"
+            --build "$RELEASE_BUILD"
+            --engine-version "$RELEASE_ENGINE_VERSION"
+            --sequence "$RELEASE_SEQUENCE"
+            --key-id "$OTA_KEY_ID"
+            --expected-public-key-hex "$OTA_PUBLIC_KEY_HEX"
+            --rotation-public-key-hex "$OTA_ROTATION_PUBLIC_KEY_HEX"
+            --rotation-key-id "$OTA_ROTATION_KEY_ID"
+            --revoked-key-ids "$OTA_REVOKED_KEY_IDS"
+            --require-key-match
+            --base-url "https://github.com/${REPO_SLUG}/releases/download/${RELEASE_TAG}"
+            --assets-dir collected_assets
+            --out "updates/${RELEASE_CHANNEL}.json"
+            --checksums-out "collected_assets/SHA256SUMS.txt"
+            --notes "CELESTIAL Mail ${RELEASE_VERSION} (${RELEASE_CHANNEL})"
+          )
+          case "$IS_CRITICAL" in
+            true) SIGN_ARGS+=(--critical) ;;
+            false) ;;
+            *)
+              echo "::error::Invalid critical flag '${IS_CRITICAL}'."
+              exit 1
+              ;;
+          esac
+          node "${SIGN_ARGS[@]}"
+
+      - name: Publish GitHub Release (durable source of truth; no unconditional overwrite fallback)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_SLUG: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+          RELEASE_CHANNEL: ${{ needs.meta.outputs.channel }}
+          IS_PRERELEASE: ${{ needs.meta.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$RELEASE_CHANNEL" =~ ^(stable|beta|dev)$ ]]; then
+            echo "::error::Invalid channel '${RELEASE_CHANNEL}'."
+            exit 1
+          fi
+          case "$IS_PRERELEASE" in
+            true|false) ;;
+            *)
+              echo "::error::Invalid is_prerelease flag '${IS_PRERELEASE}'."
+              exit 1
+              ;;
+          esac
+
+          shopt -s nullglob
+          COLLECTED_FILES=(collected_assets/*)
+          shopt -u nullglob
+          if (( ${#COLLECTED_FILES[@]} == 0 )); then
+            echo "::error::No release assets found in collected_assets/."
+            exit 1
+          fi
+          for f in "${COLLECTED_FILES[@]}"; do
+            if [[ -L "$f" || ! -f "$f" ]]; then
+              echo "::error::Refusing non-regular release asset path '${f}'."
+              exit 1
+            fi
+          done
+          MANIFEST_PATH="updates/${RELEASE_CHANNEL}.json"
+          if [[ -L "$MANIFEST_PATH" || ! -f "$MANIFEST_PATH" ]]; then
+            echo "::error::Signed manifest '${MANIFEST_PATH}' is missing."
+            exit 1
+          fi
+          UPLOAD_FILES=("${COLLECTED_FILES[@]}" "$MANIFEST_PATH")
+
+          ENCODED_TAG="$(node -e "process.stdout.write(encodeURIComponent(process.env.RELEASE_TAG || ''))")"
+          set +e
+          gh api --include "repos/${REPO_SLUG}/releases/tags/${ENCODED_TAG}" > rel_out.txt 2> rel_err.txt
+          REL_RC=$?
+          set -e
+
+          HTTP_STATUS="$(sed -nE '1s#^HTTP/[0-9.]+[[:space:]]+([0-9]{3}).*#\1#p' rel_out.txt)"
+          if [[ -z "$HTTP_STATUS" ]]; then
+            HTTP_STATUS="$(sed -nE 's#.*\(HTTP ([0-9]{3})\).*#\1#p' rel_err.txt | head -n1)"
+          fi
+
+          if (( REL_RC == 0 )) && [[ "$HTTP_STATUS" == "200" ]]; then
+            # Release already exists: extract JSON body, refuse to overwrite existing signed manifest
+            # or mismatched assets, and upload ONLY genuinely missing files (without --clobber).
+            awk 'BEGIN{body=0} /^\r?$/{if(!body){body=1; next}} body{print}' rel_out.txt > existing_release.json
+            TO_UPLOAD=()
+            while IFS= read -r -d '' missing_file; do
+              TO_UPLOAD+=("$missing_file")
+            done < <(node -e '
+              const crypto = require("node:crypto");
+              const fs = require("node:fs");
+              const path = require("node:path");
+              const rel = JSON.parse(fs.readFileSync("existing_release.json", "utf8"));
+              if (!rel || !Array.isArray(rel.assets)) {
+                console.error("::error::Unexpected GitHub Releases API payload when checking existing release.");
+                process.exit(1);
+              }
+              const byName = new Map(rel.assets.map((a) => [a.name, a]));
+              const manifestName = `${process.env.RELEASE_CHANNEL}.json`;
+              const files = process.argv.slice(1);
+              for (const fp of files) {
+                const name = path.basename(fp);
+                const existing = byName.get(name);
+                if (!existing) {
+                  process.stdout.write(`${fp}\0`);
+                  continue;
+                }
+                if (name === manifestName) {
+                  console.error(`::error::Refusing to overwrite existing signed manifest "${name}" on release "${process.env.RELEASE_TAG}".`);
+                  process.exit(1);
+                }
+                const bytes = fs.readFileSync(fp);
+                const sha = `sha256:${crypto.createHash("sha256").update(bytes).digest("hex")}`;
+                const sizeMatch = Number(existing.size) === bytes.length;
+                const digestMatch = typeof existing.digest === "string" && existing.digest.toLowerCase() === sha;
+                if (!sizeMatch || !digestMatch) {
+                  console.error(`::error::Refusing to replace existing asset "${name}" on release "${process.env.RELEASE_TAG}" (size/digest mismatch or missing server digest).`);
+                  process.exit(1);
+                }
+              }
+            ' "${UPLOAD_FILES[@]}")
+            rm -f existing_release.json rel_out.txt rel_err.txt
+
+            if (( ${#TO_UPLOAD[@]} > 0 )); then
+              gh release upload "$RELEASE_TAG" "${TO_UPLOAD[@]}"
+            else
+              echo "All assets already exist identically on release '${RELEASE_TAG}'."
+            fi
+          elif [[ "$HTTP_STATUS" == "404" ]]; then
+            rm -f rel_out.txt rel_err.txt
+            CREATE_ARGS=(
+              --title "CELESTIAL Mail ${RELEASE_VERSION}"
+              --generate-notes
+            )
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" "${UPLOAD_FILES[@]}" "${CREATE_ARGS[@]}"
+          else
+            echo "::error::Failed checking whether release '${RELEASE_TAG}' exists (rc=${REL_RC}, http=${HTTP_STATUS:-unknown}). Aborting without fallback."
+            head -n 20 rel_err.txt >&2
+            head -n 20 rel_out.txt >&2
+            rm -f rel_out.txt rel_err.txt
+            exit 1
+          fi
+
+      - name: Upload signed manifest artifact for Pages deploy job
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-manifest-${{ needs.meta.outputs.channel }}
+          path: updates/${{ needs.meta.outputs.channel }}.json
+
+  deploy-pages:
+    name: Reconcile All Channels & Deploy GitHub Pages
+    needs: [meta, publish-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    # GitHub Actions concurrency retains 1 running + 1 pending run per group.
+    # Because publish-release already stored the signed manifest on the GitHub Release,
+    # any subsequent deploy-pages or static.yml run reconciles all 3 channels via stage_pages_site.mjs.
+    concurrency:
+      group: "pages"
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Download signed manifest artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: signed-manifest-${{ needs.meta.outputs.channel }}
+          path: updates
+
+      - name: Query durable GitHub Releases metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${REPO_SLUG}/releases?per_page=100" > releases.json
+
+      - name: Reconcile existing channels and stage GitHub Pages site atomically
+        env:
+          RELEASE_CHANNEL: ${{ needs.meta.outputs.channel }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$RELEASE_CHANNEL" =~ ^(stable|beta|dev)$ ]]; then
+            echo "::error::Invalid channel '${RELEASE_CHANNEL}'."
+            exit 1
+          fi
+          node scripts/ota/stage_pages_site.mjs \
+            --repo-root . \
+            --out-dir _site \
+            --channel "$RELEASE_CHANNEL" \
+            --manifest "updates/${RELEASE_CHANNEL}.json" \
+            --pages-base-url "https://celestial-code-co.github.io/Celestial-Mail/updates" \
+            --releases-json releases.json
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - name: Deploy signed manifests to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

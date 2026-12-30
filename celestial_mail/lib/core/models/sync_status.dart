@@ -192,10 +192,14 @@ class SyncProgressSnapshot {
   final int messagesDownloaded;
   final int messagesRemaining;
   final int failedMessages;
+  final int retriedMessages;
   final int totalBytesDownloaded;
+  final int? remainingBytes;
   final double currentBytesPerSec;
   final double averageBytesPerSec;
   final double mailDownloadMbps;
+  final double messagesPerSecond;
+  final int networkRequestDurationMs;
   final int elapsedMs;
   final int? estimatedRemainingMs;
   final int? mailLatencyMs;
@@ -217,10 +221,14 @@ class SyncProgressSnapshot {
     this.messagesDownloaded = 0,
     this.messagesRemaining = 0,
     this.failedMessages = 0,
+    this.retriedMessages = 0,
     this.totalBytesDownloaded = 0,
+    this.remainingBytes,
     this.currentBytesPerSec = 0.0,
     this.averageBytesPerSec = 0.0,
     this.mailDownloadMbps = 0.0,
+    this.messagesPerSecond = 0.0,
+    this.networkRequestDurationMs = 0,
     this.elapsedMs = 0,
     this.estimatedRemainingMs,
     this.mailLatencyMs,
@@ -245,10 +253,14 @@ class SyncProgressSnapshot {
       messagesDownloaded: map['messages_downloaded'] as int? ?? 0,
       messagesRemaining: map['messages_remaining'] as int? ?? 0,
       failedMessages: map['failed_messages'] as int? ?? 0,
+      retriedMessages: map['retried_messages'] as int? ?? 0,
       totalBytesDownloaded: map['total_bytes_downloaded'] as int? ?? 0,
+      remainingBytes: map['remaining_bytes'] as int?,
       currentBytesPerSec: (map['current_bytes_per_sec'] as num?)?.toDouble() ?? 0.0,
       averageBytesPerSec: (map['average_bytes_per_sec'] as num?)?.toDouble() ?? 0.0,
       mailDownloadMbps: (map['mail_download_mbps'] as num?)?.toDouble() ?? 0.0,
+      messagesPerSecond: (map['messages_per_second'] as num?)?.toDouble() ?? 0.0,
+      networkRequestDurationMs: map['network_request_duration_ms'] as int? ?? 0,
       elapsedMs: map['elapsed_ms'] as int? ?? 0,
       estimatedRemainingMs: map['estimated_remaining_ms'] as int?,
       mailLatencyMs: map['mail_latency_ms'] as int?,

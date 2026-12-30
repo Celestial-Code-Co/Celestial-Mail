@@ -1,5 +1,5 @@
 import 'dart:ui';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'celestial_colors.dart';
 
 /// Reusable glassmorphic panel matching the CELESTIAL Mail XAML styling:

@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
@@ -8,6 +8,7 @@ import '../../core/models/email_account.dart';
 import '../../core/models/email_folder.dart';
 import '../../core/models/email_tag.dart';
 import '../../core/models/email_message.dart';
+import '../../core/models/receiving_config.dart';
 import '../../core/models/sync_status.dart';
 import '../../core/notifications/notification_service.dart';
 import '../../core/repositories/mail_repository.dart';
@@ -391,28 +392,33 @@ class MailState {
         } else if (fid == 'uf_sent') {
           if (!mfid.contains('sent') && mfid != 'uf_sent') return false;
         } else if (fid == 'uf_drafts') {
-          if (!mfid.contains('draft') && !msg.isDraft && mfid != 'uf_drafts')
+          if (!mfid.contains('draft') && !msg.isDraft && mfid != 'uf_drafts') {
             return false;
+          }
         } else if (fid == 'uf_trash') {
           if (!mfid.contains('trash') &&
               !mfid.contains('bin') &&
-              mfid != 'uf_trash')
+              mfid != 'uf_trash') {
             return false;
+          }
         } else if (fid == 'uf_spam') {
           if (!mfid.contains('spam') &&
               !mfid.contains('junk') &&
-              mfid != 'uf_spam')
+              mfid != 'uf_spam') {
             return false;
+          }
         } else if (fid == 'uf_archive') {
           if (!mfid.contains('archive') && mfid != 'uf_archive') return false;
         } else if (fid == 'uf_all') {
           if (mfid.contains('trash') ||
               mfid.contains('spam') ||
-              mfid.contains('junk'))
+              mfid.contains('junk')) {
             return false;
+          }
         } else if (fid == 'uf_unread') {
-          if (msg.isRead || mfid.contains('trash') || mfid.contains('spam'))
+          if (msg.isRead || mfid.contains('trash') || mfid.contains('spam')) {
             return false;
+          }
         } else if (fid == 'uf_starred') {
           if (!msg.isStarred) return false;
         } else if (fid == 'uf_important') {
@@ -550,6 +556,7 @@ class MailNotifier extends Notifier<MailState> {
 
   final Set<String> _activeSyncAccountIds = {};
   final Set<String> _fetchingBodyIds = {};
+  final Map<String, DateTime> _lastAutoPollAt = {};
   Timer? _autoSyncTimer;
   Timer? _progressPollTimer;
   Timer? _idlePollTimer;
@@ -735,45 +742,86 @@ class MailNotifier extends Notifier<MailState> {
     );
   }
 
+  void refreshAutoSyncSchedule() {
+    applySyncIntervalSetting(state.syncIntervalSetting);
+  }
+
   void applySyncIntervalSetting(String setting) {
     _autoSyncTimer?.cancel();
     _autoSyncTimer = null;
     if (!ref.mounted || !state.autoSyncEnabled || state.isSyncPaused) {
       return;
     }
-    Duration? period;
-    switch (setting) {
-      case 'Every 1 minute':
-        period = const Duration(minutes: 1);
-        break;
-      case 'Every 5 minutes':
-        period = const Duration(minutes: 5);
-        break;
-      case 'Every 10 minutes':
-        period = const Duration(minutes: 10);
-        break;
-      case 'Every 15 minutes':
-        period = const Duration(minutes: 15);
-        break;
-      case 'Every 30 minutes':
-        period = const Duration(minutes: 30);
-        break;
-      case 'Every 60 minutes':
-        period = const Duration(minutes: 60);
-        break;
-      case 'Manual only':
-      default:
-        period = null;
-    }
-    if (period != null) {
-      _autoSyncTimer = Timer.periodic(period, (_) {
-        if (!ref.mounted) return;
-        if (state.accounts.any((a) => a.isActive && a.hasCredentials) &&
-            !state.isSyncing) {
-          unawaited(triggerSendReceive());
+
+    final receivingState = ref.read(receivingConfigProvider);
+    final globalFreq = receivingState.isLoaded
+        ? receivingState.globalConfig.frequency
+        : ReceivingFrequency.fromLabel(setting);
+
+    bool hasAnyPollingAccount = globalFreq.duration != null;
+    if (!hasAnyPollingAccount) {
+      for (final acc in state.accounts) {
+        if (!acc.isActive || !acc.autoSyncEnabled) continue;
+        final eff = receivingState.effectiveConfigFor(acc.id);
+        if (!eff.pauseSync &&
+            eff.backgroundSyncEnabled &&
+            eff.frequency.duration != null) {
+          hasAnyPollingAccount = true;
+          break;
         }
-      });
+      }
     }
+    if (!hasAnyPollingAccount) {
+      return;
+    }
+
+    final now = DateTime.now();
+    for (final acc in state.accounts) {
+      _lastAutoPollAt.putIfAbsent(acc.id, () => now);
+    }
+
+    // Determine shortest active interval to avoid excessive timer wakeups while
+    // still honoring per-account overrides (1/5/10/15/30/60 min or manual).
+    var shortestMinutes = globalFreq.minutes > 0 ? globalFreq.minutes : 60;
+    for (final acc in state.accounts) {
+      final eff = receivingState.effectiveConfigFor(acc.id);
+      if (eff.frequency.minutes > 0 && eff.frequency.minutes < shortestMinutes) {
+        shortestMinutes = eff.frequency.minutes;
+      }
+    }
+    final tickDuration = Duration(
+      seconds: shortestMinutes <= 1 ? 30 : 60,
+    );
+
+    _autoSyncTimer = Timer.periodic(tickDuration, (_) {
+      if (!ref.mounted || !state.autoSyncEnabled || state.isSyncPaused) return;
+      final cfgState = ref.read(receivingConfigProvider);
+      final current = DateTime.now();
+      for (final acc in state.accounts) {
+        if (!acc.isActive || !acc.autoSyncEnabled || !acc.hasCredentials) {
+          continue;
+        }
+        if (_activeSyncAccountIds.contains(acc.id)) {
+          continue;
+        }
+        final eff = cfgState.isLoaded
+            ? cfgState.effectiveConfigFor(acc.id)
+            : ReceivingPerformanceConfig(
+                syncIntervalMinutes: ReceivingFrequency.fromLabel(
+                  state.syncIntervalSetting,
+                ).minutes,
+              );
+        final period = eff.frequency.duration;
+        if (eff.pauseSync || !eff.backgroundSyncEnabled || period == null) {
+          continue;
+        }
+        final last = _lastAutoPollAt[acc.id];
+        if (last == null || current.difference(last) >= period) {
+          _lastAutoPollAt[acc.id] = current;
+          unawaited(triggerSendReceive(accountId: acc.id));
+        }
+      }
+    });
   }
 
   Future<void> setDownloadSpeedLimit(int bytesPerSec) async {
@@ -990,7 +1038,21 @@ class MailNotifier extends Notifier<MailState> {
         applyMailSetting(entry.key, entry.value);
       }
       final interval = settingsAfterLoad['sync_interval'] ?? 'Every 5 minutes';
-      applySyncIntervalSetting(interval);
+      try {
+        await ref
+            .read(receivingConfigProvider.notifier)
+            .loadAllAccounts(state.accounts.map((a) => a.id).toList());
+      } catch (_) {}
+      final hasExplicitInterval = settingsAfterLoad.containsKey('sync_interval');
+      final perfState = ref.read(receivingConfigProvider);
+      final effectiveGlobalInterval =
+          (perfState.isLoaded &&
+                  (!hasExplicitInterval ||
+                      perfState.globalConfig.syncIntervalMinutes != 5))
+              ? perfState.globalConfig.frequency.label
+              : interval;
+      state = state.copyWith(syncIntervalSetting: effectiveGlobalInterval);
+      applySyncIntervalSetting(effectiveGlobalInterval);
 
       state = state.copyWith(
         isStartupInitializing: false,

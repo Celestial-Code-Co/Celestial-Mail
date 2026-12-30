@@ -498,6 +498,8 @@ async fn test_controlled_imap_pop3_smtp_end_to_end() {
                     } else if cmd == "QUIT" {
                         let _ = w.write_all(b"+OK Bye\r\n").await;
                         break;
+                    } else {
+                        let _ = w.write_all(b"-ERR Unknown\r\n").await;
                     }
                     line.clear();
                 }

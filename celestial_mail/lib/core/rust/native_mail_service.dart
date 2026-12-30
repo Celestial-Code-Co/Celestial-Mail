@@ -4,7 +4,7 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../models/email_account.dart';
 import '../models/email_folder.dart';
@@ -154,6 +154,21 @@ typedef _CelestialSetSettingC = Pointer<Utf8> Function(
 typedef _CelestialSetSettingDart = Pointer<Utf8> Function(
   Pointer<Utf8> key,
   Pointer<Utf8> val,
+);
+
+typedef _CelestialGetOAuthClientSecretC = Pointer<Utf8> Function(
+  Pointer<Utf8> key,
+);
+typedef _CelestialGetOAuthClientSecretDart = Pointer<Utf8> Function(
+  Pointer<Utf8> key,
+);
+typedef _CelestialSetOAuthClientSecretC = Pointer<Utf8> Function(
+  Pointer<Utf8> key,
+  Pointer<Utf8> secret,
+);
+typedef _CelestialSetOAuthClientSecretDart = Pointer<Utf8> Function(
+  Pointer<Utf8> key,
+  Pointer<Utf8> secret,
 );
 
 typedef _CelestialSetDownloadSpeedLimitC = Pointer<Utf8> Function(
@@ -503,6 +518,8 @@ class NativeMailService {
   late _CelestialToggleMessageTagDart _toggleMessageTagFn;
   late _CelestialGetSettingsDart _getSettingsFn;
   late _CelestialSetSettingDart _setSettingFn;
+  late _CelestialGetOAuthClientSecretDart _getOAuthClientSecretFn;
+  late _CelestialSetOAuthClientSecretDart _setOAuthClientSecretFn;
   late _CelestialGetTasksDart _getTasksFn;
   late _CelestialSaveTaskDart _saveTaskFn;
   late _CelestialDeleteTaskDart _deleteTaskFn;
@@ -536,6 +553,14 @@ class NativeMailService {
   _CelestialSyncAccountDart? _deleteRuleFn;
   _CelestialSyncAccountDart? _reorderRulesFn;
   _CelestialSyncAccountDart? _applyRulesFn;
+  _CelestialGetAccountsDart? _getUpdateStatusFn;
+  _CelestialSyncAccountDart? _setUpdateChannelFn;
+  _CelestialSyncAccountDart? _setUpdateAutoCheckFn;
+  _CelestialGetAccountsDart? _checkForUpdatesFn;
+  _CelestialGetAccountsDart? _downloadUpdateFn;
+  _CelestialGetAccountsDart? _cancelUpdateDownloadFn;
+  _CelestialGetAccountsDart? _deferUpdateFn;
+  _CelestialSyncAccountDart? _installUpdateFn;
   late _CelestialFreeStringDart _freeStringFn;
   String? _storageRoot;
   String? _storagePointerPath;
@@ -716,7 +741,7 @@ class NativeMailService {
 
     final isDesktopApp = exeName == 'celestial_mail.exe';
     final bundledDll = File(
-      '$exeDir' + Platform.pathSeparator + 'celestial_mail_engine.dll',
+      '$exeDir${Platform.pathSeparator}celestial_mail_engine.dll',
     );
     final devCandidates =
         <File>[
@@ -904,6 +929,16 @@ class NativeMailService {
           .lookupFunction<_CelestialSetSettingC, _CelestialSetSettingDart>(
             'celestial_set_setting',
           );
+      _getOAuthClientSecretFn = _lib!
+          .lookupFunction<
+            _CelestialGetOAuthClientSecretC,
+            _CelestialGetOAuthClientSecretDart
+          >('celestial_get_oauth_client_secret');
+      _setOAuthClientSecretFn = _lib!
+          .lookupFunction<
+            _CelestialSetOAuthClientSecretC,
+            _CelestialSetOAuthClientSecretDart
+          >('celestial_set_oauth_client_secret');
       _createFolderFn = _lookup1('celestial_create_folder');
       _renameFolderFn = _lookup1('celestial_rename_folder');
       _deleteFolderFn = _lookup1('celestial_delete_folder');
@@ -917,6 +952,14 @@ class NativeMailService {
       _deleteRuleFn = _lookup1('celestial_delete_rule');
       _reorderRulesFn = _lookup1('celestial_reorder_rules');
       _applyRulesFn = _lookup1('celestial_apply_rules');
+      _getUpdateStatusFn = _lookup0('celestial_get_update_status');
+      _setUpdateChannelFn = _lookup1('celestial_set_update_channel');
+      _setUpdateAutoCheckFn = _lookup1('celestial_set_update_auto_check');
+      _checkForUpdatesFn = _lookup0('celestial_check_for_updates');
+      _downloadUpdateFn = _lookup0('celestial_download_update');
+      _cancelUpdateDownloadFn = _lookup0('celestial_cancel_update_download');
+      _deferUpdateFn = _lookup0('celestial_defer_update');
+      _installUpdateFn = _lookup1('celestial_install_update');
       _getTasksFn = _lib!
           .lookupFunction<_CelestialGetTasksC, _CelestialGetTasksDart>(
             'celestial_get_tasks',
@@ -2539,8 +2582,8 @@ class NativeMailService {
       if (body != null && body.isNotEmpty) 'body': body,
       if (accountId != null && accountId.isNotEmpty) 'account_id': accountId,
       if (tagId != null && tagId.isNotEmpty) 'tag_id': tagId,
-      if (hasAttachments != null) 'has_attachments': hasAttachments,
-      if (isRead != null) 'is_read': isRead,
+      'has_attachments': ?hasAttachments,
+      'is_read': ?isRead,
       if (dateFrom != null) 'date_from_ms': dateFrom.millisecondsSinceEpoch,
       if (dateTo != null) 'date_to_ms': dateTo.millisecondsSinceEpoch,
       if (quickQuery != null && quickQuery.isNotEmpty)
@@ -2681,8 +2724,9 @@ class NativeMailService {
   }) async {
     if (!_isInitialized) await init();
     final fn = _createFolderFn;
-    if (fn == null)
+    if (fn == null) {
       throw StateError('Native create_folder symbol unavailable.');
+    }
     final payloadPtr = jsonEncode({
       'account_id': accountId,
       'name': name,
@@ -2710,8 +2754,9 @@ class NativeMailService {
   Future<void> renameFolder(String folderId, String newName) async {
     if (!_isInitialized) await init();
     final fn = _renameFolderFn;
-    if (fn == null)
+    if (fn == null) {
       throw StateError('Native rename_folder symbol unavailable.');
+    }
     final payloadPtr = jsonEncode({'folder_id': folderId, 'new_name': newName})
         .toNativeUtf8();
     try {
@@ -2725,8 +2770,9 @@ class NativeMailService {
   Future<void> deleteFolder(String folderId) async {
     if (!_isInitialized) await init();
     final fn = _deleteFolderFn;
-    if (fn == null)
+    if (fn == null) {
       throw StateError('Native delete_folder symbol unavailable.');
+    }
     final idPtr = folderId.toNativeUtf8();
     try {
       final resPtr = fn(idPtr);
@@ -2806,8 +2852,9 @@ class NativeMailService {
   Future<void> reorderMailRules(List<String> orderedIds) async {
     if (!_isInitialized) await init();
     final fn = _reorderRulesFn;
-    if (fn == null)
+    if (fn == null) {
       throw StateError('Native reorder_rules symbol unavailable.');
+    }
     final payloadPtr = jsonEncode(orderedIds).toNativeUtf8();
     try {
       final resPtr = fn(payloadPtr);
@@ -2828,8 +2875,8 @@ class NativeMailService {
     if (fn == null) throw StateError('Native apply_rules symbol unavailable.');
     final payloadPtr = jsonEncode({
       'scope': scope,
-      if (folderId != null) 'folder_id': folderId,
-      if (accountId != null) 'account_id': accountId,
+      'folder_id': ?folderId,
+      'account_id': ?accountId,
       'message_ids': messageIds,
     }).toNativeUtf8();
     try {
@@ -2936,18 +2983,18 @@ class NativeMailService {
 
     final payload = {
       'id': id,
-      if (displayName != null) 'display_name': displayName,
-      if (password != null) 'password': password,
-      if (providerType != null) 'provider_type': providerType,
-      if (incomingProtocol != null) 'incoming_protocol': incomingProtocol,
-      if (authMode != null) 'auth_mode': authMode,
-      if (imapHost != null) 'imap_host': imapHost,
-      if (imapPort != null) 'imap_port': imapPort,
-      if (imapSsl != null) 'imap_ssl': imapSsl,
-      if (smtpHost != null) 'smtp_host': smtpHost,
-      if (smtpPort != null) 'smtp_port': smtpPort,
-      if (smtpSsl != null) 'smtp_ssl': smtpSsl,
-      if (isActive != null) 'is_active': isActive,
+      'display_name': ?displayName,
+      'password': ?password,
+      'provider_type': ?providerType,
+      'incoming_protocol': ?incomingProtocol,
+      'auth_mode': ?authMode,
+      'imap_host': ?imapHost,
+      'imap_port': ?imapPort,
+      'imap_ssl': ?imapSsl,
+      'smtp_host': ?smtpHost,
+      'smtp_port': ?smtpPort,
+      'smtp_ssl': ?smtpSsl,
+      'is_active': ?isActive,
     };
 
     final ptr = jsonEncode(payload).toNativeUtf8();
@@ -2987,6 +3034,37 @@ class NativeMailService {
     } finally {
       malloc.free(keyPtr);
       malloc.free(valPtr);
+    }
+  }
+
+  Future<String?> getOAuthClientSecret(String key) async {
+    if (!_isInitialized) await init();
+
+    final keyPtr = key.toNativeUtf8();
+    try {
+      final resPtr = _getOAuthClientSecretFn(keyPtr);
+      final response = _parseAndValidate(
+        resPtr,
+        'Failed to load OAuth client secret',
+      );
+      final data = response['data'];
+      return data is String && data.trim().isNotEmpty ? data : null;
+    } finally {
+      malloc.free(keyPtr);
+    }
+  }
+
+  Future<void> setOAuthClientSecret(String key, String secret) async {
+    if (!_isInitialized) await init();
+
+    final keyPtr = key.toNativeUtf8();
+    final secretPtr = secret.toNativeUtf8();
+    try {
+      final resPtr = _setOAuthClientSecretFn(keyPtr, secretPtr);
+      _parseAndValidate(resPtr, 'Failed to save OAuth client secret');
+    } finally {
+      malloc.free(keyPtr);
+      malloc.free(secretPtr);
     }
   }
 
@@ -3320,6 +3398,133 @@ class NativeMailService {
       );
     }
     return response['data'] as String;
+  }
+
+  // -------------------------------------------------------------------------
+  // Serverless OTA Update Manager FFI
+  // -------------------------------------------------------------------------
+
+  bool get supportsOtaUpdates =>
+      _isInitialized &&
+      _getUpdateStatusFn != null &&
+      _setUpdateChannelFn != null &&
+      _checkForUpdatesFn != null;
+
+  Map<String, dynamic>? getUpdateStatus() {
+    final fn = _getUpdateStatusFn;
+    if (!_isInitialized || fn == null) return null;
+    final response = _parseAndValidate(fn(), 'Failed to get update status');
+    if (response['success'] != true) {
+      throw Exception(response['error'] ?? 'Failed to get update status');
+    }
+    return Map<String, dynamic>.from(response['data'] as Map);
+  }
+
+  Map<String, dynamic> setUpdateChannel(String channel) {
+    final fn = _setUpdateChannelFn;
+    if (!_isInitialized || fn == null) {
+      throw StateError('OTA updates unavailable in this native engine.');
+    }
+    final ptr = channel.toNativeUtf8();
+    try {
+      final response =
+          _parseAndValidate(fn(ptr), 'Failed to switch update channel');
+      if (response['success'] != true) {
+        throw Exception(response['error'] ?? 'Failed to switch update channel');
+      }
+      return Map<String, dynamic>.from(response['data'] as Map);
+    } finally {
+      malloc.free(ptr);
+    }
+  }
+
+  Map<String, dynamic> setUpdateAutoCheck(bool enabled) {
+    final fn = _setUpdateAutoCheckFn;
+    if (!_isInitialized || fn == null) {
+      throw StateError('OTA updates unavailable in this native engine.');
+    }
+    final ptr = (enabled ? 'true' : 'false').toNativeUtf8();
+    try {
+      final response =
+          _parseAndValidate(fn(ptr), 'Failed to update auto-check setting');
+      if (response['success'] != true) {
+        throw Exception(
+          response['error'] ?? 'Failed to update auto-check setting',
+        );
+      }
+      return Map<String, dynamic>.from(response['data'] as Map);
+    } finally {
+      malloc.free(ptr);
+    }
+  }
+
+  Map<String, dynamic> checkForUpdates() {
+    final fn = _checkForUpdatesFn;
+    if (!_isInitialized || fn == null) {
+      throw StateError('OTA updates unavailable in this native engine.');
+    }
+    final response = _parseAndValidate(fn(), 'Failed to check for updates');
+    if (response['success'] != true) {
+      throw Exception(response['error'] ?? 'Failed to check for updates');
+    }
+    return Map<String, dynamic>.from(response['data'] as Map);
+  }
+
+  Map<String, dynamic> downloadUpdate() {
+    final fn = _downloadUpdateFn;
+    if (!_isInitialized || fn == null) {
+      throw StateError('OTA updates unavailable in this native engine.');
+    }
+    final response = _parseAndValidate(fn(), 'Failed to download update');
+    if (response['success'] != true) {
+      throw Exception(response['error'] ?? 'Failed to download update');
+    }
+    return Map<String, dynamic>.from(response['data'] as Map);
+  }
+
+  Map<String, dynamic> cancelUpdateDownload() {
+    final fn = _cancelUpdateDownloadFn;
+    if (!_isInitialized || fn == null) {
+      throw StateError('OTA updates unavailable in this native engine.');
+    }
+    final response =
+        _parseAndValidate(fn(), 'Failed to cancel update download');
+    if (response['success'] != true) {
+      throw Exception(response['error'] ?? 'Failed to cancel update download');
+    }
+    return Map<String, dynamic>.from(response['data'] as Map);
+  }
+
+  Map<String, dynamic> deferUpdate() {
+    final fn = _deferUpdateFn;
+    if (!_isInitialized || fn == null) {
+      throw StateError('OTA updates unavailable in this native engine.');
+    }
+    final response = _parseAndValidate(fn(), 'Failed to defer update');
+    if (response['success'] != true) {
+      throw Exception(response['error'] ?? 'Failed to defer update');
+    }
+    return Map<String, dynamic>.from(response['data'] as Map);
+  }
+
+  Map<String, dynamic> installUpdate({required bool restartAfter}) {
+    final fn = _installUpdateFn;
+    if (!_isInitialized || fn == null) {
+      throw StateError('OTA updates unavailable in this native engine.');
+    }
+    final ptr = (restartAfter ? 'true' : 'false').toNativeUtf8();
+    try {
+      final response =
+          _parseAndValidate(fn(ptr), 'Failed to install staged update');
+      if (response['success'] != true) {
+        throw Exception(
+          response['error'] ?? 'Failed to install staged update',
+        );
+      }
+      return Map<String, dynamic>.from(response['data'] as Map);
+    } finally {
+      malloc.free(ptr);
+    }
   }
 
   Future<dynamic> _callZeroArg(String symbolName, String fallbackError) async {
