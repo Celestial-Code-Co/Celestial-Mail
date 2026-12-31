@@ -1,0 +1,65 @@
+﻿name: OTA Signing Key Validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ota-key-validation
+  cancel-in-progress: false
+
+jobs:
+  validate-signing-key:
+    name: Validate GitHub OTA Signing Configuration
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Validate required signing configuration
+        shell: bash
+        env:
+          OTA_ED25519_PRIVATE_KEY_PEM: ${{ secrets.OTA_ED25519_PRIVATE_KEY_PEM }}
+          OTA_PUBLIC_KEY_HEX: ${{ vars.OTA_PUBLIC_KEY_HEX }}
+          OTA_KEY_ID: ${{ vars.OTA_KEY_ID }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${OTA_ED25519_PRIVATE_KEY_PEM:-}" ]]; then
+            echo "::error::OTA_ED25519_PRIVATE_KEY_PEM is missing."
+            exit 1
+          fi
+
+          if [[ -z "${OTA_PUBLIC_KEY_HEX:-}" ]]; then
+            echo "::error::OTA_PUBLIC_KEY_HEX is missing."
+            exit 1
+          fi
+
+          if [[ -z "${OTA_KEY_ID:-}" ]]; then
+            echo "::error::OTA_KEY_ID is missing."
+            exit 1
+          fi
+
+          echo "Required signing configuration is present."
+
+      - name: Validate Ed25519 key pair
+        shell: bash
+        env:
+          OTA_ED25519_PRIVATE_KEY_PEM: ${{ secrets.OTA_ED25519_PRIVATE_KEY_PEM }}
+          OTA_PUBLIC_KEY_HEX: ${{ vars.OTA_PUBLIC_KEY_HEX }}
+          OTA_KEY_ID: ${{ vars.OTA_KEY_ID }}
+          OTA_ROTATION_PUBLIC_KEY_HEX: ${{ vars.OTA_ROTATION_PUBLIC_KEY_HEX }}
+          OTA_ROTATION_KEY_ID: ${{ vars.OTA_ROTATION_KEY_ID }}
+          OTA_REVOKED_KEY_IDS: ${{ vars.OTA_REVOKED_KEY_IDS }}
+        run: |
+          set -euo pipefail
+          node scripts/ota/sign_manifest.mjs validate-keypair
