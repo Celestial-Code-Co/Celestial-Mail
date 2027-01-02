@@ -3,11 +3,12 @@
 //! and hostname verification, HTTPS-downgrade-blocking redirect policy, strict `Content-Range`
 //! and strong `ETag` identity validation on resume, size caps, cancellation, and `sync_all()`.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+use std::future::Future;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, RANGE};
@@ -17,6 +18,9 @@ use crate::updates::manifest::{validate_update_url, MAX_PACKAGE_BYTES};
 
 const MAX_REDIRECTS: usize = 5;
 const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_ETAG_BYTES: usize = 256;
+const MAX_DOWNLOAD_DURATION: Duration = Duration::from_secs(30 * 60);
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 fn build_client(allow_insecure_loopback: bool) -> Result<Client, String> {
     let policy = redirect::Policy::custom(move |attempt| {
@@ -47,9 +51,18 @@ fn build_client(allow_insecure_loopback: bool) -> Result<Client, String> {
         .map_err(|e| format!("Failed initializing OTA HTTP client: {e}"))
 }
 
-fn is_strong_etag(raw: &str) -> bool {
+pub fn is_strong_etag(raw: &str) -> bool {
     let t = raw.trim();
-    t.len() >= 2 && !t.starts_with("W/") && !t.starts_with("w/")
+    if t.len() < 2 || t.len() > MAX_ETAG_BYTES || !t.is_ascii() {
+        return false;
+    }
+    if t.bytes().any(|b| b.is_ascii_control()) {
+        return false;
+    }
+    let Some(inner) = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return false;
+    };
+    !inner.contains('"')
 }
 
 /// Strictly parses `Content-Range: bytes START-END/TOTAL` (rejects wildcards and invalid ranges).
@@ -187,10 +200,46 @@ pub async fn download_file_resumable_with_etag<E, P>(
     allow_insecure_loopback: bool,
     cancel_flag: Option<&AtomicBool>,
     mut on_strong_etag: E,
-    mut on_progress: P,
+    on_progress: P,
 ) -> Result<DownloadOutcome, String>
 where
     E: FnMut(&str) + Send,
+    P: FnMut(u64, Option<u64>) + Send,
+{
+    download_file_resumable_with_async_etag(
+        url,
+        part_path,
+        expected_size,
+        saved_etag,
+        allow_resume,
+        allow_insecure_loopback,
+        cancel_flag,
+        |etag| {
+            on_strong_etag(&etag);
+            async { Ok(()) }
+        },
+        on_progress,
+    )
+    .await
+}
+
+/// Like [`download_file_resumable_with_etag`], but awaits `on_strong_etag` so callers can persist
+/// the strong `ETag` under `OtaTxLock` on a blocking worker without stalling an async runtime thread.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_file_resumable_with_async_etag<E, EFut, P>(
+    url: &str,
+    part_path: &Path,
+    expected_size: u64,
+    saved_etag: Option<&str>,
+    allow_resume: bool,
+    allow_insecure_loopback: bool,
+    cancel_flag: Option<&AtomicBool>,
+    mut on_strong_etag: E,
+    mut on_progress: P,
+) -> Result<DownloadOutcome, String>
+where
+    E: FnMut(String) -> EFut + Send,
+    EFut: Future<Output = Result<(), String>> + Send,
     P: FnMut(u64, Option<u64>) + Send,
 {
     validate_update_url(url, allow_insecure_loopback)?;
@@ -201,8 +250,8 @@ where
     }
 
     if let Some(parent) = part_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed creating update download dir: {e}"))?;
+        crate::updates::fs_safety::ensure_dir_no_reparse(parent)
+            .map_err(|e| format!("Failed verifying update download dir: {e}"))?;
     }
 
     let client = build_client(allow_insecure_loopback)?;
@@ -323,27 +372,30 @@ where
         };
 
         let (mut file, mut total_so_far): (File, u64) = if is_resumed {
-            let f = OpenOptions::new()
-                .append(true)
-                .open(part_path)
-                .map_err(|e| format!("Failed opening partial download for resume: {e}"))?;
+            let f = crate::updates::fs_safety::open_regular_file_write_no_reparse(
+                part_path, true, false,
+            )
+            .map_err(|e| format!("Failed opening partial download for resume: {e}"))?;
             (f, resume_offset.unwrap_or(0))
         } else {
-            let f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(part_path)
-                .map_err(|e| format!("Failed creating update download file: {e}"))?;
+            let f = crate::updates::fs_safety::open_regular_file_write_no_reparse(
+                part_path, false, true,
+            )
+            .map_err(|e| format!("Failed creating update download file: {e}"))?;
             (f, 0)
         };
 
         if let Some(strong_etag) = resp_etag.as_deref().filter(|e| is_strong_etag(e)) {
-            on_strong_etag(strong_etag);
+            if let Err(err) = on_strong_etag(strong_etag.to_string()).await {
+                let _ = file.flush();
+                let _ = file.sync_all();
+                return Err(err);
+            }
         }
 
+        let download_deadline = Instant::now() + MAX_DOWNLOAD_DURATION;
         let mut stream = resp.bytes_stream();
-        while let Some(item) = stream.next().await {
+        loop {
             if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
                 file.flush()
                     .map_err(|e| format!("Failed flushing partial update file: {e}"))?;
@@ -351,6 +403,18 @@ where
                     .map_err(|e| format!("Failed syncing partial update file: {e}"))?;
                 return Err("OTA_CANCELLED".to_string());
             }
+            if Instant::now() >= download_deadline {
+                let _ = file.flush();
+                let _ = file.sync_all();
+                return Err("Update download exceeded maximum allowed duration.".to_string());
+            }
+            let next_item = match tokio::time::timeout(CANCEL_POLL_INTERVAL, stream.next()).await {
+                Ok(item) => item,
+                Err(_) => continue,
+            };
+            let Some(item) = next_item else {
+                break;
+            };
             let chunk = item.map_err(|e| {
                 let _ = file.flush();
                 let _ = file.sync_all();

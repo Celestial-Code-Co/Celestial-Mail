@@ -42,6 +42,8 @@ class UpdateStatus {
   final bool requireAuthenticatedTrustStore;
   final int recoveryGeneration;
   final String? lastRecoveryMode;
+  final String? pendingRecoveryState;
+  final int? pendingRecoveryTargetGeneration;
 
   const UpdateStatus({
     this.phase = 'idle',
@@ -81,6 +83,8 @@ class UpdateStatus {
     this.requireAuthenticatedTrustStore = false,
     this.recoveryGeneration = 0,
     this.lastRecoveryMode,
+    this.pendingRecoveryState,
+    this.pendingRecoveryTargetGeneration,
   });
 
   bool get isBusy =>
@@ -137,6 +141,9 @@ class UpdateStatus {
           map['require_authenticated_trust_store'] as bool? ?? false,
       recoveryGeneration: (map['recovery_generation'] as num?)?.toInt() ?? 0,
       lastRecoveryMode: map['last_recovery_mode'] as String?,
+      pendingRecoveryState: map['pending_recovery_state'] as String?,
+      pendingRecoveryTargetGeneration:
+          (map['pending_recovery_target_generation'] as num?)?.toInt(),
     );
   }
 
@@ -194,6 +201,8 @@ class UpdateStatus {
       requireAuthenticatedTrustStore: requireAuthenticatedTrustStore,
       recoveryGeneration: recoveryGeneration,
       lastRecoveryMode: lastRecoveryMode,
+      pendingRecoveryState: pendingRecoveryState,
+      pendingRecoveryTargetGeneration: pendingRecoveryTargetGeneration,
     );
   }
 }
@@ -326,6 +335,7 @@ class UpdateNotifier extends Notifier<UpdateServiceState> {
           parsed.hasTrustedKey &&
           !parsed.stateCorrupted &&
           !parsed.recoveryRequired &&
+          parsed.pendingRecoveryState == null &&
           parsed.persistenceError == null &&
           parsed.anchorProtectionMode != 'vault_corrupted' &&
           !(parsed.requireAuthenticatedTrustStore &&

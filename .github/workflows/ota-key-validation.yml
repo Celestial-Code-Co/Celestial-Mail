@@ -1,4 +1,4 @@
-﻿name: OTA Signing Key Validation
+name: OTA Signing Key Validation
 
 on:
   workflow_dispatch:
@@ -14,6 +14,7 @@ jobs:
   validate-signing-key:
     name: Validate GitHub OTA Signing Configuration
     runs-on: ubuntu-latest
+    environment: ota-production
     timeout-minutes: 5
 
     steps:
@@ -31,21 +32,28 @@ jobs:
           OTA_ED25519_PRIVATE_KEY_PEM: ${{ secrets.OTA_ED25519_PRIVATE_KEY_PEM }}
           OTA_PUBLIC_KEY_HEX: ${{ vars.OTA_PUBLIC_KEY_HEX }}
           OTA_KEY_ID: ${{ vars.OTA_KEY_ID }}
+          OTA_ROTATION_PUBLIC_KEY_HEX: ${{ vars.OTA_ROTATION_PUBLIC_KEY_HEX }}
+          OTA_ROTATION_KEY_ID: ${{ vars.OTA_ROTATION_KEY_ID }}
         run: |
           set -euo pipefail
 
           if [[ -z "${OTA_ED25519_PRIVATE_KEY_PEM:-}" ]]; then
-            echo "::error::OTA_ED25519_PRIVATE_KEY_PEM is missing."
+            echo "::error::OTA_ED25519_PRIVATE_KEY_PEM is missing (configure it as a secret on the ota-production environment)."
             exit 1
           fi
 
           if [[ -z "${OTA_PUBLIC_KEY_HEX:-}" ]]; then
-            echo "::error::OTA_PUBLIC_KEY_HEX is missing."
+            echo "::error::OTA_PUBLIC_KEY_HEX is missing (configure it as a repository variable or ota-production environment variable)."
             exit 1
           fi
 
           if [[ -z "${OTA_KEY_ID:-}" ]]; then
-            echo "::error::OTA_KEY_ID is missing."
+            echo "::error::OTA_KEY_ID is missing (configure it as a repository variable or ota-production environment variable)."
+            exit 1
+          fi
+
+          if [[ -n "${OTA_ROTATION_PUBLIC_KEY_HEX:-}" && -z "${OTA_ROTATION_KEY_ID:-}" ]]; then
+            echo "::error::OTA_ROTATION_KEY_ID is required when OTA_ROTATION_PUBLIC_KEY_HEX is set."
             exit 1
           fi
 

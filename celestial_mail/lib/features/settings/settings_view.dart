@@ -3305,6 +3305,7 @@ class _SoftwareUpdatesCard extends ConsumerWidget {
     final st = updateState.status;
     final bool isTrustLocked = st.stateCorrupted ||
         st.recoveryRequired ||
+        st.pendingRecoveryState != null ||
         st.anchorProtectionMode == 'vault_corrupted' ||
         (st.requireAuthenticatedTrustStore &&
             st.anchorProtectionMode != 'os_vault_hmac');
@@ -3385,7 +3386,9 @@ class _SoftwareUpdatesCard extends ConsumerWidget {
               )
             else if (st.isReadyToInstall)
               FilledButton.icon(
-                onPressed: () => notifier.installUpdate(restartAfter: true),
+                onPressed: (!updateState.supported || isTrustLocked)
+                    ? null
+                    : () => notifier.installUpdate(restartAfter: true),
                 style: FilledButton.styleFrom(backgroundColor: palette.accent),
                 icon: const Icon(Icons.restart_alt_rounded, size: 15),
                 label: const Text('Install & Restart'),
@@ -3467,7 +3470,9 @@ class _SoftwareUpdatesCard extends ConsumerWidget {
           Align(
             alignment: Alignment.centerRight,
             child: TextButton(
-              onPressed: notifier.deferUpdate,
+              onPressed: (!updateState.supported || isTrustLocked)
+                  ? null
+                  : notifier.deferUpdate,
               child: Text(
                 'Defer until later',
                 style: TextStyle(color: palette.textSecondary, fontSize: 12),
@@ -3645,7 +3650,18 @@ class _SoftwareUpdatesCard extends ConsumerWidget {
             palette: palette,
           ),
         ],
-        if (st.stateCorrupted || st.recoveryRequired) ...[
+        if (st.pendingRecoveryState != null) ...[
+          const Divider(height: 14),
+          _AboutInfoRow(
+            label: 'Pending Recovery Transaction',
+            value:
+                '${st.pendingRecoveryState}${st.pendingRecoveryTargetGeneration != null ? ' (target gen ${st.pendingRecoveryTargetGeneration})' : ''}',
+            palette: palette,
+          ),
+        ],
+        if (st.stateCorrupted ||
+            st.recoveryRequired ||
+            st.pendingRecoveryState != null) ...[
           const SizedBox(height: 10),
           Container(
             width: double.infinity,
@@ -3657,9 +3673,11 @@ class _SoftwareUpdatesCard extends ConsumerWidget {
                 color: const Color(0xFFEF4444).withValues(alpha: 0.35),
               ),
             ),
-            child: const Text(
-              'Update state is untrusted (corrupted, tampered, or missing) and locked fail-closed. Explicit authorized recovery is required before updates can resume.',
-              style: TextStyle(color: Color(0xFFEF4444), fontSize: 11.2, height: 1.35),
+            child: Text(
+              st.pendingRecoveryState != null
+                  ? 'An OTA recovery transaction (${st.pendingRecoveryState}) is pending and locked fail-closed. Explicit fresh recovery authorization is required before updates can resume.'
+                  : 'Update state is untrusted (corrupted, tampered, or missing) and locked fail-closed. Explicit authorized recovery is required before updates can resume.',
+              style: const TextStyle(color: Color(0xFFEF4444), fontSize: 11.2, height: 1.35),
             ),
           ),
         ],

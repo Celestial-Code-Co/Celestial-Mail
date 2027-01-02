@@ -2,7 +2,6 @@
 //! Uses maintained RustCrypto (`sha2`), `ed25519-dalek` (`verify_strict`), and `subtle` crates.
 //! No custom cryptographic primitives and no private signing keys exist in this module.
 
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
@@ -88,9 +87,13 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.ct_eq(b).into()
 }
 
-/// Streams a file through SHA-256 in 64 KiB chunks and returns `(lowercase_hex, byte_len)`.
+/// Streams a regular non-symlink / non-reparse-redirection file through SHA-256 in 64 KiB chunks
+/// and returns `(lowercase_hex, byte_len)`.
+/// Uses `O_NOFOLLOW` on Unix and `FILE_FLAG_OPEN_REPARSE_POINT` + `FileAttributeTagInfo` handle
+/// inspection on Windows to defeat symlink/junction/reparse-point races.
 pub fn sha256_file_hex(path: &Path) -> Result<(String, u64), String> {
-    let mut file = File::open(path).map_err(|e| format!("Failed opening file for SHA-256: {e}"))?;
+    let mut file = crate::updates::fs_safety::open_regular_file_read_no_reparse(path)
+        .map_err(|e| format!("Refusing unsafe file for SHA-256: {e}"))?;
     let mut hasher = Sha256Hasher::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut total: u64 = 0;

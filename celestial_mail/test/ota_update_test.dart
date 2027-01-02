@@ -321,6 +321,8 @@ void main() {
       'require_authenticated_trust_store': true,
       'recovery_generation': 4,
       'last_recovery_mode': 'signed_manifest',
+      'pending_recovery_state': 'prepared',
+      'pending_recovery_target_generation': 5,
     });
     expect(lockedStatus.recoveryRequired, isTrue);
     expect(lockedStatus.persistenceError, 'disk read-only');
@@ -331,6 +333,8 @@ void main() {
     expect(lockedStatus.requireAuthenticatedTrustStore, isTrue);
     expect(lockedStatus.recoveryGeneration, 4);
     expect(lockedStatus.lastRecoveryMode, 'signed_manifest');
+    expect(lockedStatus.pendingRecoveryState, 'prepared');
+    expect(lockedStatus.pendingRecoveryTargetGeneration, 5);
     expect(CelestialThemePalette.amoled.page, const Color(0xFF000000));
     expect(ThemeMode.system, isNotNull);
     expect(CelestialMailApp, isNotNull);
@@ -405,5 +409,135 @@ void main() {
       find.widgetWithText(OutlinedButton, 'Check for Updates'),
     );
     expect(checkBtn.onPressed, isNull);
+  });
+
+  test('UpdateStatus.copyWith preserves recovery fields and blocks auto-check when pending', () {
+    const base = UpdateStatus(
+      phase: 'idle',
+      autoCheck: true,
+      hasTrustedKey: true,
+      stateCorrupted: false,
+      recoveryRequired: false,
+      anchorProtectionMode: 'os_vault_hmac',
+      trustStoreBackend: 'windows_credential_manager',
+      trustStoreError: 'vault busy',
+      requireAuthenticatedTrustStore: true,
+      recoveryGeneration: 3,
+      lastRecoveryMode: 'signed_manifest',
+      pendingRecoveryState: 'ledger_staged',
+      pendingRecoveryTargetGeneration: 4,
+    );
+    final updated = base.copyWith(message: 'Refreshed message');
+    expect(updated.pendingRecoveryState, 'ledger_staged');
+    expect(updated.pendingRecoveryTargetGeneration, 4);
+    expect(updated.recoveryRequired, isFalse);
+    expect(updated.anchorProtectionMode, 'os_vault_hmac');
+    expect(updated.trustStoreBackend, 'windows_credential_manager');
+    expect(updated.trustStoreError, 'vault busy');
+    expect(updated.requireAuthenticatedTrustStore, isTrue);
+    expect(updated.recoveryGeneration, 3);
+    expect(updated.lastRecoveryMode, 'signed_manifest');
+    expect(updated.message, 'Refreshed message');
+
+    // Auto-check MUST NOT fire when pending_recovery_state is non-null even if
+    // state_corrupted and recovery_required are false.
+    final fake = _FakeUpdateBackend(
+      initial: {
+        'phase': 'idle',
+        'channel': 'stable',
+        'auto_check': true,
+        'installed_version': '2.0.0',
+        'installed_build': 1,
+        'rust_engine_version': '0.1.0',
+        'os': 'windows',
+        'arch': 'x64',
+        'has_trusted_key': true,
+        'state_corrupted': false,
+        'recovery_required': false,
+        'anchor_protection_mode': 'os_vault_hmac',
+        'trust_store_backend': 'windows_credential_manager',
+        'require_authenticated_trust_store': true,
+        'pending_recovery_state': 'prepared',
+        'pending_recovery_target_generation': 2,
+        'message': 'Pending recovery.',
+      },
+    );
+    final container = ProviderContainer(
+      overrides: [updateBackendProvider.overrideWithValue(fake)],
+    );
+    addTearDown(container.dispose);
+    container.read(updateServiceProvider.notifier).refreshStatus(triggerAutoCheck: true);
+    expect(fake.calls, isNot(contains('check')));
+  });
+
+  testWidgets('About tab locks UI and surfaces warning for every pending recovery state',
+      (tester) async {
+    tester.view.physicalSize = const Size(1400, 1100);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    for (final pendingState in [
+      'prepared',
+      'key_stored',
+      'ledger_staged',
+      'ledger_promoted',
+      'finalizing_pin_promoted',
+      'vault_committed',
+    ]) {
+      final fake = _FakeUpdateBackend(
+        initial: {
+          'phase': 'idle',
+          'channel': 'stable',
+          'auto_check': true,
+          'installed_version': '2.0.0',
+          'installed_build': 1,
+          'rust_engine_version': '0.1.0',
+          'os': 'windows',
+          'arch': 'x64',
+          'has_trusted_key': true,
+          'state_corrupted': false,
+          'recovery_required': false,
+          'anchor_protection_mode': 'os_vault_hmac',
+          'trust_store_backend': 'windows_credential_manager',
+          'require_authenticated_trust_store': true,
+          'pending_recovery_state': pendingState,
+          'pending_recovery_target_generation': 7,
+          'message': 'Recovery pending.',
+        },
+      );
+      await tester.pumpWidget(
+        ProviderScope(
+          key: ValueKey('pending-$pendingState'),
+          overrides: [updateBackendProvider.overrideWithValue(fake)],
+          child: Consumer(
+            builder: (context, ref, _) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                ref.read(navigationProvider.notifier).openSettings(tab: 'about');
+              });
+              return MaterialApp(
+                themeMode: ThemeMode.dark,
+                darkTheme: ThemeData.dark().copyWith(
+                  extensions: const [CelestialThemeVariant(isAmoled: true)],
+                ),
+                home: const Scaffold(body: SettingsView()),
+              );
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Pending Recovery Transaction'), findsOneWidget);
+      expect(find.text('$pendingState (target gen 7)'), findsOneWidget);
+      expect(
+        find.textContaining('recovery transaction ($pendingState) is pending'),
+        findsOneWidget,
+      );
+      final checkBtn = tester.widget<OutlinedButton>(
+        find.widgetWithText(OutlinedButton, 'Check for Updates'),
+      );
+      expect(checkBtn.onPressed, isNull);
+    }
   });
 }

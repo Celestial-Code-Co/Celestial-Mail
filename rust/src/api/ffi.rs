@@ -35,8 +35,8 @@ use crate::providers::provider_config::ProviderRegistry;
 use crate::storage::db::MailDatabase;
 use crate::storage::models::*;
 use crate::synchronization::engine::SyncEngine;
-use crate::updates::manager::UpdateManager;
-use crate::updates::manifest::UpdateChannel;
+use crate::updates::manager::{UpdateManager, UpdateManagerConfig};
+use crate::updates::manifest::{default_trusted_key_config_error, UpdateChannel};
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static ENGINE: OnceLock<EngineContext> = OnceLock::new();
@@ -99,6 +99,34 @@ unsafe fn parse_c_str(ptr: *const c_char) -> String {
         return String::new();
     }
     CStr::from_ptr(ptr).to_string_lossy().into_owned()
+}
+
+unsafe fn parse_c_str_utf8_bounded(ptr: *const c_char, max_bytes: usize) -> Result<String, String> {
+    if ptr.is_null() {
+        return Err("Missing required FFI string argument (null pointer).".to_string());
+    }
+    let bytes = CStr::from_ptr(ptr).to_bytes();
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "FFI input payload exceeds maximum allowed size ({max_bytes} bytes)."
+        ));
+    }
+    std::str::from_utf8(bytes)
+        .map(str::to_string)
+        .map_err(|_| "FFI input payload must be valid UTF-8.".to_string())
+}
+
+fn parse_ffi_bool(raw: &str, field_name: &str) -> Result<bool, String> {
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return Err(format!(
+            "Invalid boolean value for {field_name}: contains control characters."
+        ));
+    }
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        other => Err(format!("Invalid boolean value '{other}' for {field_name}.")),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -949,8 +977,12 @@ pub extern "C" fn celestial_abi_v1() -> u32 {
     1
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_free_string(ptr: *mut c_char) {
+pub unsafe extern "C" fn celestial_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
         unsafe {
             let _ = CString::from_raw(ptr);
@@ -967,7 +999,17 @@ fn initialize_engine(
         return to_c_string(Ok("Mail engine already initialized"));
     }
 
-    let storage_root = PathBuf::from(unsafe { parse_c_str(storage_path_ptr) });
+    let raw_storage = match unsafe { parse_c_str_utf8_bounded(storage_path_ptr, 4096) } {
+        Ok(s) if !s.trim().is_empty() && !s.bytes().any(|b| b.is_ascii_control()) => s,
+        Ok(_) => {
+            return to_c_string::<()>(Err(
+                "Storage path must be a non-empty valid path without control characters."
+                    .to_string(),
+            ))
+        }
+        Err(e) => return to_c_string::<()>(Err(format!("Invalid storage path: {e}"))),
+    };
+    let storage_root = PathBuf::from(raw_storage);
     if let Err(e) = std::fs::create_dir_all(&storage_root) {
         return to_c_string::<()>(Err(format!("Storage directory error: {}", e)));
     }
@@ -1069,7 +1111,16 @@ fn initialize_engine(
         SyncEngine::start_background_sync(sync_engine.clone(), 300, Some(rt.handle()));
     }
 
-    let update_manager = Arc::new(UpdateManager::new(&storage_root));
+    let key_cfg_err = default_trusted_key_config_error();
+    if let Some(ref err) = key_cfg_err {
+        eprintln!(
+            "OTA trusted public key configuration error (fail-closed; updates disabled): {err}"
+        );
+    }
+    let update_manager = Arc::new(
+        UpdateManager::with_config(&storage_root, UpdateManagerConfig::production())
+            .with_key_config_error(key_cfg_err),
+    );
 
     let ctx = EngineContext {
         db,
@@ -1081,10 +1132,24 @@ fn initialize_engine(
     to_c_string(Ok("Mail engine initialized"))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_init(storage_path_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_init(storage_path_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
-        let storage_root = PathBuf::from(unsafe { parse_c_str(storage_path_ptr) });
+        let raw_storage = match unsafe { parse_c_str_utf8_bounded(storage_path_ptr, 4096) } {
+            Ok(s) if !s.trim().is_empty() && !s.bytes().any(|b| b.is_ascii_control()) => s,
+            Ok(_) => {
+                return to_c_string::<()>(Err(
+                    "Storage path must be a non-empty valid path without control characters."
+                        .to_string(),
+                ))
+            }
+            Err(e) => return to_c_string::<()>(Err(format!("Invalid storage path: {e}"))),
+        };
+        let storage_root = PathBuf::from(raw_storage);
         initialize_engine(
             storage_path_ptr,
             true,
@@ -1116,8 +1181,12 @@ pub extern "C" fn celestial_test_close() -> *mut c_char {
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_test_close".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_migrate_storage(destination_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_migrate_storage(destination_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -1149,8 +1218,12 @@ pub extern "C" fn celestial_migrate_storage(destination_ptr: *const c_char) -> *
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_migrate_storage".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_backup_database(destination_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_backup_database(destination_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -1218,8 +1291,12 @@ pub extern "C" fn celestial_backup_database(destination_ptr: *const c_char) -> *
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_backup_database".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_restore_database(source_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_restore_database(source_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -1368,8 +1445,14 @@ pub extern "C" fn celestial_create_local_archive_account() -> *mut c_char {
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_import_raw_mime_batch(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_import_raw_mime_batch(
+    payload_ptr: *const c_char,
+) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -1847,8 +1930,12 @@ mod account_server_settings_tests {
     }
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_add_account(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_add_account(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -1979,8 +2066,12 @@ pub extern "C" fn celestial_add_account(payload_ptr: *const c_char) -> *mut c_ch
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_add_account".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_create_account_v2(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_create_account_v2(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -2005,8 +2096,14 @@ struct DiscoverAccountPayload {
     preferred_protocol: Option<String>,
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_discover_account_config(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_discover_account_config(
+    payload_ptr: *const c_char,
+) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let payload_str = unsafe { parse_c_str(payload_ptr) };
         let payload: DiscoverAccountPayload = match serde_json::from_str(&payload_str) {
@@ -2046,8 +2143,14 @@ struct ValidateAccountConfigPayload {
     account_id: Option<String>,
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_validate_account_config(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_validate_account_config(
+    payload_ptr: *const c_char,
+) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let payload_str = unsafe { parse_c_str(payload_ptr) };
         let p: ValidateAccountConfigPayload = match serde_json::from_str(&payload_str) {
@@ -2146,8 +2249,12 @@ pub extern "C" fn celestial_validate_account_config(payload_ptr: *const c_char) 
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_remove_account(account_id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_remove_account(account_id_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -2574,8 +2681,12 @@ async fn run_connection_test_detailed(
     }
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_test_connection(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_test_connection(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let payload_str = unsafe { parse_c_str(payload_ptr) };
         let payload: TestConnectionPayload = match serde_json::from_str(&payload_str) {
@@ -2611,8 +2722,14 @@ pub extern "C" fn celestial_test_connection(payload_ptr: *const c_char) -> *mut 
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_test_connection".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_test_connection_detailed(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_test_connection_detailed(
+    payload_ptr: *const c_char,
+) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let payload_str = unsafe { parse_c_str(payload_ptr) };
         let payload: TestConnectionPayload = match serde_json::from_str(&payload_str) {
@@ -2648,8 +2765,12 @@ pub extern "C" fn celestial_test_connection_detailed(payload_ptr: *const c_char)
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_sync_account(account_id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_sync_account(account_id_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -2669,8 +2790,14 @@ pub extern "C" fn celestial_sync_account(account_id_ptr: *const c_char) -> *mut 
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_sync_account".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_get_sync_diagnostics(account_id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_get_sync_diagnostics(
+    account_id_ptr: *const c_char,
+) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -2722,8 +2849,12 @@ pub extern "C" fn celestial_get_sync_progress() -> *mut c_char {
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_get_sync_progress".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_cancel_sync(account_id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_cancel_sync(account_id_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -2748,8 +2879,14 @@ struct MeasureNetworkSpeedPayload {
     upload_bytes: Option<usize>,
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_measure_network_speed(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_measure_network_speed(
+    payload_ptr: *const c_char,
+) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -2809,8 +2946,12 @@ struct SendEmailPayload {
     identity_email: Option<String>,
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_send_email(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_send_email(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -3098,8 +3239,12 @@ struct SaveDraftPayload {
     body_text: String,
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_save_draft(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_save_draft(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -3181,8 +3326,12 @@ pub extern "C" fn celestial_save_draft(payload_ptr: *const c_char) -> *mut c_cha
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_save_draft".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_get_folders(account_id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_get_folders(account_id_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -3214,8 +3363,12 @@ pub extern "C" fn celestial_get_mailbox_counts() -> *mut c_char {
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_get_mailbox_counts".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_get_messages_summary(
+pub unsafe extern "C" fn celestial_get_messages_summary(
     folder_id_ptr: *const c_char,
     limit: u32,
     offset: u32,
@@ -3240,8 +3393,14 @@ pub extern "C" fn celestial_get_messages_summary(
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_get_message_detail(message_id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_get_message_detail(
+    message_id_ptr: *const c_char,
+) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -3289,8 +3448,12 @@ pub extern "C" fn celestial_cleanup_temp_files() -> *mut c_char {
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_cleanup_temp_files".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_get_messages(
+pub unsafe extern "C" fn celestial_get_messages(
     folder_id_ptr: *const c_char,
     limit: u32,
     offset: u32,
@@ -3313,8 +3476,12 @@ pub extern "C" fn celestial_get_messages(
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_get_messages".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_search_messages(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_search_messages(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -3415,8 +3582,15 @@ fn spawn_imap_message_op(
     });
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_mark_read(message_id_ptr: *const c_char, is_read: i32) -> *mut c_char {
+pub unsafe extern "C" fn celestial_mark_read(
+    message_id_ptr: *const c_char,
+    is_read: i32,
+) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -3444,8 +3618,12 @@ pub extern "C" fn celestial_mark_read(message_id_ptr: *const c_char, is_read: i3
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_mark_read".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_set_starred(
+pub unsafe extern "C" fn celestial_set_starred(
     message_id_ptr: *const c_char,
     is_starred: i32,
 ) -> *mut c_char {
@@ -3476,8 +3654,12 @@ pub extern "C" fn celestial_set_starred(
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_set_starred".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_set_important(
+pub unsafe extern "C" fn celestial_set_important(
     message_id_ptr: *const c_char,
     is_important: i32,
 ) -> *mut c_char {
@@ -3496,8 +3678,12 @@ pub extern "C" fn celestial_set_important(
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_set_important".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_move_message(
+pub unsafe extern "C" fn celestial_move_message(
     message_id_ptr: *const c_char,
     target_folder_ptr: *const c_char,
 ) -> *mut c_char {
@@ -3533,8 +3719,12 @@ pub extern "C" fn celestial_move_message(
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_move_message".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_delete_message(message_id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_delete_message(message_id_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -3587,8 +3777,12 @@ struct UpdateAccountPayload {
     oauth2: Option<Option<OAuth2Config>>,
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_update_account(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_update_account(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -3650,8 +3844,12 @@ pub extern "C" fn celestial_update_account(payload_ptr: *const c_char) -> *mut c
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_update_account".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_update_account_v2(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_update_account_v2(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -3697,8 +3895,12 @@ struct SaveTagPayload {
     color: String,
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_save_tag(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_save_tag(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -3729,8 +3931,12 @@ pub extern "C" fn celestial_save_tag(payload_ptr: *const c_char) -> *mut c_char 
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_save_tag".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_toggle_message_tag(
+pub unsafe extern "C" fn celestial_toggle_message_tag(
     msg_id_ptr: *const c_char,
     tag_id_ptr: *const c_char,
 ) -> *mut c_char {
@@ -3771,8 +3977,12 @@ pub extern "C" fn celestial_get_settings() -> *mut c_char {
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_get_settings".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_set_setting(
+pub unsafe extern "C" fn celestial_set_setting(
     key_ptr: *const c_char,
     val_ptr: *const c_char,
 ) -> *mut c_char {
@@ -3793,8 +4003,12 @@ pub extern "C" fn celestial_set_setting(
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_set_setting".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_set_oauth_client_secret(
+pub unsafe extern "C" fn celestial_set_oauth_client_secret(
     key_ptr: *const c_char,
     secret_ptr: *const c_char,
 ) -> *mut c_char {
@@ -3818,8 +4032,12 @@ pub extern "C" fn celestial_set_oauth_client_secret(
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_get_oauth_client_secret(key_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_get_oauth_client_secret(key_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let key = unsafe { parse_c_str(key_ptr) };
         if !key.starts_with("oauth_client_secret.") {
@@ -3869,8 +4087,12 @@ struct SaveTaskPayload {
     created_at: Option<i64>,
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_save_task(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_save_task(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -3909,8 +4131,12 @@ pub extern "C" fn celestial_save_task(payload_ptr: *const c_char) -> *mut c_char
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_save_task".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_delete_task(id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_delete_task(id_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -3946,8 +4172,12 @@ pub extern "C" fn celestial_get_contacts() -> *mut c_char {
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_get_contacts".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_save_contact(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_save_contact(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -3969,8 +4199,12 @@ pub extern "C" fn celestial_save_contact(payload_ptr: *const c_char) -> *mut c_c
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_save_contact".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_delete_contact(id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_delete_contact(id_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -4015,8 +4249,12 @@ struct SaveCalendarPayload {
     is_visible: bool,
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_save_calendar(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_save_calendar(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -4045,8 +4283,12 @@ pub extern "C" fn celestial_save_calendar(payload_ptr: *const c_char) -> *mut c_
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_save_calendar".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_delete_calendar(id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_delete_calendar(id_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -4093,8 +4335,12 @@ struct SaveEventPayload {
     reminders: Option<String>,
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_save_event(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_save_event(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -4143,8 +4389,12 @@ struct TestSavedAccountPayload {
     smtp_ssl: Option<bool>,
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_test_saved_account(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_test_saved_account(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -4265,8 +4515,14 @@ pub extern "C" fn celestial_test_saved_account(payload_ptr: *const c_char) -> *m
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_test_saved_account".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_test_saved_account_detailed(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_test_saved_account_detailed(
+    payload_ptr: *const c_char,
+) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -4371,8 +4627,12 @@ pub extern "C" fn celestial_test_saved_account_detailed(payload_ptr: *const c_ch
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_recover_cst_store(path_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_recover_cst_store(path_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -4456,8 +4716,14 @@ fn default_true_flag() -> bool {
     true
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_migrate_storage_layout(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_migrate_storage_layout(
+    payload_ptr: *const c_char,
+) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -4481,8 +4747,12 @@ pub extern "C" fn celestial_migrate_storage_layout(payload_ptr: *const c_char) -
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_get_sync_performance_config(
+pub unsafe extern "C" fn celestial_get_sync_performance_config(
     account_id_ptr: *const c_char,
 ) -> *mut c_char {
     std::panic::catch_unwind(|| {
@@ -4527,8 +4797,14 @@ struct SetSyncPerfPayload {
     config: Option<crate::synchronization::performance::SyncPerformanceConfig>,
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_set_sync_performance_config(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_set_sync_performance_config(
+    payload_ptr: *const c_char,
+) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -4604,8 +4880,12 @@ pub extern "C" fn celestial_get_cleanup_policy() -> *mut c_char {
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_get_cleanup_policy".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_set_cleanup_policy(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_set_cleanup_policy(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -4624,8 +4904,14 @@ pub extern "C" fn celestial_set_cleanup_policy(payload_ptr: *const c_char) -> *m
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_set_cleanup_policy".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_preview_cleanup_policy(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_preview_cleanup_policy(
+    payload_ptr: *const c_char,
+) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -4650,8 +4936,12 @@ pub extern "C" fn celestial_preview_cleanup_policy(payload_ptr: *const c_char) -
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_run_cleanup_policy(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_run_cleanup_policy(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -4681,8 +4971,12 @@ pub extern "C" fn celestial_run_cleanup_policy(payload_ptr: *const c_char) -> *m
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_delete_event(id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_delete_event(id_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -4698,8 +4992,14 @@ pub extern "C" fn celestial_delete_event(id_ptr: *const c_char) -> *mut c_char {
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_delete_event".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_fetch_message_body(message_id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_fetch_message_body(
+    message_id_ptr: *const c_char,
+) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -4752,8 +5052,12 @@ pub extern "C" fn celestial_poll_idle_updates() -> *mut c_char {
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_poll_idle_updates".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_import_folder(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_import_folder(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -4772,8 +5076,14 @@ pub extern "C" fn celestial_import_folder(payload_ptr: *const c_char) -> *mut c_
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_import_folder".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_import_messages_batch(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_import_messages_batch(
+    payload_ptr: *const c_char,
+) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -4794,8 +5104,14 @@ pub extern "C" fn celestial_import_messages_batch(payload_ptr: *const c_char) ->
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_import_contacts_batch(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_import_contacts_batch(
+    payload_ptr: *const c_char,
+) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -4819,8 +5135,12 @@ pub extern "C" fn celestial_import_contacts_batch(payload_ptr: *const c_char) ->
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_get_account_token(account_id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_get_account_token(account_id_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -4852,8 +5172,12 @@ pub extern "C" fn celestial_get_account_token(account_id_ptr: *const c_char) -> 
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_get_account_token".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_create_folder(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_create_folder(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -4891,8 +5215,12 @@ pub extern "C" fn celestial_create_folder(payload_ptr: *const c_char) -> *mut c_
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_create_folder".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_rename_folder(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_rename_folder(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -4916,8 +5244,12 @@ pub extern "C" fn celestial_rename_folder(payload_ptr: *const c_char) -> *mut c_
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_rename_folder".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_delete_folder(folder_id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_delete_folder(folder_id_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -4932,8 +5264,12 @@ pub extern "C" fn celestial_delete_folder(folder_id_ptr: *const c_char) -> *mut 
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_delete_folder".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_move_folder(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_move_folder(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -4961,8 +5297,12 @@ pub extern "C" fn celestial_move_folder(payload_ptr: *const c_char) -> *mut c_ch
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_move_folder".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_set_folder_favorite(
+pub unsafe extern "C" fn celestial_set_folder_favorite(
     folder_id_ptr: *const c_char,
     is_favorite: i32,
 ) -> *mut c_char {
@@ -4982,8 +5322,12 @@ pub extern "C" fn celestial_set_folder_favorite(
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_copy_message(
+pub unsafe extern "C" fn celestial_copy_message(
     message_id_ptr: *const c_char,
     target_folder_id_ptr: *const c_char,
 ) -> *mut c_char {
@@ -5002,8 +5346,12 @@ pub extern "C" fn celestial_copy_message(
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_copy_message".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_move_messages_batch(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_move_messages_batch(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5032,8 +5380,12 @@ pub extern "C" fn celestial_move_messages_batch(payload_ptr: *const c_char) -> *
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_copy_messages_batch(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_copy_messages_batch(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5077,8 +5429,12 @@ pub extern "C" fn celestial_get_rules() -> *mut c_char {
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_get_rules".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_save_rule(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_save_rule(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5100,8 +5456,12 @@ pub extern "C" fn celestial_save_rule(payload_ptr: *const c_char) -> *mut c_char
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_save_rule".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_delete_rule(rule_id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_delete_rule(rule_id_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5116,8 +5476,12 @@ pub extern "C" fn celestial_delete_rule(rule_id_ptr: *const c_char) -> *mut c_ch
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_delete_rule".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_reorder_rules(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_reorder_rules(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5136,8 +5500,12 @@ pub extern "C" fn celestial_reorder_rules(payload_ptr: *const c_char) -> *mut c_
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_reorder_rules".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_apply_rules(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_apply_rules(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5179,8 +5547,12 @@ pub extern "C" fn celestial_apply_rules(payload_ptr: *const c_char) -> *mut c_ch
 // .cst Storage, Security, Categories/Pin/Snooze, Search, Rules Debug & Workflows
 // =============================================================================
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_export_cst_store(destination_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_export_cst_store(destination_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5210,8 +5582,12 @@ pub extern "C" fn celestial_export_cst_store(destination_ptr: *const c_char) -> 
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_export_cst_store".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_validate_cst_store(path_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_validate_cst_store(path_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let raw = unsafe { parse_c_str(path_ptr) };
         let master_key = match crate::storage::cst_format::get_or_create_cst_master_key() {
@@ -5226,8 +5602,12 @@ pub extern "C" fn celestial_validate_cst_store(path_ptr: *const c_char) -> *mut 
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_validate_cst_store".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_restore_cst_store(path_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_restore_cst_store(path_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5250,8 +5630,12 @@ pub extern "C" fn celestial_restore_cst_store(path_ptr: *const c_char) -> *mut c
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_restore_cst_store".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_migrate_to_cst(destination_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_migrate_to_cst(destination_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5297,8 +5681,12 @@ pub extern "C" fn celestial_get_storage_info() -> *mut c_char {
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_get_storage_info".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_create_cst_store(path_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_create_cst_store(path_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5348,8 +5736,12 @@ pub extern "C" fn celestial_create_cst_store(path_ptr: *const c_char) -> *mut c_
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_create_cst_store".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_open_cst_store(path_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_open_cst_store(path_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5393,8 +5785,12 @@ pub extern "C" fn celestial_open_cst_store(path_ptr: *const c_char) -> *mut c_ch
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_open_cst_store".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_backup_cst_store(destination_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_backup_cst_store(destination_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5441,8 +5837,14 @@ pub extern "C" fn celestial_backup_cst_store(destination_ptr: *const c_char) -> 
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_backup_cst_store".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_read_cst_attachment(attachment_id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_read_cst_attachment(
+    attachment_id_ptr: *const c_char,
+) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5501,8 +5903,12 @@ pub extern "C" fn celestial_cleanup_orphaned_files() -> *mut c_char {
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_set_pinned(
+pub unsafe extern "C" fn celestial_set_pinned(
     message_id_ptr: *const c_char,
     is_pinned: i32,
 ) -> *mut c_char {
@@ -5520,8 +5926,12 @@ pub extern "C" fn celestial_set_pinned(
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_set_pinned".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_set_snoozed(
+pub unsafe extern "C" fn celestial_set_snoozed(
     message_id_ptr: *const c_char,
     snoozed_until_ms: i64,
 ) -> *mut c_char {
@@ -5544,8 +5954,12 @@ pub extern "C" fn celestial_set_snoozed(
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_set_snoozed".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_set_category(
+pub unsafe extern "C" fn celestial_set_category(
     message_id_ptr: *const c_char,
     category_ptr: *const c_char,
 ) -> *mut c_char {
@@ -5564,8 +5978,14 @@ pub extern "C" fn celestial_set_category(
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_set_category".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_analyze_message_security(message_id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_analyze_message_security(
+    message_id_ptr: *const c_char,
+) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5599,8 +6019,14 @@ pub extern "C" fn celestial_analyze_message_security(message_id_ptr: *const c_ch
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_get_message_headers(message_id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_get_message_headers(
+    message_id_ptr: *const c_char,
+) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5648,8 +6074,14 @@ pub extern "C" fn celestial_get_encryption_status() -> *mut c_char {
         })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_get_account_identities(account_id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_get_account_identities(
+    account_id_ptr: *const c_char,
+) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5666,8 +6098,14 @@ pub extern "C" fn celestial_get_account_identities(account_id_ptr: *const c_char
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_save_account_identity(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_save_account_identity(
+    payload_ptr: *const c_char,
+) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5694,8 +6132,12 @@ pub extern "C" fn celestial_save_account_identity(payload_ptr: *const c_char) ->
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_delete_account_identity(id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_delete_account_identity(id_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5727,8 +6169,12 @@ pub extern "C" fn celestial_get_saved_searches() -> *mut c_char {
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_get_saved_searches".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_save_saved_search(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_save_saved_search(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5755,8 +6201,12 @@ pub extern "C" fn celestial_save_saved_search(payload_ptr: *const c_char) -> *mu
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_save_saved_search".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_delete_saved_search(id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_delete_saved_search(id_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5807,8 +6257,12 @@ pub extern "C" fn celestial_rebuild_search_index() -> *mut c_char {
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_test_rule_preview(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_test_rule_preview(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5880,8 +6334,12 @@ pub extern "C" fn celestial_export_rules() -> *mut c_char {
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_export_rules".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_import_rules(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_import_rules(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5932,8 +6390,12 @@ pub extern "C" fn celestial_get_workflow_templates() -> *mut c_char {
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_save_workflow(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_save_workflow(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5955,8 +6417,12 @@ pub extern "C" fn celestial_save_workflow(payload_ptr: *const c_char) -> *mut c_
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_save_workflow".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_delete_workflow(id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_delete_workflow(id_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -5971,8 +6437,12 @@ pub extern "C" fn celestial_delete_workflow(id_ptr: *const c_char) -> *mut c_cha
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_delete_workflow".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_run_workflow(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_run_workflow(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -6026,8 +6496,14 @@ pub extern "C" fn celestial_get_workflow_executions(limit: u32) -> *mut c_char {
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_approve_workflow_execution(exec_id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_approve_workflow_execution(
+    exec_id_ptr: *const c_char,
+) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -6090,8 +6566,12 @@ pub extern "C" fn celestial_get_email_templates() -> *mut c_char {
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_save_email_template(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_save_email_template(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -6115,8 +6595,12 @@ pub extern "C" fn celestial_save_email_template(payload_ptr: *const c_char) -> *
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_delete_email_template(id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_delete_email_template(id_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -6150,8 +6634,12 @@ pub extern "C" fn celestial_get_email_signatures() -> *mut c_char {
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_save_email_signature(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_save_email_signature(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -6178,8 +6666,12 @@ pub extern "C" fn celestial_save_email_signature(payload_ptr: *const c_char) -> 
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_delete_email_signature(id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_delete_email_signature(id_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -6211,8 +6703,12 @@ pub extern "C" fn celestial_get_contact_groups() -> *mut c_char {
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_get_contact_groups".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_save_contact_group(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_save_contact_group(payload_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -6237,8 +6733,12 @@ pub extern "C" fn celestial_save_contact_group(payload_ptr: *const c_char) -> *m
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_save_contact_group".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_delete_contact_group(id_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_delete_contact_group(id_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
@@ -6315,8 +6815,12 @@ pub extern "C" fn celestial_extract_contacts_from_mail() -> *mut c_char {
     })
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_redact_diagnostic_text(text_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_redact_diagnostic_text(text_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let raw = unsafe { parse_c_str(text_ptr) };
         to_c_string(Ok(crate::security::redact_sensitive_text(&raw)))
@@ -6342,14 +6846,21 @@ pub extern "C" fn celestial_get_update_status() -> *mut c_char {
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_get_update_status".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_set_update_channel(channel_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_set_update_channel(channel_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
             Err(e) => return to_c_string::<()>(Err(e)),
         };
-        let raw = unsafe { parse_c_str(channel_ptr) };
+        let raw = match unsafe { parse_c_str_utf8_bounded(channel_ptr, 64) } {
+            Ok(s) => s,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
         let channel = match UpdateChannel::parse_strict(&raw) {
             Ok(ch) => ch,
             Err(e) => return to_c_string::<()>(Err(e)),
@@ -6359,22 +6870,26 @@ pub extern "C" fn celestial_set_update_channel(channel_ptr: *const c_char) -> *m
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_set_update_channel".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_set_update_auto_check(enabled_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_set_update_auto_check(
+    enabled_ptr: *const c_char,
+) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
             Err(e) => return to_c_string::<()>(Err(e)),
         };
-        let raw = unsafe { parse_c_str(enabled_ptr) };
-        let enabled = match raw.trim().to_ascii_lowercase().as_str() {
-            "true" | "1" | "yes" | "on" => true,
-            "false" | "0" | "no" | "off" => false,
-            other => {
-                return to_c_string::<()>(Err(format!(
-                    "Invalid boolean value '{other}' for auto_check"
-                )))
-            }
+        let raw = match unsafe { parse_c_str_utf8_bounded(enabled_ptr, 16) } {
+            Ok(s) => s,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let enabled = match parse_ffi_bool(&raw, "auto_check") {
+            Ok(b) => b,
+            Err(e) => return to_c_string::<()>(Err(e)),
         };
         to_c_string(ctx.update_manager.set_auto_check(enabled))
     })
@@ -6390,18 +6905,13 @@ pub extern "C" fn celestial_check_for_updates() -> *mut c_char {
             Ok(c) => c,
             Err(e) => return to_c_string::<()>(Err(e)),
         };
+        if let Err(err) = ctx
+            .update_manager
+            .check_operation_allowed("check for updates")
+        {
+            return to_c_string::<()>(Err(err));
+        }
         let current = ctx.update_manager.status();
-        if let Some(ref p_err) = current.persistence_error {
-            return to_c_string::<()>(Err(format!(
-                "Cannot check for updates: OTA persistence unavailable ({p_err})."
-            )));
-        }
-        if current.state_corrupted || current.recovery_required {
-            return to_c_string::<()>(Err(
-                "Cannot check for updates: OTA state is corrupted/untrusted and locked. Explicit recovery authorization is required."
-                    .to_string(),
-            ));
-        }
         if current.phase == "checking"
             || current.phase == "downloading"
             || current.phase == "verifying"
@@ -6428,18 +6938,13 @@ pub extern "C" fn celestial_download_update() -> *mut c_char {
             Ok(c) => c,
             Err(e) => return to_c_string::<()>(Err(e)),
         };
+        if let Err(err) = ctx
+            .update_manager
+            .check_operation_allowed("download update")
+        {
+            return to_c_string::<()>(Err(err));
+        }
         let current = ctx.update_manager.status();
-        if let Some(ref p_err) = current.persistence_error {
-            return to_c_string::<()>(Err(format!(
-                "Cannot download update: OTA persistence unavailable ({p_err})."
-            )));
-        }
-        if current.state_corrupted || current.recovery_required {
-            return to_c_string::<()>(Err(
-                "Cannot download update: OTA state is corrupted/untrusted and locked. Explicit recovery authorization is required."
-                    .to_string(),
-            ));
-        }
         if current.phase == "downloading" || current.phase == "verifying" {
             return to_c_string(Ok(current));
         }
@@ -6466,14 +6971,23 @@ pub extern "C" fn celestial_download_update() -> *mut c_char {
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_download_update".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_authorize_update_recovery(payload_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_authorize_update_recovery(
+    payload_ptr: *const c_char,
+) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
             Err(e) => return to_c_string::<()>(Err(e)),
         };
-        let raw = unsafe { parse_c_str(payload_ptr) };
+        let raw = match unsafe { parse_c_str_utf8_bounded(payload_ptr, 4 * 1024 * 1024) } {
+            Ok(s) => s,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
         let auth: crate::updates::RecoveryAuthorization = match serde_json::from_str(&raw) {
             Ok(a) => a,
             Err(e) => {
@@ -6518,18 +7032,25 @@ pub extern "C" fn celestial_defer_update() -> *mut c_char {
     .unwrap_or_else(|_| to_c_string::<()>(Err("Panic in celestial_defer_update".to_string())))
 }
 
+/// # Safety
+/// Caller must ensure every non-null raw pointer argument points to a valid,
+/// properly initialized, NUL-terminated C string (or buffer owned by this crate
+/// for `celestial_free_string`) for the duration of the call.
 #[no_mangle]
-pub extern "C" fn celestial_install_update(restart_after_ptr: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn celestial_install_update(restart_after_ptr: *const c_char) -> *mut c_char {
     std::panic::catch_unwind(|| {
         let ctx = match get_engine() {
             Ok(c) => c,
             Err(e) => return to_c_string::<()>(Err(e)),
         };
-        let raw = unsafe { parse_c_str(restart_after_ptr) };
-        let restart_after = !matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "false" | "0" | "no" | "off"
-        );
+        let raw = match unsafe { parse_c_str_utf8_bounded(restart_after_ptr, 16) } {
+            Ok(s) => s,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
+        let restart_after = match parse_ffi_bool(&raw, "restart_after") {
+            Ok(b) => b,
+            Err(e) => return to_c_string::<()>(Err(e)),
+        };
         let msg = match ctx.update_manager.install_staged_update(restart_after) {
             Ok(m) => m,
             Err(e) => return to_c_string::<()>(Err(e)),
@@ -6796,5 +7317,56 @@ mod storage_migration_tests {
 
         std::fs::remove_dir_all(source_root).unwrap();
         std::fs::remove_dir_all(destination_root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod ota_ffi_validation_tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn parse_ffi_bool_accepts_only_explicit_booleans() {
+        for truthy in ["true", "TRUE", " True ", "1", "yes", "on"] {
+            assert!(parse_ffi_bool(truthy, "restart_after").unwrap());
+        }
+        for falsy in ["false", "FALSE", " false ", "0", "no", "off"] {
+            assert!(!parse_ffi_bool(falsy, "restart_after").unwrap());
+        }
+        for invalid in ["", "   ", "maybe", "2", "true\n", "true\x00", "yep", "nope"] {
+            assert!(
+                parse_ffi_bool(invalid, "restart_after").is_err(),
+                "Expected invalid boolean '{invalid:?}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_c_str_utf8_bounded_rejects_null_oversized_and_invalid_utf8() {
+        assert!(unsafe { parse_c_str_utf8_bounded(std::ptr::null(), 16) }.is_err());
+
+        let valid = CString::new("stable").unwrap();
+        assert_eq!(
+            unsafe { parse_c_str_utf8_bounded(valid.as_ptr(), 16) }.unwrap(),
+            "stable"
+        );
+        assert!(unsafe { parse_c_str_utf8_bounded(valid.as_ptr(), 4) }.is_err());
+
+        let bad_utf8: [u8; 3] = [0xFF, 0xFE, 0x00];
+        assert!(
+            unsafe { parse_c_str_utf8_bounded(bad_utf8.as_ptr() as *const c_char, 16) }.is_err()
+        );
+    }
+
+    #[test]
+    fn ffi_ota_entry_points_reject_null_and_invalid_inputs_safely() {
+        let null_ch = unsafe { celestial_set_update_channel(std::ptr::null()) };
+        assert!(!null_ch.is_null());
+        unsafe { celestial_free_string(null_ch) };
+
+        let bad_init = unsafe { celestial_init(std::ptr::null()) };
+        let body = unsafe { CStr::from_ptr(bad_init).to_string_lossy().into_owned() };
+        unsafe { celestial_free_string(bad_init) };
+        assert!(body.contains("\"success\":false") || body.contains("error"));
     }
 }

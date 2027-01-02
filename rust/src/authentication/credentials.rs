@@ -1,7 +1,8 @@
 use keyring::{Entry, Error as KeyringError};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::MutexGuard;
 
 const SERVICE_NAME: &str = "CelestialMail";
+const RESERVED_OTA_PREFIX: &str = "ota_anchor_";
 const MANIFEST_PREFIX: &str = "CELESTIAL_MAIL_CREDENTIAL_CHUNKS_V1:";
 
 // Leave margin below Windows Credential Manager's 2560-byte (1280 UTF-16 code unit) blob limit.
@@ -9,8 +10,6 @@ const INLINE_SECRET_UTF16_LIMIT: usize = 1200;
 const CHUNK_UTF16_LIMIT: usize = 900;
 const MAX_CHUNK_COUNT: usize = 8192;
 const MAX_SECRET_BYTES: usize = 64 * 1024 * 1024;
-
-static VAULT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ChunkManifest {
@@ -65,10 +64,22 @@ impl CredentialStore for WindowsCredentialStore {
 }
 
 fn vault_lock() -> Result<MutexGuard<'static, ()>, String> {
-    VAULT_LOCK
-        .get_or_init(|| Mutex::new(()))
+    crate::updates::cross_process_lock::global_keyring_mutex()
         .lock()
         .map_err(|_| "Credential vault lock is poisoned".to_string())
+}
+
+fn reject_reserved_ota_key(account_id: &str) -> Result<(), String> {
+    if account_id
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with(RESERVED_OTA_PREFIX)
+    {
+        return Err(
+            "Refusing access to reserved OTA trust-store credential namespace.".to_string(),
+        );
+    }
+    Ok(())
 }
 
 fn utf16_len(value: &str) -> usize {
@@ -331,6 +342,7 @@ impl CredentialVault {
     /// Small secrets retain the existing single-entry format. Large secrets are split into
     /// independently DPAPI-protected entries, with the primary entry switched last.
     pub fn store_secret(account_id: &str, secret: &str) -> Result<(), String> {
+        reject_reserved_ota_key(account_id)?;
         let _guard = vault_lock()?;
         store_secret_with_store(&WindowsCredentialStore, account_id, secret)
     }
@@ -338,18 +350,21 @@ impl CredentialVault {
     /// Retrieves a stored password or reconstructs a chunked OAuth token bundle.
     /// Existing single-entry credentials are returned unchanged for compatibility.
     pub fn get_secret(account_id: &str) -> Result<String, String> {
+        reject_reserved_ota_key(account_id)?;
         let _guard = vault_lock()?;
         get_secret_with_store(&WindowsCredentialStore, account_id)
     }
 
     /// Distinguishes an absent credential (`Ok(None)`) from a real platform error (`Err`).
     pub fn get_secret_opt(account_id: &str) -> Result<Option<String>, String> {
+        reject_reserved_ota_key(account_id)?;
         let _guard = vault_lock()?;
         get_secret_opt_with_store(&WindowsCredentialStore, account_id)
     }
 
     /// Removes a stored secret and its active encrypted fragments when an account is deleted.
     pub fn delete_secret(account_id: &str) -> Result<(), String> {
+        reject_reserved_ota_key(account_id)?;
         let _guard = vault_lock()?;
         delete_secret_with_store(&WindowsCredentialStore, account_id)
     }
@@ -359,6 +374,7 @@ impl CredentialVault {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::sync::Mutex;
 
     #[derive(Default)]
     struct MemoryCredentialStore(Mutex<HashMap<String, String>>);

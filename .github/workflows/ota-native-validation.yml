@@ -8,10 +8,19 @@ on:
       - "rust/Cargo.lock"
       - "rust/src/updates/**"
       - "rust/tests/ota_update_test.rs"
+      - "rust/tests/ota_concurrency_test.rs"
       - "scripts/ota/**"
+      - "celestial_mail/pubspec.yaml"
       - "celestial_mail/lib/core/updates/**"
       - "celestial_mail/test/ota_update_test.dart"
+      - "celestial_mail/windows/CMakeLists.txt"
+      - "celestial_mail/windows/runner/CMakeLists.txt"
+      - "packaging/windows/CelestialMail.iss"
       - ".github/workflows/ota-native-validation.yml"
+      - ".github/workflows/ota-key-validation.yml"
+      - ".github/workflows/ota-release.yml"
+      - ".github/workflows/static.yml"
+      - ".github/workflows/jekyll-gh-pages.yml"
 
 permissions:
   contents: read
@@ -20,6 +29,7 @@ jobs:
   windows-native-ota:
     name: Windows x64 (Credential Manager / DPAPI)
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -30,11 +40,24 @@ jobs:
         with:
           channel: stable
 
-      - name: Rust formatting and OTA unit/integration tests
+      - name: Version sync, workflow/OTA regression tests, and optional Windows Authenticode script checks
+        shell: pwsh
+        run: |
+          node scripts/ota/check_version_sync.mjs --repo-root .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/ota/test_release_infra.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File scripts/ota/test_sign_windows.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Rust formatting, clippy, and OTA unit/integration/concurrency tests
         run: |
           cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+          cargo check --manifest-path rust/Cargo.toml --all-targets
+          cargo clippy --manifest-path rust/Cargo.toml --all-targets
           cargo test --manifest-path rust/Cargo.toml --lib updates::
           cargo test --manifest-path rust/Cargo.toml --test ota_update_test
+          cargo test --manifest-path rust/Cargo.toml --test ota_concurrency_test
 
       - name: Live Windows Credential Manager round-trip
         run: cargo test --manifest-path rust/Cargo.toml --test ota_update_test live_os_keyring_anchor_trust_store_roundtrip -- --ignored --nocapture
@@ -49,6 +72,7 @@ jobs:
   linux-native-ota:
     name: Linux x64 (Secret Service / D-Bus)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -61,11 +85,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config libsqlite3-dev dbus-x11 gnome-keyring
 
-      - name: Compile and run OTA tests (no D-Bus -> unauthenticated_local degradation)
+      - name: Version sync, workflow/signing regression tests, formatting, clippy, and OTA tests (no D-Bus -> unauthenticated_local degradation)
         run: |
-          cargo build --manifest-path rust/Cargo.toml --lib
+          node scripts/ota/check_version_sync.mjs --repo-root .
+          node scripts/ota/test_release_infra.mjs
+          cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+          cargo check --manifest-path rust/Cargo.toml --all-targets
+          cargo clippy --manifest-path rust/Cargo.toml --all-targets
           cargo test --manifest-path rust/Cargo.toml --lib updates::
           cargo test --manifest-path rust/Cargo.toml --test ota_update_test
+          cargo test --manifest-path rust/Cargo.toml --test ota_concurrency_test
 
       - name: Live Linux Secret Service round-trip (unlocked gnome-keyring-daemon)
         run: |
@@ -73,3 +102,30 @@ jobs:
             printf "ci-test-pass\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
             cargo test --manifest-path rust/Cargo.toml --test ota_update_test live_os_keyring_anchor_trust_store_roundtrip -- --ignored --nocapture
           '
+
+  macos-lock-validation:
+    name: macOS (Cross-process flock, unsupported OTA & uncompiled Keychain backend checks)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Version sync, workflow/signing regression tests, formatting, clippy, and macOS OTA/lock checks
+        run: |
+          node scripts/ota/check_version_sync.mjs --repo-root .
+          node scripts/ota/test_release_infra.mjs
+          cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+          cargo check --manifest-path rust/Cargo.toml --all-targets
+          cargo clippy --manifest-path rust/Cargo.toml --all-targets
+          cargo test --manifest-path rust/Cargo.toml --lib updates::
+          cargo test --manifest-path rust/Cargo.toml --test ota_update_test unsupported_macos_ota_targets_are_rejected_everywhere
+          cargo test --manifest-path rust/Cargo.toml --test ota_update_test release_key_rotation_revocation_verify_manifest_and_version_sync_suite
+          cargo test --manifest-path rust/Cargo.toml --test ota_concurrency_test
+
+      - name: Report macOS Keychain OTA limitation
+        run: |
+          echo "::notice::macOS Keychain integration testing for KeyringAnchorTrustStore is not supported because KeyringAnchorTrustStore is intentionally compiled only for Windows (Credential Manager) and Linux (Secret Service); OTA distribution targets Windows and Linux only. Windows and Linux keyring tests do not validate macOS Keychain."

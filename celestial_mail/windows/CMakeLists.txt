@@ -98,12 +98,16 @@ set(RUST_ENGINE_RELEASE_DLL "${CMAKE_CURRENT_SOURCE_DIR}/../../rust/target/relea
 set(RUST_ENGINE_DEBUG_DLL "${CMAKE_CURRENT_SOURCE_DIR}/../../rust/target/debug/celestial_mail_engine.dll")
 if(EXISTS "${RUST_ENGINE_RELEASE_DLL}")
   install(FILES "${RUST_ENGINE_RELEASE_DLL}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" CONFIGURATIONS Release;Profile COMPONENT Runtime)
+else()
+  install(CODE "
+    string(TOLOWER \"\${CMAKE_INSTALL_CONFIG_NAME}\" _celestial_dll_cfg)
+    if(_celestial_dll_cfg STREQUAL \"release\" OR _celestial_dll_cfg STREQUAL \"profile\")
+      message(FATAL_ERROR \"Missing release Rust engine DLL: ${RUST_ENGINE_RELEASE_DLL}\")
+    endif()
+  " COMPONENT Runtime)
 endif()
 if(EXISTS "${RUST_ENGINE_DEBUG_DLL}")
   install(FILES "${RUST_ENGINE_DEBUG_DLL}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" CONFIGURATIONS Debug COMPONENT Runtime)
-  if(NOT EXISTS "${RUST_ENGINE_RELEASE_DLL}")
-    install(FILES "${RUST_ENGINE_DEBUG_DLL}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" CONFIGURATIONS Release;Profile COMPONENT Runtime)
-  endif()
 endif()
 
 # Fully re-copy the assets directory on each build to avoid having stale files

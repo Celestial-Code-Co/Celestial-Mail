@@ -10,8 +10,6 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 # Note: GitHub Actions concurrency allows 1 running + 1 pending run per group.
 # Durable GitHub Releases remain authoritative; stage_pages_site.mjs reconciles all channels
@@ -22,6 +20,10 @@ concurrency:
 
 jobs:
   deploy:
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

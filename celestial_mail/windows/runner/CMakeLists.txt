@@ -65,7 +65,7 @@ set(_RUST_RELEASE_DLL "${_RUST_TARGET_DIR}/release/celestial_mail_engine.dll")
 add_custom_command(
   TARGET ${BINARY_NAME} POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
-    "$<IF:$<CONFIG:Release>,${_RUST_RELEASE_DLL},${_RUST_DEBUG_DLL}>"
+    "$<IF:$<OR:$<CONFIG:Release>,$<CONFIG:Profile>>,${_RUST_RELEASE_DLL},${_RUST_DEBUG_DLL}>"
     "$<TARGET_FILE_DIR:${BINARY_NAME}>"
   COMMENT "Copying configuration-matched native Rust mail engine DLL to runner directory"
 )

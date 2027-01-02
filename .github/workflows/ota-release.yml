@@ -28,6 +28,11 @@ on:
         required: false
         type: boolean
         default: false
+      publish_release:
+        description: "Explicitly authorize creating a GitHub Release, uploading public assets, and deploying GitHub Pages (default: false = validation-only)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -36,6 +41,7 @@ jobs:
   meta:
     name: Resolve Release Metadata
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       tag: ${{ steps.info.outputs.tag }}
       version: ${{ steps.info.outputs.version }}
@@ -45,8 +51,12 @@ jobs:
       engine_version: ${{ steps.info.outputs.engine_version }}
       is_prerelease: ${{ steps.info.outputs.is_prerelease }}
       critical: ${{ steps.info.outputs.critical }}
+      publish_release: ${{ steps.info.outputs.publish_release }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
       - id: info
         shell: bash
         env:
@@ -55,39 +65,69 @@ jobs:
           INPUT_CHANNEL: ${{ inputs.channel }}
           INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
           INPUT_CRITICAL: ${{ inputs.critical }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
           REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
           RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
-          SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(\+([0-9a-zA-Z-]+(\.[0-9a-zA-Z-]+)*))?$'
+
+          # Default fail-safe: publication is disabled unless explicitly authorized.
+          PUBLISH_RELEASE="false"
 
           if ! [[ "$RUN_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "publish_release=false" >> "$GITHUB_OUTPUT"
             echo "::error::Invalid GITHUB_RUN_NUMBER '${RUN_NUMBER}'; expected a positive integer."
             exit 1
           fi
 
+          SYNC_ARGS=(scripts/ota/check_version_sync.mjs --repo-root . --github-output "$GITHUB_OUTPUT")
+
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            RAW_VER="$INPUT_VERSION"
-            if [[ -z "$RAW_VER" ]]; then
-              RAW_VER="$(grep '^version:' celestial_mail/pubspec.yaml | sed -E 's/version:[[:space:]]*([^+]+).*/\1/' | tr -d '[:space:]')"
-            fi
             CHANNEL="$INPUT_CHANNEL"
             if ! [[ "$CHANNEL" =~ ^(stable|beta|dev)$ ]]; then
+              echo "publish_release=false" >> "$GITHUB_OUTPUT"
               echo "::error::Invalid channel '${CHANNEL}'; expected stable, beta, or dev."
               exit 1
             fi
-            TAG="v${RAW_VER}"
-            BUILD="${INPUT_BUILD_NUMBER:-$RUN_NUMBER}"
+            if [[ -n "${INPUT_VERSION:-}" ]]; then
+              SYNC_ARGS+=(--version "$INPUT_VERSION")
+            fi
+            if [[ -n "${INPUT_BUILD_NUMBER:-}" ]]; then
+              SYNC_ARGS+=(--build "$INPUT_BUILD_NUMBER")
+            fi
             case "${INPUT_CRITICAL:-false}" in
               true|false) CRITICAL="${INPUT_CRITICAL:-false}" ;;
               *)
+                echo "publish_release=false" >> "$GITHUB_OUTPUT"
                 echo "::error::Invalid critical boolean '${INPUT_CRITICAL}'; expected true or false."
                 exit 1
                 ;;
             esac
-          else
+            # Missing publish_release input defaults safely to false (validation-only).
+            # Any non-boolean value fails closed immediately.
+            case "${INPUT_PUBLISH_RELEASE:-false}" in
+              true)
+                PUBLISH_RELEASE="true"
+                ;;
+              false)
+                PUBLISH_RELEASE="false"
+                ;;
+              *)
+                echo "publish_release=false" >> "$GITHUB_OUTPUT"
+                echo "::error::Invalid publish_release input '${INPUT_PUBLISH_RELEASE}'; expected exact boolean true or false."
+                exit 1
+                ;;
+            esac
+          elif [[ "$EVENT_NAME" == "push" ]]; then
+            if [[ "${REF_TYPE:-}" != "tag" ]]; then
+              echo "publish_release=false" >> "$GITHUB_OUTPUT"
+              echo "::error::Push release trigger requires a tag ref (got ref_type='${REF_TYPE:-}')."
+              exit 1
+            fi
             TAG="$REF_NAME"
             if [[ "$TAG" != v* ]]; then
+              echo "publish_release=false" >> "$GITHUB_OUTPUT"
               echo "::error::Release tag '${TAG}' must start with 'v'."
               exit 1
             fi
@@ -99,32 +139,16 @@ jobs:
             else
               CHANNEL="stable"
             fi
-            BUILD="$RUN_NUMBER"
+            SYNC_ARGS+=(--tag "$TAG")
             CRITICAL="false"
-          fi
-
-          if (( ${#RAW_VER} > 120 )) || ! [[ "$RAW_VER" =~ $SEMVER_RE ]]; then
-            echo "::error::Invalid SemVer version '${RAW_VER}'."
-            exit 1
-          fi
-          if [[ "$TAG" != "v${RAW_VER}" ]] || (( ${#TAG} > 128 )) || ! [[ "$TAG" =~ ^v[0-9A-Za-z.+-]+$ ]]; then
-            echo "::error::Invalid derived release tag '${TAG}'."
-            exit 1
-          fi
-          if ! [[ "$CHANNEL" =~ ^(stable|beta|dev)$ ]]; then
-            echo "::error::Invalid derived channel '${CHANNEL}'; expected stable, beta, or dev."
-            exit 1
-          fi
-          if ! [[ "$BUILD" =~ ^[0-9]+$ ]]; then
-            echo "::error::build_number must be a non-negative integer (got '${BUILD}')."
+            PUBLISH_RELEASE="true"
+          else
+            echo "publish_release=false" >> "$GITHUB_OUTPUT"
+            echo "::error::Unsupported workflow event '${EVENT_NAME}'."
             exit 1
           fi
 
-          ENGINE_VER="$(grep -m1 '^version' rust/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/' | tr -d '[:space:]')"
-          if ! [[ "$ENGINE_VER" =~ $SEMVER_RE ]]; then
-            echo "::error::Invalid Rust engine SemVer version '${ENGINE_VER}' in rust/Cargo.toml."
-            exit 1
-          fi
+          node "${SYNC_ARGS[@]}"
 
           IS_PRE="false"
           if [[ "$CHANNEL" != "stable" ]]; then
@@ -132,40 +156,135 @@ jobs:
           fi
 
           {
-            echo "tag=${TAG}"
-            echo "version=${RAW_VER}"
-            echo "build=${BUILD}"
             echo "channel=${CHANNEL}"
             echo "sequence=${RUN_NUMBER}"
-            echo "engine_version=${ENGINE_VER}"
             echo "is_prerelease=${IS_PRE}"
             echo "critical=${CRITICAL}"
+            echo "publish_release=${PUBLISH_RELEASE}"
           } >> "$GITHUB_OUTPUT"
 
-  validate-signing-config:
-    name: Validate Ed25519 Key Pair & Rotation Config
+          if [[ "$PUBLISH_RELEASE" != "true" ]]; then
+            echo "::notice::Validation-only mode (publish_release=false): artifacts will be built and verified, and no GitHub Release, public release asset upload, or GitHub Pages deployment will run."
+          fi
+
+  validate-public-config:
+    name: Validate Public OTA Key Metadata
     needs: meta
+    if: ${{ !failure() && !cancelled() && needs.meta.result == 'success' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      # Single authoritative validated PUBLIC OTA metadata source (never secrets/private keys).
+      # Validated outside ota-production so validation-only runs never require private credentials.
+      public_key_hex: ${{ steps.validate_pub.outputs.public_key_hex }}
+      key_id: ${{ steps.validate_pub.outputs.key_id }}
+      rotation_public_key_hex: ${{ steps.validate_pub.outputs.rotation_public_key_hex }}
+      rotation_key_id: ${{ steps.validate_pub.outputs.rotation_key_id }}
+      revoked_key_ids: ${{ steps.validate_pub.outputs.revoked_key_ids }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
 
-      - name: Verify signing private PEM derives OTA_PUBLIC_KEY_HEX and key_id is not revoked
+      - name: Verify required public OTA metadata is present
+        shell: bash
         env:
-          OTA_ED25519_PRIVATE_KEY_PEM: ${{ secrets.OTA_ED25519_PRIVATE_KEY_PEM }}
           OTA_PUBLIC_KEY_HEX: ${{ vars.OTA_PUBLIC_KEY_HEX }}
-          OTA_KEY_ID: ${{ vars.OTA_KEY_ID || 'primary' }}
+          OTA_KEY_ID: ${{ vars.OTA_KEY_ID }}
           OTA_ROTATION_PUBLIC_KEY_HEX: ${{ vars.OTA_ROTATION_PUBLIC_KEY_HEX }}
-          OTA_ROTATION_KEY_ID: ${{ vars.OTA_ROTATION_KEY_ID || 'secondary' }}
-          OTA_REVOKED_KEY_IDS: ${{ vars.OTA_REVOKED_KEY_IDS }}
-        run: node scripts/ota/sign_manifest.mjs validate-keypair
+          OTA_ROTATION_KEY_ID: ${{ vars.OTA_ROTATION_KEY_ID }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${OTA_PUBLIC_KEY_HEX:-}" ]]; then
+            echo "::error::Repository variable OTA_PUBLIC_KEY_HEX is missing."
+            exit 1
+          fi
+          if [[ -z "${OTA_KEY_ID:-}" ]]; then
+            echo "::error::Repository variable OTA_KEY_ID is missing (must be explicitly configured)."
+            exit 1
+          fi
+          if [[ -n "${OTA_ROTATION_PUBLIC_KEY_HEX:-}" && -z "${OTA_ROTATION_KEY_ID:-}" ]]; then
+            echo "::error::Repository variable OTA_ROTATION_KEY_ID is required when OTA_ROTATION_PUBLIC_KEY_HEX is set."
+            exit 1
+          fi
 
-  test-and-build-windows:
-    name: Build & Test Windows x64 (Inno Setup)
-    needs: [meta, validate-signing-config]
+      - id: validate_pub
+        name: Validate public Ed25519 key metadata without private signing credentials
+        shell: bash
+        env:
+          OTA_PUBLIC_KEY_HEX: ${{ vars.OTA_PUBLIC_KEY_HEX }}
+          OTA_KEY_ID: ${{ vars.OTA_KEY_ID }}
+          OTA_ROTATION_PUBLIC_KEY_HEX: ${{ vars.OTA_ROTATION_PUBLIC_KEY_HEX }}
+          OTA_ROTATION_KEY_ID: ${{ vars.OTA_ROTATION_KEY_ID }}
+          OTA_REVOKED_KEY_IDS: ${{ vars.OTA_REVOKED_KEY_IDS }}
+        run: node scripts/ota/sign_manifest.mjs validate-keypair --public-only --github-output "$GITHUB_OUTPUT"
+
+  validate-signing-config:
+    name: Validate Ed25519 Private Key Correspondence
+    needs: [meta, validate-public-config]
+    if: ${{ !failure() && !cancelled() && needs.meta.result == 'success' && needs.meta.outputs.publish_release == 'true' && needs.validate-public-config.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: ota-production
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Verify private key is present and derives validated OTA_PUBLIC_KEY_HEX
+        shell: bash
+        env:
+          PUBLISH_RELEASE: ${{ needs.meta.outputs.publish_release }}
+          OTA_ED25519_PRIVATE_KEY_PEM: ${{ secrets.OTA_ED25519_PRIVATE_KEY_PEM }}
+          OTA_PUBLIC_KEY_HEX: ${{ needs.validate-public-config.outputs.public_key_hex }}
+          OTA_KEY_ID: ${{ needs.validate-public-config.outputs.key_id }}
+          OTA_ROTATION_PUBLIC_KEY_HEX: ${{ needs.validate-public-config.outputs.rotation_public_key_hex }}
+          OTA_ROTATION_KEY_ID: ${{ needs.validate-public-config.outputs.rotation_key_id }}
+          OTA_REVOKED_KEY_IDS: ${{ needs.validate-public-config.outputs.revoked_key_ids }}
+          ENV_PUB_HEX: ${{ vars.OTA_PUBLIC_KEY_HEX }}
+          ENV_KEY_ID: ${{ vars.OTA_KEY_ID }}
+          ENV_ROT_PUB_HEX: ${{ vars.OTA_ROTATION_PUBLIC_KEY_HEX }}
+          ENV_ROT_KEY_ID: ${{ vars.OTA_ROTATION_KEY_ID }}
+          ENV_REVOKED_IDS: ${{ vars.OTA_REVOKED_KEY_IDS }}
+        run: |
+          set -euo pipefail
+          if [[ "${PUBLISH_RELEASE:-false}" != "true" ]]; then
+            echo "::error::Private key validation must run only for publishing runs."
+            exit 1
+          fi
+          if [[ -z "${OTA_ED25519_PRIVATE_KEY_PEM:-}" ]]; then
+            echo "::error::Secret OTA_ED25519_PRIVATE_KEY_PEM is missing in the ota-production environment."
+            exit 1
+          fi
+          node -e '
+            const normHex = (s) => String(s || "").trim().toLowerCase();
+            const normId = (s) => String(s || "").trim();
+            const normCsv = (s) => [...new Set(String(s || "").split(",").map((x) => x.trim()).filter(Boolean))].join(",");
+            const checks = [
+              ["OTA_PUBLIC_KEY_HEX", normHex(process.env.OTA_PUBLIC_KEY_HEX), normHex(process.env.ENV_PUB_HEX)],
+              ["OTA_KEY_ID", normId(process.env.OTA_KEY_ID), normId(process.env.ENV_KEY_ID)],
+              ["OTA_ROTATION_PUBLIC_KEY_HEX", normHex(process.env.OTA_ROTATION_PUBLIC_KEY_HEX), normHex(process.env.ENV_ROT_PUB_HEX)],
+              ["OTA_REVOKED_KEY_IDS", normCsv(process.env.OTA_REVOKED_KEY_IDS), normCsv(process.env.ENV_REVOKED_IDS)],
+            ];
+            if (normHex(process.env.OTA_ROTATION_PUBLIC_KEY_HEX)) {
+              checks.push(["OTA_ROTATION_KEY_ID", normId(process.env.OTA_ROTATION_KEY_ID), normId(process.env.ENV_ROT_KEY_ID)]);
+            }
+            for (const [name, exp, cur] of checks) {
+              if (exp !== cur) {
+                throw new Error(`Configuration drift detected for ${name} between validate-public-config and ota-production.`);
+              }
+            }
+          '
+          node scripts/ota/sign_manifest.mjs validate-keypair
+
+  build-windows:
+    name: Build & Test Windows x64 (Unsigned)
+    needs: [meta, validate-public-config]
+    if: ${{ !failure() && !cancelled() && needs.meta.result == 'success' && needs.validate-public-config.result == 'success' }}
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -176,27 +295,38 @@ jobs:
         with:
           channel: stable
 
+      - name: Verify authoritative app version & build sync
+        run: node scripts/ota/check_version_sync.mjs --repo-root . --tag "${{ needs.meta.outputs.tag }}" --build "${{ needs.meta.outputs.build }}"
+
+      - name: Run workflow, OTA signing, and security regression tests
+        shell: pwsh
+        run: |
+          node scripts/ota/test_release_infra.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File scripts/ota/test_sign_windows.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Run Rust test suite
         run: |
           cargo test --manifest-path rust/Cargo.toml --lib
-          cargo test --manifest-path rust/Cargo.toml --test ota_update_test --test pop3_throughput_bench --test imap_checkpoint_test --test cst_storage_test
+          cargo test --manifest-path rust/Cargo.toml --test ota_update_test --test ota_concurrency_test --test pop3_throughput_bench --test imap_checkpoint_test --test cst_storage_test
 
       - name: Verify production OTA public key configuration
         env:
-          OTA_PUBLIC_KEY_HEX: ${{ vars.OTA_PUBLIC_KEY_HEX }}
-          OTA_KEY_ID: ${{ vars.OTA_KEY_ID || 'primary' }}
-          OTA_ROTATION_PUBLIC_KEY_HEX: ${{ vars.OTA_ROTATION_PUBLIC_KEY_HEX }}
-          OTA_ROTATION_KEY_ID: ${{ vars.OTA_ROTATION_KEY_ID || 'secondary' }}
-          OTA_REVOKED_KEY_IDS: ${{ vars.OTA_REVOKED_KEY_IDS }}
+          OTA_PUBLIC_KEY_HEX: ${{ needs.validate-public-config.outputs.public_key_hex }}
+          OTA_KEY_ID: ${{ needs.validate-public-config.outputs.key_id }}
+          OTA_ROTATION_PUBLIC_KEY_HEX: ${{ needs.validate-public-config.outputs.rotation_public_key_hex }}
+          OTA_ROTATION_KEY_ID: ${{ needs.validate-public-config.outputs.rotation_key_id }}
+          OTA_REVOKED_KEY_IDS: ${{ needs.validate-public-config.outputs.revoked_key_ids }}
         run: node scripts/ota/sign_manifest.mjs validate-keypair --public-only
 
       - name: Build Rust engine (with public OTA key only)
         env:
-          CELESTIAL_UPDATE_PUBKEY_HEX: ${{ vars.OTA_PUBLIC_KEY_HEX }}
-          CELESTIAL_UPDATE_KEY_ID: ${{ vars.OTA_KEY_ID || 'primary' }}
-          CELESTIAL_UPDATE_ROTATION_PUBKEY_HEX: ${{ vars.OTA_ROTATION_PUBLIC_KEY_HEX }}
-          CELESTIAL_UPDATE_ROTATION_KEY_ID: ${{ vars.OTA_ROTATION_KEY_ID || 'secondary' }}
-          CELESTIAL_UPDATE_REVOKED_KEY_IDS: ${{ vars.OTA_REVOKED_KEY_IDS }}
+          CELESTIAL_UPDATE_PUBKEY_HEX: ${{ needs.validate-public-config.outputs.public_key_hex }}
+          CELESTIAL_UPDATE_KEY_ID: ${{ needs.validate-public-config.outputs.key_id }}
+          CELESTIAL_UPDATE_ROTATION_PUBKEY_HEX: ${{ needs.validate-public-config.outputs.rotation_public_key_hex }}
+          CELESTIAL_UPDATE_ROTATION_KEY_ID: ${{ needs.validate-public-config.outputs.rotation_key_id }}
+          CELESTIAL_UPDATE_REVOKED_KEY_IDS: ${{ needs.validate-public-config.outputs.revoked_key_ids }}
         run: cargo build --release --manifest-path rust/Cargo.toml
 
       - name: Flutter analyze & tests
@@ -211,46 +341,153 @@ jobs:
         env:
           RELEASE_VERSION: ${{ needs.meta.outputs.version }}
           RELEASE_BUILD: ${{ needs.meta.outputs.build }}
+          CELESTIAL_UPDATE_PUBKEY_HEX: ${{ needs.validate-public-config.outputs.public_key_hex }}
+          CELESTIAL_UPDATE_KEY_ID: ${{ needs.validate-public-config.outputs.key_id }}
+          CELESTIAL_UPDATE_ROTATION_PUBKEY_HEX: ${{ needs.validate-public-config.outputs.rotation_public_key_hex }}
+          CELESTIAL_UPDATE_ROTATION_KEY_ID: ${{ needs.validate-public-config.outputs.rotation_key_id }}
+          CELESTIAL_UPDATE_REVOKED_KEY_IDS: ${{ needs.validate-public-config.outputs.revoked_key_ids }}
         run: |
           flutter build windows --release --build-name="$env:RELEASE_VERSION" --build-number="$env:RELEASE_BUILD"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item ..\rust\target\release\celestial_mail_engine.dll build\windows\x64\runner\Release\celestial_mail_engine.dll -Force
+          $builtHash = (Get-FileHash -Algorithm SHA256 ..\rust\target\release\celestial_mail_engine.dll).Hash
+          $bundledHash = (Get-FileHash -Algorithm SHA256 build\windows\x64\runner\Release\celestial_mail_engine.dll).Hash
+          if ($builtHash -ne $bundledHash) {
+            Write-Error "::error::Bundled celestial_mail_engine.dll SHA-256 mismatch ($bundledHash != $builtHash)."
+            exit 1
+          }
 
-      - name: Build Inno Setup installer
+      - name: Verify bundled release DLL ABI & architecture
+        working-directory: celestial_mail
+        env:
+          CELESTIAL_TEST_ENGINE_DLL: ${{ github.workspace }}\celestial_mail\build\windows\x64\runner\Release\celestial_mail_engine.dll
+        run: flutter test --no-pub test/core/recovery/native_engine_inspector_test.dart
+
+      - name: Install pinned Inno Setup 7.1.0 & package unsigned Windows release artifacts
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.meta.outputs.version }}
           RELEASE_BUILD: ${{ needs.meta.outputs.build }}
+          INNO_SETUP_VERSION: "7.1.0"
+          INNO_SETUP_URL: "https://github.com/jrsoftware/issrc/releases/download/is-7_1_0/innosetup-7.1.0-x64.exe"
+          INNO_SETUP_SHA256: "0362a383ed217d4c4239b5933866dd96d3eb2102737da92f80f6057a4b40df2f"
         run: |
-          $isccCandidates = @(
-            "C:\Program Files\Inno Setup 7\ISCC.exe",
-            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          )
-          $iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $iscc) {
-            choco install innosetup -y
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-          }
-          if (-not $iscc) {
-            Write-Error "::error::ISCC.exe not found after Inno Setup check/install."
+          $ErrorActionPreference = 'Stop'
+          $releaseDir = "celestial_mail\build\windows\x64\runner\Release"
+
+          $forbidden = Get-ChildItem -LiteralPath $releaseDir -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension.ToLowerInvariant() -in @('.pem', '.key', '.pfx', '.p12', '.jks', '.keystore') }
+          if ($forbidden) {
+            Write-Error "::error::Forbidden key/certificate material found in Windows build output: $($forbidden.FullName -join ', ')"
             exit 1
           }
-          & $iscc "/DMyAppVersion=$($env:RELEASE_VERSION)" "/DMyAppFullVersion=$($env:RELEASE_VERSION).$($env:RELEASE_BUILD)" packaging\windows\CelestialMail.iss
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "releases\windows\CelestialMail-Setup-*.exe" dist\
 
-      - name: Upload Windows asset
+          $innoDir = Join-Path $env:RUNNER_TEMP "inno-$($env:INNO_SETUP_VERSION)"
+          $innoExe = Join-Path $env:RUNNER_TEMP "innosetup-$($env:INNO_SETUP_VERSION)-x64.exe"
+          $iscc = Join-Path $innoDir 'ISCC.exe'
+          if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) {
+            Invoke-WebRequest -Uri $env:INNO_SETUP_URL -OutFile $innoExe -UseBasicParsing
+            $actualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $innoExe).Hash.ToLowerInvariant()
+            if ($actualSha -ne $env:INNO_SETUP_SHA256.ToLowerInvariant()) {
+              Remove-Item -LiteralPath $innoExe -Force -ErrorAction SilentlyContinue
+              Write-Error "::error::Inno Setup $($env:INNO_SETUP_VERSION) SHA-256 mismatch ($actualSha != $($env:INNO_SETUP_SHA256))."
+              exit 1
+            }
+            $proc = Start-Process -FilePath $innoExe -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/DIR=$innoDir") -Wait -PassThru
+            Remove-Item -LiteralPath $innoExe -Force -ErrorAction SilentlyContinue
+            if ($proc.ExitCode -ne 0) {
+              Write-Error "::error::Inno Setup $($env:INNO_SETUP_VERSION) installer exited with code $($proc.ExitCode)."
+              exit 1
+            }
+          }
+          if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) {
+            Write-Error "::error::ISCC.exe not found after pinned Inno Setup $($env:INNO_SETUP_VERSION) install."
+            exit 1
+          }
+
+          # Archive the unsigned release bundle (available for optional future Authenticode signing or inspection).
+          Remove-Item -LiteralPath bundle_unsigned, dist -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path bundle_unsigned, dist | Out-Null
+          $bundleZip = Join-Path "bundle_unsigned" "windows-release-unsigned-$($env:RELEASE_VERSION).zip"
+          Compress-Archive -Path "$releaseDir\*" -DestinationPath $bundleZip -Force
+
+          # Build the unsigned Windows production installer (no Authenticode certificate).
+          $coreVersion = ($env:RELEASE_VERSION -split '-')[0]
+          $isccArgs = @(
+            "/DMyAppVersion=$($env:RELEASE_VERSION)",
+            "/DMyAppFullVersion=$coreVersion.$($env:RELEASE_BUILD)",
+            "packaging\windows\CelestialMail.iss"
+          )
+          & $iscc @isccArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $expectedInstaller = Join-Path "releases\windows" "CelestialMail-Setup-$($env:RELEASE_VERSION).exe"
+          if (-not (Test-Path -LiteralPath $expectedInstaller -PathType Leaf)) {
+            Write-Error "::error::Expected unsigned Windows installer missing: $expectedInstaller"
+            exit 1
+          }
+          $distInstaller = Join-Path "dist" "CelestialMail-Setup-$($env:RELEASE_VERSION).exe"
+          Copy-Item -LiteralPath $expectedInstaller -Destination $distInstaller -Force
+
+          # Explicitly inspect and disclose unsigned status (never claim unsigned binaries are signed).
+          foreach ($binPath in @(
+            (Join-Path $releaseDir 'celestial_mail_engine.dll'),
+            (Join-Path $releaseDir 'celestial_mail.exe'),
+            $distInstaller
+          )) {
+            $sigStatus = (Get-AuthenticodeSignature -LiteralPath $binPath).Status
+            Write-Host "Authenticode status for $([System.IO.Path]::GetFileName($binPath)): $sigStatus (unsigned Windows release artifact)"
+            if ($sigStatus -eq [System.Management.Automation.SignatureStatus]::Valid) {
+              Write-Warning "Unexpected valid Authenticode signature detected on '$binPath' during unsigned release build."
+            }
+          }
+          Write-Host "::notice::Windows release artifacts (celestial_mail.exe, celestial_mail_engine.dll, CelestialMail-Setup-$($env:RELEASE_VERSION).exe) are UNSIGNED (no CA-trusted Authenticode certificate). SHA-256 checksums are generated; OTA updates remain Ed25519-signed."
+
+          $bundleSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $bundleZip).Hash.ToLowerInvariant()
+          $instSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $distInstaller).Hash.ToLowerInvariant()
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          $sums = "$instSha  $([System.IO.Path]::GetFileName($distInstaller))`n$bundleSha  $([System.IO.Path]::GetFileName($bundleZip))`n"
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path 'bundle_unsigned') 'SHA256SUMS-windows-unsigned.txt'), $sums, $utf8NoBom)
+
+          if ($env:GITHUB_STEP_SUMMARY) {
+            $summary = @(
+              "### Windows x64 Build (Unsigned)",
+              "- **Signing status:** UNSIGNED (no CA-trusted Windows Authenticode certificate).",
+              "- **Executable:** ``celestial_mail.exe`` (unsigned)",
+              "- **Engine DLL:** ``celestial_mail_engine.dll`` (unsigned)",
+              "- **Installer:** ``CelestialMail-Setup-$($env:RELEASE_VERSION).exe`` (unsigned; SHA-256: ``$instSha``)",
+              "- **Bundle:** ``windows-release-unsigned-$($env:RELEASE_VERSION).zip`` (unsigned; SHA-256: ``$bundleSha``)"
+            ) -join "`n"
+            [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, "$summary`n`n", $utf8NoBom)
+          }
+
+      - name: Upload unsigned Windows installer
         uses: actions/upload-artifact@v4
         with:
-          name: ota-windows-x64
+          name: ota-windows-unsigned-x64
           path: dist/*.exe
+          if-no-files-found: error
+
+      - name: Upload unsigned Windows release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: ota-windows-unsigned-bundle
+          path: bundle_unsigned/*.zip
+          if-no-files-found: error
+
+      - name: Upload unsigned Windows checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: ota-windows-unsigned-checksums
+          path: bundle_unsigned/SHA256SUMS-windows-unsigned.txt
+          if-no-files-found: error
 
   build-linux:
     name: Build Linux x64 (AppImage)
-    needs: [meta, validate-signing-config]
+    needs: [meta, validate-public-config]
+    if: ${{ !failure() && !cancelled() && needs.meta.result == 'success' && needs.validate-public-config.result == 'success' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -261,6 +498,12 @@ jobs:
         with:
           channel: stable
 
+      - name: Verify authoritative app version & build sync
+        run: node scripts/ota/check_version_sync.mjs --repo-root . --tag "${{ needs.meta.outputs.tag }}" --build "${{ needs.meta.outputs.build }}"
+
+      - name: Run workflow, signing, and security regression tests
+        run: node scripts/ota/test_release_infra.mjs
+
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
@@ -268,26 +511,27 @@ jobs:
 
       - name: Verify production OTA public key configuration
         env:
-          OTA_PUBLIC_KEY_HEX: ${{ vars.OTA_PUBLIC_KEY_HEX }}
-          OTA_KEY_ID: ${{ vars.OTA_KEY_ID || 'primary' }}
-          OTA_ROTATION_PUBLIC_KEY_HEX: ${{ vars.OTA_ROTATION_PUBLIC_KEY_HEX }}
-          OTA_ROTATION_KEY_ID: ${{ vars.OTA_ROTATION_KEY_ID || 'secondary' }}
-          OTA_REVOKED_KEY_IDS: ${{ vars.OTA_REVOKED_KEY_IDS }}
+          OTA_PUBLIC_KEY_HEX: ${{ needs.validate-public-config.outputs.public_key_hex }}
+          OTA_KEY_ID: ${{ needs.validate-public-config.outputs.key_id }}
+          OTA_ROTATION_PUBLIC_KEY_HEX: ${{ needs.validate-public-config.outputs.rotation_public_key_hex }}
+          OTA_ROTATION_KEY_ID: ${{ needs.validate-public-config.outputs.rotation_key_id }}
+          OTA_REVOKED_KEY_IDS: ${{ needs.validate-public-config.outputs.revoked_key_ids }}
         run: node scripts/ota/sign_manifest.mjs validate-keypair --public-only
 
       - name: Build Rust engine (with public OTA key only)
         env:
-          CELESTIAL_UPDATE_PUBKEY_HEX: ${{ vars.OTA_PUBLIC_KEY_HEX }}
-          CELESTIAL_UPDATE_KEY_ID: ${{ vars.OTA_KEY_ID || 'primary' }}
-          CELESTIAL_UPDATE_ROTATION_PUBKEY_HEX: ${{ vars.OTA_ROTATION_PUBLIC_KEY_HEX }}
-          CELESTIAL_UPDATE_ROTATION_KEY_ID: ${{ vars.OTA_ROTATION_KEY_ID || 'secondary' }}
-          CELESTIAL_UPDATE_REVOKED_KEY_IDS: ${{ vars.OTA_REVOKED_KEY_IDS }}
+          CELESTIAL_UPDATE_PUBKEY_HEX: ${{ needs.validate-public-config.outputs.public_key_hex }}
+          CELESTIAL_UPDATE_KEY_ID: ${{ needs.validate-public-config.outputs.key_id }}
+          CELESTIAL_UPDATE_ROTATION_PUBKEY_HEX: ${{ needs.validate-public-config.outputs.rotation_public_key_hex }}
+          CELESTIAL_UPDATE_ROTATION_KEY_ID: ${{ needs.validate-public-config.outputs.rotation_key_id }}
+          CELESTIAL_UPDATE_REVOKED_KEY_IDS: ${{ needs.validate-public-config.outputs.revoked_key_ids }}
         run: cargo build --release --manifest-path rust/Cargo.toml
 
-      - name: Run native Linux OTA & Secret Service tests
+      - name: Run native Linux OTA, concurrency, & Secret Service tests
         run: |
           cargo test --manifest-path rust/Cargo.toml --lib updates::
           cargo test --manifest-path rust/Cargo.toml --test ota_update_test
+          cargo test --manifest-path rust/Cargo.toml --test ota_concurrency_test
           dbus-run-session -- bash -c '
             printf "testpass\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
             cargo test --manifest-path rust/Cargo.toml --test ota_update_test live_os_keyring_anchor_trust_store_roundtrip -- --ignored --nocapture
@@ -297,15 +541,30 @@ jobs:
         env:
           RELEASE_VERSION: ${{ needs.meta.outputs.version }}
           RELEASE_BUILD: ${{ needs.meta.outputs.build }}
+          CELESTIAL_UPDATE_PUBKEY_HEX: ${{ needs.validate-public-config.outputs.public_key_hex }}
+          CELESTIAL_UPDATE_KEY_ID: ${{ needs.validate-public-config.outputs.key_id }}
+          CELESTIAL_UPDATE_ROTATION_PUBKEY_HEX: ${{ needs.validate-public-config.outputs.rotation_public_key_hex }}
+          CELESTIAL_UPDATE_ROTATION_KEY_ID: ${{ needs.validate-public-config.outputs.rotation_key_id }}
+          CELESTIAL_UPDATE_REVOKED_KEY_IDS: ${{ needs.validate-public-config.outputs.revoked_key_ids }}
+          APPIMAGETOOL_VERSION: "1.9.1"
+          APPIMAGETOOL_URL: "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
+          APPIMAGETOOL_SHA256: "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
         run: |
           set -euo pipefail
           cd celestial_mail
           flutter pub get
           flutter build linux --release --build-name="$RELEASE_VERSION" --build-number="$RELEASE_BUILD"
           cd ..
+          rm -rf AppDir dist
           mkdir -p AppDir/usr/bin AppDir/usr/lib dist
           cp -r celestial_mail/build/linux/x64/release/bundle/* AppDir/usr/bin/
-          cp rust/target/release/libcelestial_mail_engine.so AppDir/usr/lib/
+          cp rust/target/release/libcelestial_mail_engine.so AppDir/usr/lib/libcelestial_mail_engine.so
+          BUILT_SO_SHA="$(sha256sum rust/target/release/libcelestial_mail_engine.so | awk '{print $1}')"
+          BUNDLED_SO_SHA="$(sha256sum AppDir/usr/lib/libcelestial_mail_engine.so | awk '{print $1}')"
+          if [[ "$BUILT_SO_SHA" != "$BUNDLED_SO_SHA" ]]; then
+            echo "::error::Bundled libcelestial_mail_engine.so SHA-256 mismatch ($BUNDLED_SO_SHA != $BUILT_SO_SHA)."
+            exit 1
+          fi
           cp celestial_mail/assets/images/CelestialMail_AppIcon_Master_512.png AppDir/celestial_mail.png
           cat > AppDir/celestial_mail.desktop <<EOF
           [Desktop Entry]
@@ -322,20 +581,201 @@ jobs:
           exec "$HERE/usr/bin/celestial_mail" "$@"
           EOF
           chmod +x AppDir/AppRun
-          wget -q https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage -O appimagetool
+          if find AppDir -type f \( -iname '*.pem' -o -iname '*.key' -o -iname '*.pfx' -o -iname '*.p12' -o -iname '*.jks' -o -iname '*.keystore' \) | grep -q .; then
+            echo "::error::Forbidden key/certificate file detected inside Linux AppDir."
+            exit 1
+          fi
+          wget -q "$APPIMAGETOOL_URL" -O appimagetool
+          echo "${APPIMAGETOOL_SHA256}  appimagetool" | sha256sum -c -
           chmod +x appimagetool
           ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool AppDir "dist/CelestialMail-${RELEASE_VERSION}-x86_64.AppImage"
 
-      - name: Upload Linux asset
+      - name: Upload Linux workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: ota-linux-x64
           path: dist/*.AppImage
+          if-no-files-found: error
 
-  publish-release:
-    name: Sign Manifest & Publish GitHub Release
-    needs: [meta, test-and-build-windows, build-linux]
+  validate-release-artifacts:
+    name: Verify Release Artifacts, Checksums & Secret Hygiene
+    needs: [meta, validate-public-config, build-windows, build-linux]
+    if: ${{ !failure() && !cancelled() && needs.meta.result == 'success' && needs.validate-public-config.result == 'success' && needs.build-windows.result == 'success' && needs.build-linux.result == 'success' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Download unsigned Windows installer
+        uses: actions/download-artifact@v4
+        with:
+          name: ota-windows-unsigned-x64
+          path: collected_assets
+
+      - name: Download unsigned Windows release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: ota-windows-unsigned-bundle
+          path: collected_assets
+
+      - name: Download unsigned Windows checksums
+        uses: actions/download-artifact@v4
+        with:
+          name: ota-windows-unsigned-checksums
+          path: windows_checksums
+
+      - name: Download Linux build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ota-linux-x64
+          path: collected_assets
+
+      - name: Validate artifact integrity, hashes, and absence of private signing keys
+        shell: bash
+        env:
+          RELEASE_CHANNEL: ${{ needs.meta.outputs.channel }}
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+          RELEASE_BUILD: ${{ needs.meta.outputs.build }}
+          RELEASE_ENGINE_VERSION: ${{ needs.meta.outputs.engine_version }}
+          RELEASE_SEQUENCE: ${{ needs.meta.outputs.sequence }}
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          (cd collected_assets && sha256sum -c ../windows_checksums/SHA256SUMS-windows-unsigned.txt)
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const crypto = require("node:crypto");
+            const dir = path.resolve("collected_assets");
+            const ver = process.env.RELEASE_VERSION;
+            const expectedFiles = [
+              `CelestialMail-Setup-${ver}.exe`,
+              `windows-release-unsigned-${ver}.zip`,
+              `CelestialMail-${ver}-x86_64.AppImage`,
+            ];
+            const forbiddenExts = [".pem", ".key", ".pfx", ".p12", ".jks", ".keystore"];
+            const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+            if (entries.length === 0) {
+              throw new Error("No artifacts downloaded into collected_assets/.");
+            }
+            const seenNames = new Set();
+            const markers = [
+              Buffer.from("-----BEGIN PRIVATE KEY-----"),
+              Buffer.from("-----BEGIN RSA PRIVATE KEY-----"),
+              Buffer.from("-----BEGIN EC PRIVATE KEY-----"),
+              Buffer.from("-----BEGIN OPENSSH PRIVATE KEY-----"),
+              Buffer.from("-----BEGIN ENCRYPTED PRIVATE KEY-----"),
+            ];
+            const sums = [];
+            for (const ent of entries) {
+              const full = path.join(dir, ent.name);
+              const lstat = fs.lstatSync(full);
+              if (lstat.isSymbolicLink() || !lstat.isFile()) {
+                throw new Error(`Refusing non-regular artifact entry: ${ent.name}`);
+              }
+              if (lstat.size <= 0) {
+                throw new Error(`Artifact is empty: ${ent.name}`);
+              }
+              const lower = ent.name.toLowerCase();
+              if (forbiddenExts.some((ext) => lower.endsWith(ext))) {
+                throw new Error(`Forbidden key/certificate file in artifacts: ${ent.name}`);
+              }
+              // Stream SHA-256 and scan for accidental embedded PEM private key blocks.
+              const hash = crypto.createHash("sha256");
+              const fd = fs.openSync(full, "r");
+              const buf = Buffer.allocUnsafe(64 * 1024);
+              let tail = Buffer.alloc(0);
+              try {
+                while (true) {
+                  const n = fs.readSync(fd, buf, 0, buf.length, null);
+                  if (n === 0) break;
+                  const chunk = buf.subarray(0, n);
+                  hash.update(chunk);
+                  const scan = tail.length ? Buffer.concat([tail, chunk]) : chunk;
+                  for (const m of markers) {
+                    if (scan.includes(m)) {
+                      throw new Error(`Potential private key material detected in artifact: ${ent.name}`);
+                    }
+                  }
+                  tail = scan.subarray(Math.max(0, scan.length - 64));
+                }
+              } finally {
+                fs.closeSync(fd);
+              }
+              sums.push(`${hash.digest("hex")}  ${ent.name}`);
+              seenNames.add(ent.name);
+            }
+            for (const req of expectedFiles) {
+              if (!seenNames.has(req)) {
+                throw new Error(`Missing expected release artifact: ${req}`);
+              }
+            }
+            if (seenNames.size !== expectedFiles.length) {
+              throw new Error(`Unexpected extra artifacts in collected_assets/: ${[...seenNames].join(", ")}`);
+            }
+            fs.writeFileSync(path.resolve("SHA256SUMS.txt"), `${sums.join("\n")}\n`, "utf8");
+            console.log(`Validated ${entries.length} release artifact(s); SHA256SUMS.txt generated.`);
+          '
+          (cd collected_assets && sha256sum -c ../SHA256SUMS.txt)
+          echo "::notice::Accepted unsigned Windows production installer (CelestialMail-Setup-${RELEASE_VERSION}.exe) and bundle after SHA-256 verification and secret-hygiene scanning. Production OTA manifests still require mandatory Ed25519 signing."
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            {
+              echo "### Artifact Validation Summary"
+              echo "- **Windows installer:** \`CelestialMail-Setup-${RELEASE_VERSION}.exe\` — **UNSIGNED** (no Authenticode certificate; SHA-256 verified)"
+              echo "- **Windows bundle:** \`windows-release-unsigned-${RELEASE_VERSION}.zip\` — **UNSIGNED** (SHA-256 verified)"
+              echo "- **Linux AppImage:** \`CelestialMail-${RELEASE_VERSION}-x86_64.AppImage\` — SHA-256 verified"
+              echo "- **OTA manifest signing:** Dry-run ephemeral Ed25519 sign/verify passed (production signing runs only in \`publish-release\` inside \`ota-production\`)"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          # Dry-run manifest sign/verify with an ephemeral test keypair (never touches production keys).
+          TMP_DRYRUN="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DRYRUN"' EXIT
+          node scripts/ota/sign_manifest.mjs keygen --out-dir "$TMP_DRYRUN/keys"
+          EPHEMERAL_PUB="$(tr -d '[:space:]' < "$TMP_DRYRUN/keys/ota_ed25519_public.hex")"
+          node scripts/ota/sign_manifest.mjs sign \
+            --channel "$RELEASE_CHANNEL" \
+            --version "$RELEASE_VERSION" \
+            --build "$RELEASE_BUILD" \
+            --engine-version "$RELEASE_ENGINE_VERSION" \
+            --sequence "$RELEASE_SEQUENCE" \
+            --key-id "ephemeral-validation" \
+            --expected-public-key-hex "$EPHEMERAL_PUB" \
+            --require-key-match \
+            --private-key-file "$TMP_DRYRUN/keys/ota_ed25519_private.pem" \
+            --base-url "https://github.com/${REPO_SLUG}/releases/download/${RELEASE_TAG}" \
+            --assets-dir collected_assets \
+            --out "$TMP_DRYRUN/dryrun-manifest.json"
+          node scripts/ota/sign_manifest.mjs verify-manifest \
+            --manifest "$TMP_DRYRUN/dryrun-manifest.json" \
+            --public-key-hex "$EPHEMERAL_PUB" \
+            --key-id "ephemeral-validation" \
+            --expected-channel "$RELEASE_CHANNEL" \
+            --expected-version "$RELEASE_VERSION" \
+            --expected-build "$RELEASE_BUILD" \
+            --assets-dir collected_assets
+
+      - name: Upload validation checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: validation-checksums
+          path: SHA256SUMS.txt
+          if-no-files-found: error
+
+  # NOTE: Authenticode code signing is intentionally NOT part of the free production
+  # release path. Optional future Windows signing tooling remains separate in
+  # scripts/ota/sign_windows.ps1 and packaging/windows/CelestialMail.iss (#ifdef SignUninstaller).
+  publish-release:
+    name: Sign OTA Manifest & Publish GitHub Release
+    needs: [meta, validate-public-config, validate-signing-config, build-windows, build-linux, validate-release-artifacts]
+    if: ${{ !failure() && !cancelled() && needs.meta.result == 'success' && needs.meta.outputs.publish_release == 'true' && needs.validate-public-config.result == 'success' && needs.validate-signing-config.result == 'success' && needs.build-windows.result == 'success' && needs.build-linux.result == 'success' && needs.validate-release-artifacts.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: ota-production
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
@@ -344,20 +784,125 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Download build artifacts
+      - name: Verify explicit publication authorization and key config consistency
+        shell: bash
+        env:
+          PUBLISH_RELEASE: ${{ needs.meta.outputs.publish_release }}
+          EXPECTED_PUB_HEX: ${{ needs.validate-public-config.outputs.public_key_hex }}
+          EXPECTED_KEY_ID: ${{ needs.validate-public-config.outputs.key_id }}
+          EXPECTED_ROT_PUB_HEX: ${{ needs.validate-public-config.outputs.rotation_public_key_hex }}
+          EXPECTED_ROT_KEY_ID: ${{ needs.validate-public-config.outputs.rotation_key_id }}
+          EXPECTED_REVOKED_IDS: ${{ needs.validate-public-config.outputs.revoked_key_ids }}
+          CURRENT_PUB_HEX: ${{ vars.OTA_PUBLIC_KEY_HEX }}
+          CURRENT_KEY_ID: ${{ vars.OTA_KEY_ID }}
+          CURRENT_ROT_PUB_HEX: ${{ vars.OTA_ROTATION_PUBLIC_KEY_HEX }}
+          CURRENT_ROT_KEY_ID: ${{ vars.OTA_ROTATION_KEY_ID }}
+          CURRENT_REVOKED_IDS: ${{ vars.OTA_REVOKED_KEY_IDS }}
+        run: |
+          set -euo pipefail
+          if [[ "${PUBLISH_RELEASE:-false}" != "true" ]]; then
+            echo "::error::Refusing to publish without explicit publish_release=true authorization."
+            exit 1
+          fi
+          node -e '
+            const normHex = (s) => String(s || "").trim().toLowerCase();
+            const normId = (s) => String(s || "").trim();
+            const normCsv = (s) => [...new Set(String(s || "").split(",").map((x) => x.trim()).filter(Boolean))].join(",");
+            const checks = [
+              ["OTA_PUBLIC_KEY_HEX", normHex(process.env.EXPECTED_PUB_HEX), normHex(process.env.CURRENT_PUB_HEX)],
+              ["OTA_KEY_ID", normId(process.env.EXPECTED_KEY_ID), normId(process.env.CURRENT_KEY_ID)],
+              ["OTA_ROTATION_PUBLIC_KEY_HEX", normHex(process.env.EXPECTED_ROT_PUB_HEX), normHex(process.env.CURRENT_ROT_PUB_HEX)],
+              ["OTA_REVOKED_KEY_IDS", normCsv(process.env.EXPECTED_REVOKED_IDS), normCsv(process.env.CURRENT_REVOKED_IDS)],
+            ];
+            if (normHex(process.env.EXPECTED_ROT_PUB_HEX)) {
+              checks.push(["OTA_ROTATION_KEY_ID", normId(process.env.EXPECTED_ROT_KEY_ID), normId(process.env.CURRENT_ROT_KEY_ID)]);
+            }
+            for (const [name, exp, cur] of checks) {
+              if (exp !== cur) {
+                throw new Error(`Configuration drift detected for ${name} between validate-public-config and publish-release.`);
+              }
+            }
+            console.log("Publication authorization and ota-production public key config verified.");
+          '
+
+      - name: Download unsigned Windows installer artifact
         uses: actions/download-artifact@v4
         with:
+          name: ota-windows-unsigned-x64
           path: collected_assets
-          merge-multiple: true
+
+      - name: Download unsigned Windows checksums
+        uses: actions/download-artifact@v4
+        with:
+          name: ota-windows-unsigned-checksums
+          path: unsigned_checksums
+
+      - name: Download Linux build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ota-linux-x64
+          path: collected_assets
+
+      - name: Download validation checksums
+        uses: actions/download-artifact@v4
+        with:
+          name: validation-checksums
+          path: validation_checksums
+
+      - name: Verify release artifacts against unsigned and validation checksums
+        shell: bash
+        env:
+          PUBLISH_RELEASE: ${{ needs.meta.outputs.publish_release }}
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "${PUBLISH_RELEASE:-false}" != "true" ]]; then
+            echo "::error::Refusing to verify/publish release artifacts without publish_release=true."
+            exit 1
+          fi
+          WIN_NAME="CelestialMail-Setup-${RELEASE_VERSION}.exe"
+          LIN_NAME="CelestialMail-${RELEASE_VERSION}-x86_64.AppImage"
+          node -e '
+            const fs = require("node:fs");
+            const [winName, linName] = process.argv.slice(1);
+            const parseExact = (filePath, targetName) => {
+              const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
+              const matches = lines.filter((l) => /^[0-9a-fA-F]{64}  /.test(l) && l.slice(66) === targetName);
+              if (matches.length !== 1) {
+                throw new Error(`Expected exactly one checksum entry for ${targetName} in ${filePath}, found ${matches.length}.`);
+              }
+              return matches[0];
+            };
+            const winUnsigned = parseExact("unsigned_checksums/SHA256SUMS-windows-unsigned.txt", winName);
+            const winValidated = parseExact("validation_checksums/SHA256SUMS.txt", winName);
+            if (winUnsigned.slice(0, 64).toLowerCase() !== winValidated.slice(0, 64).toLowerCase()) {
+              throw new Error(`Checksum mismatch for ${winName} between unsigned_checksums and validation_checksums.`);
+            }
+            const linValidated = parseExact("validation_checksums/SHA256SUMS.txt", linName);
+            fs.writeFileSync("expected_release_assets.sha256", `${winValidated}\n${linValidated}\n`, "utf8");
+          ' "$WIN_NAME" "$LIN_NAME"
+          (cd collected_assets && sha256sum -c ../expected_release_assets.sha256)
+          rm -f expected_release_assets.sha256
+          node -e '
+            const fs = require("node:fs");
+            const expected = new Set([process.argv[1], process.argv[2]]);
+            const actual = fs.readdirSync("collected_assets");
+            if (actual.length !== expected.size || !actual.every((f) => expected.has(f))) {
+              throw new Error(`Unexpected artifact set in collected_assets/: ${actual.join(", ")}`);
+            }
+          ' "$WIN_NAME" "$LIN_NAME"
+          echo "::notice::Verified unsigned Windows installer (${WIN_NAME}) and Linux AppImage (${LIN_NAME}) against SHA-256 checksums before Ed25519 manifest signing."
 
       - name: Sign update manifest & generate SHA256SUMS.txt
+        shell: bash
         env:
+          PUBLISH_RELEASE: ${{ needs.meta.outputs.publish_release }}
           OTA_ED25519_PRIVATE_KEY_PEM: ${{ secrets.OTA_ED25519_PRIVATE_KEY_PEM }}
-          OTA_PUBLIC_KEY_HEX: ${{ vars.OTA_PUBLIC_KEY_HEX }}
-          OTA_KEY_ID: ${{ vars.OTA_KEY_ID || 'primary' }}
-          OTA_ROTATION_PUBLIC_KEY_HEX: ${{ vars.OTA_ROTATION_PUBLIC_KEY_HEX }}
-          OTA_ROTATION_KEY_ID: ${{ vars.OTA_ROTATION_KEY_ID || 'secondary' }}
-          OTA_REVOKED_KEY_IDS: ${{ vars.OTA_REVOKED_KEY_IDS }}
+          OTA_PUBLIC_KEY_HEX: ${{ needs.validate-public-config.outputs.public_key_hex }}
+          OTA_KEY_ID: ${{ needs.validate-public-config.outputs.key_id }}
+          OTA_ROTATION_PUBLIC_KEY_HEX: ${{ needs.validate-public-config.outputs.rotation_public_key_hex }}
+          OTA_ROTATION_KEY_ID: ${{ needs.validate-public-config.outputs.rotation_key_id }}
+          OTA_REVOKED_KEY_IDS: ${{ needs.validate-public-config.outputs.revoked_key_ids }}
           RELEASE_CHANNEL: ${{ needs.meta.outputs.channel }}
           RELEASE_VERSION: ${{ needs.meta.outputs.version }}
           RELEASE_BUILD: ${{ needs.meta.outputs.build }}
@@ -368,7 +913,11 @@ jobs:
           REPO_SLUG: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if [[ -z "${OTA_ED25519_PRIVATE_KEY_PEM}" ]]; then
+          if [[ "${PUBLISH_RELEASE:-false}" != "true" ]]; then
+            echo "::error::Refusing to sign production release manifest without publish_release=true."
+            exit 1
+          fi
+          if [[ -z "${OTA_ED25519_PRIVATE_KEY_PEM:-}" ]]; then
             echo "::error::Secret OTA_ED25519_PRIVATE_KEY_PEM is not configured. See docs/OTA_UPDATES.md."
             exit 1
           fi
@@ -393,7 +942,7 @@ jobs:
             --assets-dir collected_assets
             --out "updates/${RELEASE_CHANNEL}.json"
             --checksums-out "collected_assets/SHA256SUMS.txt"
-            --notes "CELESTIAL Mail ${RELEASE_VERSION} (${RELEASE_CHANNEL})"
+            --notes "CELESTIAL Mail ${RELEASE_VERSION} (${RELEASE_CHANNEL}) — Windows x64 installer and executable are unsigned (no CA-trusted Authenticode certificate); verify SHA256SUMS.txt. OTA updates use mandatory Ed25519-signed manifests."
           )
           case "$IS_CRITICAL" in
             true) SIGN_ARGS+=(--critical) ;;
@@ -404,9 +953,22 @@ jobs:
               ;;
           esac
           node "${SIGN_ARGS[@]}"
+          node scripts/ota/sign_manifest.mjs verify-manifest \
+            --manifest "updates/${RELEASE_CHANNEL}.json" \
+            --public-key-hex "$OTA_PUBLIC_KEY_HEX" \
+            --key-id "$OTA_KEY_ID" \
+            --rotation-public-key-hex "$OTA_ROTATION_PUBLIC_KEY_HEX" \
+            --rotation-key-id "$OTA_ROTATION_KEY_ID" \
+            --revoked-key-ids "$OTA_REVOKED_KEY_IDS" \
+            --expected-channel "$RELEASE_CHANNEL" \
+            --expected-version "$RELEASE_VERSION" \
+            --expected-build "$RELEASE_BUILD" \
+            --assets-dir collected_assets
 
       - name: Publish GitHub Release (durable source of truth; no unconditional overwrite fallback)
+        shell: bash
         env:
+          PUBLISH_RELEASE: ${{ needs.meta.outputs.publish_release }}
           GH_TOKEN: ${{ github.token }}
           REPO_SLUG: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.meta.outputs.tag }}
@@ -415,6 +977,10 @@ jobs:
           IS_PRERELEASE: ${{ needs.meta.outputs.is_prerelease }}
         run: |
           set -euo pipefail
+          if [[ "${PUBLISH_RELEASE:-false}" != "true" ]]; then
+            echo "::error::Refusing to publish GitHub Release without publish_release=true."
+            exit 1
+          fi
           if ! [[ "$RELEASE_CHANNEL" =~ ^(stable|beta|dev)$ ]]; then
             echo "::error::Invalid channel '${RELEASE_CHANNEL}'."
             exit 1
@@ -446,6 +1012,45 @@ jobs:
             exit 1
           fi
           UPLOAD_FILES=("${COLLECTED_FILES[@]}" "$MANIFEST_PATH")
+
+          # Final secret-leak gate immediately before uploading public release assets.
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const forbiddenExts = [".pem", ".key", ".pfx", ".p12", ".jks", ".keystore"];
+            const markers = [
+              Buffer.from("-----BEGIN PRIVATE KEY-----"),
+              Buffer.from("-----BEGIN RSA PRIVATE KEY-----"),
+              Buffer.from("-----BEGIN EC PRIVATE KEY-----"),
+              Buffer.from("-----BEGIN OPENSSH PRIVATE KEY-----"),
+              Buffer.from("-----BEGIN ENCRYPTED PRIVATE KEY-----"),
+            ];
+            for (const fp of process.argv.slice(1)) {
+              const lower = path.basename(fp).toLowerCase();
+              if (forbiddenExts.some((ext) => lower.endsWith(ext))) {
+                throw new Error(`Refusing to upload forbidden key/cert file: ${fp}`);
+              }
+              const fd = fs.openSync(fp, "r");
+              const buf = Buffer.allocUnsafe(64 * 1024);
+              let tail = Buffer.alloc(0);
+              try {
+                while (true) {
+                  const n = fs.readSync(fd, buf, 0, buf.length, null);
+                  if (n === 0) break;
+                  const chunk = buf.subarray(0, n);
+                  const scan = tail.length ? Buffer.concat([tail, chunk]) : chunk;
+                  for (const m of markers) {
+                    if (scan.includes(m)) {
+                      throw new Error(`Refusing to upload file containing private key marker: ${fp}`);
+                    }
+                  }
+                  tail = scan.subarray(Math.max(0, scan.length - 64));
+                }
+              } finally {
+                fs.closeSync(fd);
+              }
+            }
+          ' "${UPLOAD_FILES[@]}"
 
           ENCODED_TAG="$(node -e "process.stdout.write(encodeURIComponent(process.env.RELEASE_TAG || ''))")"
           set +e
@@ -509,6 +1114,7 @@ jobs:
             rm -f rel_out.txt rel_err.txt
             CREATE_ARGS=(
               --title "CELESTIAL Mail ${RELEASE_VERSION}"
+              --notes "### Windows Signing Notice"$'\n\n'"The Windows x64 installer (\`CelestialMail-Setup-${RELEASE_VERSION}.exe\`) and executable (\`celestial_mail.exe\`) are currently **unsigned** (no CA-trusted Windows Authenticode certificate). Windows may display an unknown-publisher or SmartScreen warning. SHA-256 checksums are supplied in \`SHA256SUMS.txt\`. Subsequent OTA updates are authenticated using mandatory Ed25519 manifest signatures; this does not eliminate risks associated with the initial unsigned Windows installer."
               --generate-notes
             )
             if [[ "$IS_PRERELEASE" == "true" ]]; then
@@ -528,11 +1134,14 @@ jobs:
         with:
           name: signed-manifest-${{ needs.meta.outputs.channel }}
           path: updates/${{ needs.meta.outputs.channel }}.json
+          if-no-files-found: error
 
   deploy-pages:
     name: Reconcile All Channels & Deploy GitHub Pages
     needs: [meta, publish-release]
+    if: ${{ !failure() && !cancelled() && needs.meta.result == 'success' && needs.meta.outputs.publish_release == 'true' && needs.publish-release.result == 'success' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       pages: write
@@ -551,6 +1160,17 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
+
+      - name: Verify explicit publication authorization before Pages deploy
+        shell: bash
+        env:
+          PUBLISH_RELEASE: ${{ needs.meta.outputs.publish_release }}
+        run: |
+          set -euo pipefail
+          if [[ "${PUBLISH_RELEASE:-false}" != "true" ]]; then
+            echo "::error::Refusing to deploy GitHub Pages without publish_release=true."
+            exit 1
+          fi
 
       - name: Download signed manifest artifact
         uses: actions/download-artifact@v4

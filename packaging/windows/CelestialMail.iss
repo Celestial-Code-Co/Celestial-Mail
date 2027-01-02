@@ -14,7 +14,7 @@
 #define MyRepoRoot "..\.."
 #define MyReleaseDir MyRepoRoot + "\celestial_mail\build\windows\x64\runner\Release"
 #define MyIconPath MyRepoRoot + "\celestial_mail\assets\images\CelestialMail.ico"
-#define MyLicensePath MyRepoRoot + "\license.txt"
+#define MyLicensePath MyRepoRoot + "\LICENSE"
 #define MyInfoAfterPath MyRepoRoot + "\After Installation.txt"
 #define MyOutputDir MyRepoRoot + "\releases\windows"
 
@@ -77,6 +77,14 @@ VersionInfoCopyright=Copyright (C) 2026 {#MyAppPublisher}. All rights reserved.
 
 ; Installation logging
 SetupLogging=yes
+
+; Optional Authenticode signing of both installer and uninstaller.
+; Enable in CI / signed builds via:
+;   ISCC /S"celestial_signtool=..." /DSignUninstaller=1 packaging\windows\CelestialMail.iss
+#ifdef SignUninstaller
+SignTool=celestial_signtool
+SignedUninstaller=yes
+#endif
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

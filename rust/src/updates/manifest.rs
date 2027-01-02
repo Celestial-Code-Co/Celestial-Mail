@@ -11,8 +11,11 @@ use url::Url;
 
 use crate::protocols::is_loopback_host;
 use crate::updates::crypto::{
-    parse_ed25519_signature_hex, parse_ed25519_verifying_key, verify_ed25519,
+    constant_time_eq, parse_ed25519_signature_hex, parse_ed25519_verifying_key, verify_ed25519,
 };
+
+/// Maximum allowed OTA signing key identifier length in ASCII bytes.
+pub const MAX_KEY_ID_BYTES: usize = 128;
 
 pub const OTA_ENVELOPE_FORMAT: &str = "celestial-ota-v1";
 pub const OTA_SCHEMA_VERSION: u32 = 1;
@@ -20,11 +23,19 @@ pub const APP_VERSION: &str = "2.0.0";
 pub const APP_BUILD_NUMBER: u64 = 1;
 pub const RUST_ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Maximum allowed size of a serialized manifest envelope (2 MiB).
+pub const MAX_MANIFEST_ENVELOPE_BYTES: usize = 2 * 1024 * 1024;
 /// Strict upper bound for a single update package download (512 MiB).
 pub const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum allowed SemVer string length in ASCII bytes across manifests, anchors, state, and vault.
+pub const MAX_SEMVER_BYTES: usize = 64;
+/// Maximum allowed channel identifier length in ASCII bytes.
+pub const MAX_CHANNEL_BYTES: usize = 32;
 /// Maximum allowed clock skew for future-dated `released_at_ms` timestamps (24 hours).
 const MAX_FUTURE_RELEASE_SKEW_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_FILENAME_BYTES: usize = 180;
+/// Maximum allowed asset entries in a single manifest.
+const MAX_MANIFEST_ASSETS: usize = 32;
 
 /// Default GitHub Pages endpoint hosting signed per-channel update manifests.
 pub const DEFAULT_MANIFEST_BASE_URL: &str =
@@ -37,8 +48,51 @@ pub const DEFAULT_MANIFEST_BASE_URL: &str =
 /// Parsed `(trusted_public_keys, revoked_key_ids)` tuple produced by [`parse_trusted_key_config`].
 pub type TrustedKeyConfig = (Vec<(String, [u8; 32])>, Vec<String>);
 
+/// Validates an OTA signing `key_id` consistently between Rust and `scripts/ota/sign_manifest.mjs`.
+pub fn validate_key_id(raw: &str, label: &str) -> Result<String, String> {
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return Err(format!("Invalid {label}: contains control characters."));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("Invalid {label}: missing or empty key_id."));
+    }
+    if trimmed.len() > MAX_KEY_ID_BYTES || !trimmed.is_ascii() {
+        return Err(format!(
+            "Invalid {label}: key_id must be ASCII and at most {MAX_KEY_ID_BYTES} bytes."
+        ));
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err(format!(
+            "Invalid {label}: key_id must not contain internal whitespace."
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_revoked_key_ids_strict(raw: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        if part.bytes().any(|b| b.is_ascii_control()) {
+            return Err(
+                "Invalid CELESTIAL_UPDATE_REVOKED_KEY_IDS: entry contains control characters."
+                    .to_string(),
+            );
+        }
+        let id = part.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let validated = validate_key_id(id, "CELESTIAL_UPDATE_REVOKED_KEY_IDS")?;
+        if !out.iter().any(|existing: &String| existing == &validated) {
+            out.push(validated);
+        }
+    }
+    Ok(out)
+}
+
 /// Validates and parses compile-time OTA Ed25519 key configuration strictly instead of
-/// silently dropping malformed hex, empty key IDs, or duplicate primary/rotation IDs.
+/// silently dropping malformed hex, empty key IDs, duplicate keys/IDs, or revoked keys.
 pub fn parse_trusted_key_config(
     primary_hex: Option<&str>,
     primary_id: Option<&str>,
@@ -47,16 +101,29 @@ pub fn parse_trusted_key_config(
     revoked_raw: Option<&str>,
 ) -> Result<TrustedKeyConfig, String> {
     let mut keys: Vec<(String, [u8; 32])> = Vec::new();
-    let revoked = revoked_raw.map(parse_revoked_key_ids).unwrap_or_default();
+    let revoked = match revoked_raw {
+        Some(raw) => parse_revoked_key_ids_strict(raw)?,
+        None => Vec::new(),
+    };
 
     if let Some(raw_hex) = primary_hex.map(str::trim).filter(|s| !s.is_empty()) {
         let key = parse_ed25519_pubkey_hex(raw_hex)
             .ok_or_else(|| "Malformed or weak CELESTIAL_UPDATE_PUBKEY_HEX.".to_string())?;
-        let key_id = primary_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("primary")
-            .to_string();
+        let key_id_raw = match primary_id {
+            Some(s) if s.bytes().any(|b| b.is_ascii_control()) => {
+                return Err(
+                    "Invalid CELESTIAL_UPDATE_KEY_ID: contains control characters.".to_string(),
+                );
+            }
+            Some(s) if !s.trim().is_empty() => s,
+            _ => "primary",
+        };
+        let key_id = validate_key_id(key_id_raw, "CELESTIAL_UPDATE_KEY_ID")?;
+        if revoked.iter().any(|r| r == &key_id) {
+            return Err(format!(
+                "Active primary OTA key_id '{key_id}' is listed in CELESTIAL_UPDATE_REVOKED_KEY_IDS."
+            ));
+        }
         keys.push((key_id, key));
     } else if primary_id.is_some_and(|s| !s.trim().is_empty()) {
         return Err(
@@ -66,17 +133,43 @@ pub fn parse_trusted_key_config(
     }
 
     if let Some(rot_hex) = rotation_hex.map(str::trim).filter(|s| !s.is_empty()) {
+        if keys.is_empty() {
+            return Err(
+                "CELESTIAL_UPDATE_ROTATION_PUBKEY_HEX is set without a primary CELESTIAL_UPDATE_PUBKEY_HEX."
+                    .to_string(),
+            );
+        }
         let key = parse_ed25519_pubkey_hex(rot_hex)
             .ok_or_else(|| "Malformed or weak CELESTIAL_UPDATE_ROTATION_PUBKEY_HEX.".to_string())?;
-        let key_id = rotation_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("secondary")
-            .to_string();
+        let key_id_raw = match rotation_id {
+            Some(s) if s.bytes().any(|b| b.is_ascii_control()) => {
+                return Err(
+                    "Invalid CELESTIAL_UPDATE_ROTATION_KEY_ID: contains control characters."
+                        .to_string(),
+                );
+            }
+            Some(s) if !s.trim().is_empty() => s,
+            _ => "secondary",
+        };
+        let key_id = validate_key_id(key_id_raw, "CELESTIAL_UPDATE_ROTATION_KEY_ID")?;
+        if revoked.iter().any(|r| r == &key_id) {
+            return Err(format!(
+                "Rotation OTA key_id '{key_id}' is listed in CELESTIAL_UPDATE_REVOKED_KEY_IDS."
+            ));
+        }
         if keys.iter().any(|(id, _)| id == &key_id) {
             return Err(format!(
                 "Duplicate OTA key_id '{key_id}' between primary and rotation keys."
             ));
+        }
+        if keys
+            .iter()
+            .any(|(_, existing)| constant_time_eq(existing, &key))
+        {
+            return Err(
+                "CELESTIAL_UPDATE_ROTATION_PUBKEY_HEX must differ from CELESTIAL_UPDATE_PUBKEY_HEX."
+                    .to_string(),
+            );
         }
         keys.push((key_id, key));
     }
@@ -158,12 +251,36 @@ impl UpdateChannel {
     }
 
     pub fn parse_strict(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        if raw.len() > MAX_CHANNEL_BYTES || !raw.is_ascii() {
+            return Err("Unsupported update channel: exceeds length bound or contains non-ASCII characters.".to_string());
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+            return Err(
+                "Unsupported update channel: empty or contains control characters.".to_string(),
+            );
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
             "stable" => Ok(UpdateChannel::Stable),
             "beta" => Ok(UpdateChannel::Beta),
             "dev" | "developer" | "nightly" => Ok(UpdateChannel::Dev),
             other => Err(format!(
                 "Unsupported update channel '{other}'. Expected stable, beta, or dev."
+            )),
+        }
+    }
+
+    /// Parses only canonical lowercase channel names (`stable`, `beta`, `dev`) with no aliases.
+    pub fn parse_canonical(raw: &str) -> Result<Self, String> {
+        if raw.len() > MAX_CHANNEL_BYTES || !raw.is_ascii() {
+            return Err("Invalid canonical update channel identifier.".to_string());
+        }
+        match raw {
+            "stable" => Ok(UpdateChannel::Stable),
+            "beta" => Ok(UpdateChannel::Beta),
+            "dev" => Ok(UpdateChannel::Dev),
+            other => Err(format!(
+                "Non-canonical or unsupported update channel '{other}'. Expected stable, beta, or dev."
             )),
         }
     }
@@ -175,13 +292,48 @@ impl UpdateChannel {
 }
 
 /// Parses strict SemVer 2.0.0 (stripping an optional single leading `v`/`V` tag prefix).
+/// Enforces a hard upper bound of [`MAX_SEMVER_BYTES`] (64 ASCII bytes) and rejects control
+/// characters or non-ASCII input so every parser, anchor, state, and vault record stays bounded.
 pub fn parse_semver_strict(raw: &str) -> Result<Version, String> {
+    if raw.len() > MAX_SEMVER_BYTES || !raw.is_ascii() {
+        return Err(format!(
+            "Invalid SemVer version: must be ASCII and at most {MAX_SEMVER_BYTES} bytes."
+        ));
+    }
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return Err("Invalid SemVer version: contains control characters.".to_string());
+    }
     let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_SEMVER_BYTES {
+        return Err(format!(
+            "Invalid SemVer version: empty or exceeds {MAX_SEMVER_BYTES} ASCII bytes."
+        ));
+    }
     let stripped = trimmed
         .strip_prefix('v')
         .or_else(|| trimmed.strip_prefix('V'))
         .unwrap_or(trimmed);
-    Version::parse(stripped).map_err(|e| format!("Invalid SemVer version '{raw}': {e}"))
+    Version::parse(stripped).map_err(|e| format!("Invalid SemVer version '{trimmed}': {e}"))
+}
+
+/// Validates a canonical persisted SemVer string (no surrounding whitespace, no `v`/`V` prefix,
+/// ASCII-only, `<= MAX_SEMVER_BYTES`).
+pub fn parse_semver_canonical(raw: &str) -> Result<Version, String> {
+    if raw.is_empty() || raw.len() > MAX_SEMVER_BYTES || !raw.is_ascii() {
+        return Err(format!(
+            "Invalid canonical SemVer version: must be 1..={MAX_SEMVER_BYTES} ASCII bytes."
+        ));
+    }
+    if raw
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(
+            "Invalid canonical SemVer version: contains whitespace or control characters."
+                .to_string(),
+        );
+    }
+    Version::parse(raw).map_err(|e| format!("Invalid canonical SemVer version '{raw}': {e}"))
 }
 
 /// Compares `(version, build_number)` pairs using `semver::Version` precedence rules.
@@ -406,6 +558,7 @@ pub struct ManifestValidationContext<'a> {
     pub installed_engine_version: &'a str,
     pub last_seen_sequence: u64,
     pub last_seen_version: Option<&'a str>,
+    pub last_seen_build: Option<u64>,
     pub now_ms: i64,
     pub allow_insecure_loopback: bool,
     pub require_asset_signature: bool,
@@ -425,22 +578,17 @@ fn resolve_trusted_key<'a>(
     }
     let mut seen = HashSet::new();
     for (kid, pk) in trusted_keys {
-        let trimmed = kid.trim();
-        if trimmed.is_empty() {
-            return Err("Trusted key registry contains an empty key_id.".to_string());
-        }
+        let trimmed = validate_key_id(kid, "trusted key registry")?;
         if !seen.insert(trimmed) {
             return Err(format!(
-                "Trusted key registry contains duplicate key_id '{trimmed}'."
+                "Trusted key registry contains duplicate key_id '{}'.",
+                kid.trim()
             ));
         }
         parse_ed25519_verifying_key(pk)?;
     }
 
-    let wanted = key_id.trim();
-    if wanted.is_empty() {
-        return Err("Update envelope is missing key_id.".to_string());
-    }
+    let wanted = validate_key_id(key_id, "update envelope")?;
     if revoked_key_ids.iter().any(|r| r.trim() == wanted) {
         return Err(format!(
             "Update signing key '{wanted}' has been revoked and is rejected."
@@ -460,6 +608,12 @@ pub fn verify_and_decode_manifest_ctx(
     envelope_bytes: &[u8],
     ctx: &ManifestValidationContext<'_>,
 ) -> Result<(UpdateManifest, Ordering), String> {
+    if envelope_bytes.len() > MAX_MANIFEST_ENVELOPE_BYTES {
+        return Err(format!(
+            "Update manifest envelope exceeds maximum allowed size ({} > {MAX_MANIFEST_ENVELOPE_BYTES} bytes).",
+            envelope_bytes.len()
+        ));
+    }
     let env: SignedUpdateEnvelope = serde_json::from_slice(envelope_bytes)
         .map_err(|e| format!("Invalid update envelope JSON: {e}"))?;
     if env.format != OTA_ENVELOPE_FORMAT {
@@ -536,16 +690,38 @@ pub fn verify_and_decode_manifest_ctx(
         ));
     }
 
-    // Prevent same-sequence version substitution (while permitting retries of the exact same update).
+    // Always fail closed if the caller supplied a malformed persisted anti-replay version,
+    // regardless of whether the incoming manifest sequence is equal to or higher than last_seen_sequence.
+    let parsed_last_seen_version = if let Some(prev_ver_str) = ctx.last_seen_version {
+        Some(parse_semver_strict(prev_ver_str).map_err(|e| {
+            format!(
+                "Malformed stored anti-replay version '{prev_ver_str}' at sequence {}: {e}",
+                ctx.last_seen_sequence
+            )
+        })?)
+    } else {
+        None
+    };
+
+    // Prevent same-sequence version or build substitution (while permitting retries of the exact same update).
     if manifest.sequence == ctx.last_seen_sequence {
-        if let Some(prev_ver_str) = ctx.last_seen_version {
-            if let Ok(prev_ver) = parse_semver_strict(prev_ver_str) {
-                if candidate < prev_ver {
-                    return Err(format!(
-                        "Update manifest replay/substitution detected at sequence {} (version {} < {}).",
-                        manifest.sequence, manifest.version, prev_ver_str
-                    ));
-                }
+        let prev_build = ctx.last_seen_build.unwrap_or(0);
+        if let Some(ref prev_ver) = parsed_last_seen_version {
+            let prev_ver_str = ctx.last_seen_version.unwrap_or("");
+            if cmp_version_with_build(&candidate, manifest.build_number, prev_ver, prev_build)
+                == Ordering::Less
+            {
+                return Err(format!(
+                    "Update manifest replay/substitution detected at sequence {} (version {} build {} < {} build {}).",
+                    manifest.sequence, manifest.version, manifest.build_number, prev_ver_str, prev_build
+                ));
+            }
+        } else if let Some(pb) = ctx.last_seen_build {
+            if manifest.build_number < pb {
+                return Err(format!(
+                    "Update manifest build replay/substitution detected at sequence {} (build {} < {}).",
+                    manifest.sequence, manifest.build_number, pb
+                ));
             }
         }
     }
@@ -573,7 +749,13 @@ pub fn verify_and_decode_manifest_ctx(
         ));
     }
 
-    // Validate all assets and reject duplicates/conflicts.
+    // Validate all assets and reject excessive lists or duplicates/conflicts.
+    if manifest.assets.len() > MAX_MANIFEST_ASSETS {
+        return Err(format!(
+            "Update manifest contains too many assets ({} > {MAX_MANIFEST_ASSETS}).",
+            manifest.assets.len()
+        ));
+    }
     let mut seen_targets = HashSet::new();
     let mut seen_filenames = HashSet::new();
     for asset in &manifest.assets {
@@ -655,6 +837,7 @@ pub fn verify_and_decode_manifest(
             installed_engine_version: RUST_ENGINE_VERSION,
             last_seen_sequence,
             last_seen_version: None,
+            last_seen_build: None,
             now_ms,
             allow_insecure_loopback,
             require_asset_signature: false,
@@ -712,4 +895,135 @@ pub fn select_best_asset<'a>(
             });
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_PK1_HEX: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    const TEST_PK2_HEX: &str = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+
+    #[test]
+    fn parse_trusted_key_config_rejects_revoked_primary_rotation_and_duplicates() {
+        // Revoked primary key ID rejected.
+        let err = parse_trusted_key_config(
+            Some(TEST_PK1_HEX),
+            Some("primary-2026"),
+            None,
+            None,
+            Some("old-2025, primary-2026"),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("revoked") || err.contains("REVOKED"),
+            "got: {err}"
+        );
+
+        // Revoked rotation key ID rejected.
+        let err = parse_trusted_key_config(
+            Some(TEST_PK1_HEX),
+            Some("primary-2026"),
+            Some(TEST_PK2_HEX),
+            Some("rot-2026"),
+            Some("rot-2026"),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("Rotation") && err.contains("REVOKED"),
+            "got: {err}"
+        );
+
+        // Duplicate key material under different IDs rejected.
+        let err = parse_trusted_key_config(
+            Some(TEST_PK1_HEX),
+            Some("primary-2026"),
+            Some(TEST_PK1_HEX),
+            Some("secondary-2026"),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("must differ"), "got: {err}");
+
+        // Rotation without primary rejected.
+        let err = parse_trusted_key_config(None, None, Some(TEST_PK2_HEX), Some("rot-1"), None)
+            .unwrap_err();
+        assert!(err.contains("without a primary"), "got: {err}");
+
+        // Invalid key IDs (internal whitespace, control chars, too long) rejected.
+        assert!(validate_key_id("bad id", "test").is_err());
+        assert!(validate_key_id("bad\nid", "test").is_err());
+        assert!(validate_key_id(&"a".repeat(MAX_KEY_ID_BYTES + 1), "test").is_err());
+        assert!(parse_trusted_key_config(
+            Some(TEST_PK1_HEX),
+            Some("primary-1"),
+            None,
+            None,
+            Some("ok-id, bad\x07id"),
+        )
+        .is_err());
+
+        // Valid primary + distinct rotation + unrelated revoked ID succeeds.
+        let (keys, revoked) = parse_trusted_key_config(
+            Some(TEST_PK1_HEX),
+            Some("primary-2026"),
+            Some(TEST_PK2_HEX),
+            Some("secondary-2026"),
+            Some("retired-2025"),
+        )
+        .expect("valid dual-key config must succeed");
+        assert_eq!(keys.len(), 2);
+        assert_eq!(revoked, vec!["retired-2025"]);
+    }
+
+    #[test]
+    fn app_version_and_build_match_pubspec_yaml() {
+        let pubspec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("celestial_mail")
+            .join("pubspec.yaml");
+        let content = std::fs::read_to_string(&pubspec_path)
+            .expect("celestial_mail/pubspec.yaml must exist alongside rust/");
+        let ver_line = content
+            .lines()
+            .find(|l| l.starts_with("version:"))
+            .expect("pubspec.yaml must declare version:");
+        let raw = ver_line.trim_start_matches("version:").trim();
+        let (ver, build_str) = raw
+            .split_once('+')
+            .expect("pubspec.yaml version must include +<build_number>");
+        assert_eq!(
+            ver, APP_VERSION,
+            "APP_VERSION in manifest.rs must match pubspec.yaml"
+        );
+        let build: u64 = build_str
+            .parse()
+            .expect("pubspec.yaml build number must be an integer");
+        assert_eq!(
+            build, APP_BUILD_NUMBER,
+            "APP_BUILD_NUMBER in manifest.rs must match pubspec.yaml"
+        );
+    }
+
+    #[test]
+    fn version_and_build_comparison_rules() {
+        let v200 = parse_semver_strict("2.0.0").unwrap();
+        let v201 = parse_semver_strict("2.0.1").unwrap();
+        let v210_beta = parse_semver_strict("2.1.0-beta.1").unwrap();
+        let v210 = parse_semver_strict("2.1.0").unwrap();
+        assert_eq!(
+            cmp_version_with_build(&v200, 2, &v200, 1),
+            Ordering::Greater
+        );
+        assert_eq!(cmp_version_with_build(&v200, 1, &v200, 2), Ordering::Less);
+        assert_eq!(
+            cmp_version_with_build(&v201, 1, &v200, 99),
+            Ordering::Greater
+        );
+        assert_eq!(
+            cmp_version_with_build(&v210_beta, 1, &v210, 1),
+            Ordering::Less
+        );
+        assert_eq!(cmp_version_with_build(&v200, 1, &v200, 1), Ordering::Equal);
+    }
 }
